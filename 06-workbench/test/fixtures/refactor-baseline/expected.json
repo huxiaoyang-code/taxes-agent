@@ -1,0 +1,32 @@
+{
+  "baselineCommit": "32e9292aea13cee0e805a0fd09692dfe3c1920e2",
+  "fixture": "合成小企业，一月至十二月每月一笔未付费用，三月凭证正式入账",
+  "inputInventorySha256": "4c4dceb8a5bb719cbc17a7925d006ef05c8e8bbb9a093ebb6132bcd301d74bad",
+  "toolCount": 70,
+  "monthVouchers": 1,
+  "annualVouchers": 12,
+  "ledgerAmounts": {
+    "monthly": {"salesExpense": 1000, "payable": 1090, "profitBeforeTax": -1000},
+    "annual": {"salesExpense": 12000, "payable": 13080, "profitBeforeTax": -12000}
+  },
+  "posted": {
+    "date": "2026-03-15",
+    "entries": [
+      {
+        "code": "5601",
+        "debit": 1000,
+        "credit": 0
+      },
+      {
+        "code": "2221",
+        "debit": 90,
+        "credit": 0
+      },
+      {
+        "code": "2202",
+        "debit": 0,
+        "credit": 1090
+      }
+    ]
+  }
+}

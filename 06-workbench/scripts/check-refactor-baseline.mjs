@@ -1,0 +1,235 @@
+// 冻结主线 A 为标准答案，在同一份合成输入、同一数据库初态上重放各版本。
+import assert from 'node:assert/strict';
+import {execFileSync} from 'node:child_process';
+import {appendFileSync,cpSync,existsSync,mkdirSync,mkdtempSync,readFileSync,readdirSync,renameSync,writeFileSync} from 'node:fs';
+import {dirname,isAbsolute,join,relative,resolve} from 'node:path';
+import {fileURLToPath} from 'node:url';
+import {parseArgs,isDeepStrictEqual} from 'node:util';
+import {DatabaseSync} from 'node:sqlite';
+import {unzipSync} from 'fflate';
+import {childEnv,details,makeInputs,readAndPost,readJson,snapshot,successful,withClient,writeJson} from '../test/helpers/refactor-baseline-case.mjs';
+import {inspectPaper,sha,verifyPostingEvidence} from '../test/helpers/refactor-baseline-seal.mjs';
+
+const here = dirname(fileURLToPath(import.meta.url));
+const root = resolve(here,'../..');
+const workbench = join(root,'06-workbench');
+const helper = join(workbench,'test/helpers/refactor-baseline-case.mjs');
+const expected = readJson(join(workbench,'test/fixtures/refactor-baseline/expected.json'));
+const {values} = parseArgs({options:{candidate:{type:'string',default:'HEAD'}}});
+const git = args => execFileSync('git',args,{cwd:root,maxBuffer:128*1024*1024});
+function commit(ref) {
+  const id = git(['rev-parse','--verify','--end-of-options',ref+'^{commit}']).toString().trim();
+  assert.match(id,/^[a-f0-9]{40}$/);
+  return id;
+}
+const base = commit(expected.baselineCommit), candidate = commit(values.candidate);
+const parent = join(workbench,'.agent-runs');
+mkdirSync(parent,{recursive:true});
+const run = mkdtempSync(join(parent,'step0-'));
+console.log('Step 0 合成对账目录 ' + run);
+function extractRevision(id, label) {
+  const dir = join(run,label);
+  mkdirSync(dir);
+  const archive = unzipSync(git(['archive','--format=zip',id,'05-reconstruction','06-workbench/server',
+    '06-workbench/scripts','06-workbench/package.json','06-workbench/package-lock.json','plugins/finance']));
+  for (const [name,bytes] of Object.entries(archive)) {
+    if (name.endsWith('/')) continue;
+    const path = resolve(dir,name), part = relative(dir,path);
+    assert.ok(part && !part.startsWith('..') && !isAbsolute(part));
+    mkdirSync(dirname(path),{recursive:true});
+    writeFileSync(path,bytes,{flag:'wx'});
+  }
+  const lock = path=>JSON.stringify(readJson(path));
+  assert.equal(lock(join(dir,'06-workbench/package-lock.json')),lock(join(workbench,'package-lock.json')),'候选与验收环境的依赖锁有变动');
+  return dir;
+}
+
+const live = join(run,'live'), seed = join(run,'seed'), dbFile = join(live,'data/workbench.db');
+mkdirSync(live);
+const baselineRepo = extractRevision(base,'source-A');
+const report = {base,candidate,node:process.version,fixture:expected.fixture,rounds:{},comparisons:{},seals:{}};
+const reportPath = join(run,'result.json');
+
+function freshDatabase() {
+  assert.ok(!existsSync(join(live,'data')) && !existsSync(join(live,'audit')));
+  cpSync(seed,join(live,'data'),{recursive:true});
+}
+function finishRound(dir) {
+  for (const name of ['data','audit']) renameSync(join(live,name),join(dir,name));
+}
+function checkPosted(target,page) {
+  const db = new DatabaseSync(dbFile,{readOnly:true});
+  try {
+    const vouchers = db.prepare('SELECT id,account_set_id,period,voucher_date,status FROM vouchers ORDER BY id').all();
+    assert.equal(vouchers.length,1);
+    const [voucher] = vouchers;
+    assert.equal(voucher.account_set_id,target.accountSetId);
+    assert.equal(voucher.period,target.period);
+    assert.equal(voucher.voucher_date,expected.posted.date);
+    assert.equal(voucher.status,'posted');
+    const entries = db.prepare('SELECT code,debit,credit FROM voucher_entries WHERE voucher_id=? ORDER BY line_no').all(voucher.id).map(e=>({...e}));
+    assert.deepEqual(entries,page.rows[0].entries.map(({code,debit,credit})=>({code,debit,credit})));
+    assert.deepEqual(entries,expected.posted.entries);
+    return {date:voucher.voucher_date,status:voucher.status,entries};
+  } finally {db.close();}
+}
+async function exercise(repo,label,fixture) {
+  const dir = join(run,label);
+  mkdirSync(dir);
+  freshDatabase();
+  const raw = await withClient(repo,live,'issue',async client=>{
+    const list = await client.rpc('tools/list');
+    assert.ok(Array.isArray(list.result?.tools));
+    const monthly = successful(await client.call('finance_workpaper',{manifestPath:fixture.monthly}));
+    const annual = successful(await client.call('finance_annual_workpaper',{manifestPaths:fixture.manifests}));
+    return {tools:list.result.tools,monthly,annual};
+  });
+  writeJson(join(dir,'mcp.json'),raw);
+  const audit = join(live,'audit');
+  const month = inspectPaper(repo,audit,raw.monthly);
+  const year = inspectPaper(repo,audit,raw.annual,true);
+  assert.equal(raw.tools.length,expected.toolCount);
+  assert.equal(month.codeDigest,year.codeDigest);
+  assert.equal(raw.monthly.vouchers.count,expected.monthVouchers);
+  assert.equal(raw.annual.vouchers.count,expected.annualVouchers);
+  for (const [period,fields] of Object.entries(expected.ledgerAmounts)) {
+    for (const [key,value] of Object.entries(fields)) assert.equal(raw[period].ledgerAmounts[key],value,period+'/'+key);
+  }
+  const {page,receipt,localValue} = await readAndPost(repo,live,fixture,raw.monthly);
+  const posted = checkPosted(fixture.target,page);
+  verifyPostingEvidence(live,localValue,raw.monthly);
+  const sqlite = snapshot(dbFile);
+  writeJson(join(dir,'sqlite-final.json'),sqlite);
+  const summary = {monthly:month.summary,annual:year.summary};
+  const papers = {monthly:month.paper,annual:year.paper};
+  writeJson(join(dir,'summaries-compared.json'),summary);
+  writeJson(join(dir,'papers-compared.json'),papers);
+  writeJson(join(dir,'cold-post.json'),{page,receipt,localValue,posted});
+  finishRound(dir);
+  report.rounds[label] = {codeDigest:month.codeDigest,paperHashes:[month.rawPaperSha256,year.rawPaperSha256],
+    tools:raw.tools.length,monthlyVouchers:raw.monthly.vouchers.count,annualVouchers:raw.annual.vouchers.count,
+    coldRead:page.provenance.recovery,posted,sqliteTables:Object.keys(sqlite.tables).length,sqliteRows:Object.values(sqlite.tables).reduce((n,t)=>n+t.rows.length,0),
+    fileSha256:Object.fromEntries(['mcp.json','summaries-compared.json','papers-compared.json','sqlite-final.json','cold-post.json'].map(name=>[name,sha(readFileSync(join(dir,name)))]))};
+  console.log(label + ' 重启读回且已入账');
+  const comparableReceipt = {...receipt,localRef:'<已实际读回凭证的临时引用>'};
+  return {dir,raw,summary,papers,tools:raw.tools,sqlite,page,receipt:comparableReceipt,localValue,codeDigest:month.codeDigest};
+}
+
+function difference(a,b) {
+  const first = [];
+  let count = 0;
+  function visit(left,right,path) {
+    if (Object.is(left,right)) return;
+    if (left && right && typeof left === 'object' && typeof right === 'object' && Array.isArray(left) === Array.isArray(right)) {
+      for (const key of new Set([...Object.keys(left),...Object.keys(right)])) visit(left[key],right[key],path+'/'+key);
+      return;
+    }
+    count++;
+    if (first.length<20) first.push(path);
+  }
+  visit(a,b,'');
+  return {count,first};
+}
+function compare(a,b,label) {
+  const result = {};
+  for (const key of ['summary','papers','sqlite','tools','page','receipt','localValue']) result[key] = difference(a[key],b[key]);
+  if (a.codeDigest === b.codeDigest) {
+    result.rawSummaries = difference(a.raw,b.raw);
+    result.rawPaperHashes = difference(report.rounds.A0.paperHashes,report.rounds[label].paperHashes);
+  }
+  report.comparisons[label] = result;
+  const failed = Object.entries(result).filter(([,v])=>v.count);
+  return failed;
+}
+function requireParity(a,b,label) {
+  const failed = compare(a,b,label);
+  assert.ok(!failed.length,label+' 对账差异 '+JSON.stringify(failed));
+}
+async function checkOld(repo,label,reference,currentDigest,fixture) {
+  const dir = join(run,label+'-old');
+  mkdirSync(dir);
+  freshDatabase();
+  cpSync(join(reference.dir,'audit'),join(live,'audit'),{recursive:true});
+  const before = snapshot(dbFile);
+  const statuses = {};
+  await withClient(repo,live,'old-read',async client=>{
+    for (const [kind,period] of [['monthly',fixture.target.period],['annual','2026-12']]) {
+      const summary = reference.raw[kind], paper = join(live,'audit/artifacts',summary.evidence.callRef,'workpaper.json');
+      const oldHash = sha(readFileSync(paper));
+      assert.equal(oldHash,summary.evidence.result.sha256);
+      const reply = await details(client,{...fixture.target,period},summary);
+      if (currentDigest !== reference.codeDigest) {
+        assert.equal(reply.isError,true);
+        assert.match(reply.text,/finance_details_version_changed/);
+        statuses[kind] = 'finance_details_version_changed';
+      } else {
+        const result = successful(reply);
+        assert.equal(result.provenance.callId,summary.evidence.callRef);
+        assert.ok(result.rows.length>0);
+        statuses[kind] = 'readable';
+      }
+      assert.equal(sha(readFileSync(paper)),oldHash);
+    }
+  });
+  assert.ok(isDeepStrictEqual(before,snapshot(dbFile)),'查旧底稿改变了账库');
+  writeJson(join(dir,'old-receipts.json'),statuses);
+  finishRound(dir);
+  report.seals[label] = statuses;
+}
+
+try {
+  const scope = JSON.parse(execFileSync(process.execPath,[helper,'--seed',baselineRepo],{cwd:live,env:childEnv(live,'seed'),encoding:'utf8'}).trim());
+  renameSync(join(live,'data'),seed);
+  // 初始化审计如产生附属文件，连同种子保留；各轮正式签发使用空的调用记录目录。
+  if (existsSync(join(live,'audit'))) renameSync(join(live,'audit'),join(run,'seed-audit'));
+  const fixture = makeInputs(live,scope);
+  const inputs = join(live,'inputs');
+  const inventory = readdirSync(inputs).sort().map(name=>({name,sha256:sha(readFileSync(join(inputs,name)))}));
+  const checkInputs = () => {
+    assert.deepEqual(readdirSync(inputs).sort(),inventory.map(file=>file.name));
+    for (const file of inventory) assert.equal(sha(readFileSync(join(inputs,file.name))),file.sha256,file.name);
+  };
+  report.inputInventorySha256 = sha(JSON.stringify(inventory));
+  assert.equal(report.inputInventorySha256,expected.inputInventorySha256);
+  writeJson(join(run,'input-inventory.json'),inventory);
+  writeJson(join(run,'scope.json'),scope);
+  const a = await exercise(baselineRepo,'A0',fixture);
+  const repeat = await exercise(baselineRepo,'A1',fixture);
+  requireParity(a,repeat,'A1');
+  const control = extractRevision(base,'source-control');
+  appendFileSync(join(control,'06-workbench/server/agency-tax-rules.mjs'),'\n// Step 0 合成版本对照。\n');
+  const changed = await exercise(control,'seal-control',fixture);
+  assert.notEqual(changed.codeDigest,a.codeDigest,'对照样本必须触发现有版本封条');
+  await checkOld(control,'seal-control',a,changed.codeDigest,fixture);
+  // 这份临时注释只用于检验封条和严格门禁。真实候选始终走 requireParity。
+  const detected = compare(a,changed,'seal-control');
+  assert.deepEqual(detected.map(([area])=>area),['sqlite','localValue']);
+  const controlDiff = report.comparisons['seal-control'];
+  assert.deepEqual(controlDiff.localValue.first,['/postingEvidenceDigest']);
+  const affected = controlDiff.sqlite.first.map(path=>{
+    const [,prefix,table,rows,,column] = path.split('/');
+    assert.equal(prefix,'tables');
+    assert.equal(rows,'rows');
+    return table+'.'+a.sqlite.tables[table].columns[Number(column)];
+  });
+  const expectedCells = ['audit_operations.receipt_json','business_memory_component_migrations.backup_sha256',
+    'business_memory_state.fingerprint','business_memory_state.source_state_json',
+    ...Array(3).fill(['business_memory_cases.content_json','business_memory_cases.content_digest']).flat()];
+  assert.equal(controlDiff.sqlite.count,expectedCells.length);
+  assert.deepEqual(affected.sort(),expectedCells.sort());
+  report.seals['seal-control'].sqliteColumns = affected;
+  report.seals['seal-control'].strictGate = 'rejected';
+  const repo = extractRevision(candidate,'source-candidate');
+  const result = await exercise(repo,'candidate',fixture);
+  await checkOld(repo,'candidate',a,result.codeDigest,fixture);
+  requireParity(a,result,'candidate');
+  checkInputs();
+  report.passed = true;
+} catch(error) {
+  report.passed = false;
+  report.error = error.message;
+  throw error;
+} finally {
+  writeJson(reportPath,report);
+  console.log('对账报告 ' + reportPath);
+}
