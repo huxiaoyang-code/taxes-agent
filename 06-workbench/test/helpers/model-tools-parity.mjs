@@ -1,7 +1,7 @@
 // 以同一个已入账的 Step 0 合成库，从两个版本的实际原生入口和模型入口重放同一请求。
 import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
-import {cpSync,mkdirSync,mkdtempSync,renameSync} from 'node:fs';
+import {cpSync,lstatSync,mkdirSync,mkdtempSync,realpathSync,renameSync} from 'node:fs';
 import {basename,dirname,join,resolve} from 'node:path';
 import {fileURLToPath,pathToFileURL} from 'node:url';
 import {childEnv,readJson,snapshot,writeJson} from './refactor-baseline-case.mjs';
@@ -9,19 +9,31 @@ import {childEnv,readJson,snapshot,writeJson} from './refactor-baseline-case.mjs
 const bench=resolve(dirname(fileURLToPath(import.meta.url)),'../..'),runs=join(bench,'.agent-runs');
 const [mode,tree,source]=process.argv.slice(2);
 assert.ok(mode==='record'||mode==='compare','record <旧工作树> <Step0目录> 或 compare <新工作树> <record目录>');
-const repo=resolve(tree),from=resolve(source);
-assert.equal(dirname(from),runs);
+const repo=realpathSync(resolve(tree)),from=realpathSync(resolve(source));
+const sourceRuns=dirname(from);
+assert.ok(sourceRuns===runs || (mode==='record' && sourceRuns===join(repo,'06-workbench','.agent-runs')),
+  'record 只读当前或指定工作树的基线，compare 只使用当前工作树的记录');
 assert.match(basename(from),mode==='record'?/^step0-[\w-]+$/:/^model-parity-[\w-]+$/);
 const git=args=>execFileSync('git',args,{cwd:repo,encoding:'utf8'}).trim();
 assert.equal(git(['status','--porcelain','--untracked-files=all','--','06-workbench/server']),'','先固定待测生产代码');
-const commit=git(['rev-parse','HEAD']),run=mode==='record'?mkdtempSync(join(runs,'model-parity-')):from;
-const live=join(run,'live'),phase=join(run,mode);
-mkdirSync(phase);
+const commit=git(['rev-parse','HEAD']);
 if(mode==='record'){
   const baseline=readJson(join(from,'result.json'));
   assert.equal(baseline.passed,true);assert.equal(baseline.candidate,commit);
   assert.equal(baseline.rounds.candidate.posted.status,'posted');
-  cpSync(join(from,'candidate','data'),join(run,'seed'),{recursive:true});
+}
+mkdirSync(runs,{recursive:true});
+assert.equal(realpathSync(runs),runs);
+const run=mode==='record'?mkdtempSync(join(runs,'model-parity-')):from;
+const live=join(run,'live'),phase=join(run,mode);
+mkdirSync(phase);
+if(mode==='record'){
+  const data=join(from,'candidate','data');
+  assert.equal(realpathSync(data),data);
+  cpSync(data,join(run,'seed'),{recursive:true,filter:path=>{
+    assert.ok(!lstatSync(path).isSymbolicLink(),'基线数据应为独立文件');
+    return true;
+  }});
   mkdirSync(live);mkdirSync(join(run,'hash-witnesses'));
   writeJson(join(run,'fixture.json'),{commit,baseline:from});
 }
