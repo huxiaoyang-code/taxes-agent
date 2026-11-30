@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {join} from 'node:path';
-import {parseArgs} from 'node:util';
+import {isDeepStrictEqual,parseArgs} from 'node:util';
 import {createHash} from 'node:crypto';
 
 const {values} = parseArgs({options:{baseline:{type:'string'},candidate:{type:'string'}}});
@@ -37,7 +37,10 @@ function suiteResults(text) {
       const id = suite+' / '+match[1].replace(/ \([\d.]+ms\)$/,'');
       failed.set(id,(failed.get(id)??0)+1);
     }
-    if (/^(?:Error|TypeError|RangeError|AssertionError)(?: \[[A-Z_]+\])?: /.test(line) && !earlyErrors.has(suite)) earlyErrors.set(suite,line);
+    if (/^(?:Error|TypeError|RangeError|AssertionError)(?: \[[A-Z_]+\])?: /.test(line)) {
+      if (!earlyErrors.has(suite)) earlyErrors.set(suite,[]);
+      earlyErrors.get(suite).push(line);
+    }
   }
   return {results,failed,earlyErrors};
 }
@@ -49,14 +52,43 @@ assert.deepEqual(rejected(old),expected.failedSuites);
 const additions = (items,approved) => items.filter(item=>!approved.includes(item));
 const failedSuites = rejected(candidate);
 const newCases = [...candidate.failed].filter(([id,count])=>count>(old.failed.get(id)??0)).map(([id])=>id);
-const earlyChanges = [];
+// 保留文件、行号、错误正文、回执全部业务字段，以及同一 UUID 是否被多处引用。
+function stableEarlyErrors(lines) {
+  const ids = new Map();
+  const prefix = 'AssertionError [ERR_ASSERTION]: ';
+  function replaceRunId(object,key) {
+    const value = object?.[key];
+    if (typeof value!=='string' || !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(value)) return;
+    if (!ids.has(value)) ids.set(value,'<uuid-'+(ids.size+1)+'>');
+    object[key] = ids.get(value);
+  }
+  return lines.map(line=>{
+    const source = /^(AssertionError \[ERR_ASSERTION\]: )file:\/\/\/[^\s]+\/06-workbench\/((?:server|scripts|test)\/[^\s:]+:\d+(?::\d+)?)$/.exec(line);
+    if (source) return source[1]+'06-workbench/'+source[2];
+    if (!line.startsWith(prefix+'{')) return line;
+    let payload;
+    try { payload = JSON.parse(line.slice(prefix.length)); } catch {return line;}
+    const body = payload.body??payload;
+    if (body.error!=='posting_needs_review' || !body.receipt) return line;
+    if (payload.body) replaceRunId(payload,'id');
+    replaceRunId(body,'operationId');
+    for (const key of ['databaseInstanceId','eventId','operationId']) replaceRunId(body.receipt,key);
+    replaceRunId(body.details?.postingGuard,'attemptId');
+    return prefix+JSON.stringify(payload);
+  });
+}
+const earlyChanges = [], equivalentEarlyErrors = [];
 for (const suite of failedSuites) {
   const named = [...candidate.failed.keys()].some(key=>key.startsWith(suite+' / '));
-  if (!named && candidate.earlyErrors.get(suite)!==old.earlyErrors.get(suite)) earlyChanges.push(suite);
+  if (named) continue;
+  const prior = old.earlyErrors.get(suite)??[], current = candidate.earlyErrors.get(suite)??[];
+  if (isDeepStrictEqual(prior,current)) continue;
+  if (isDeepStrictEqual(stableEarlyErrors(prior),stableEarlyErrors(current))) equivalentEarlyErrors.push(suite);
+  else earlyChanges.push(suite);
 }
 const full = {suites:candidate.results.size,passed:candidate.results.size-failedSuites.length,failedSuites,
   newFailedSuites:additions(failedSuites,expected.failedSuites),missingSuites:additions([...old.results.keys()],[...candidate.results.keys()]),
-  newFailedCases:newCases,changedEarlyErrors:earlyChanges,observedFailedCases:[...candidate.failed.values()].reduce((a,b)=>a+b,0)};
+  newFailedCases:newCases,changedEarlyErrors:earlyChanges,equivalentEarlyErrors,observedFailedCases:[...candidate.failed.values()].reduce((a,b)=>a+b,0)};
 const smokeText = after['smoke.log'], smokeExpected = commands['npm run test:smoke'];
 const counts = /^(\d+)\/(\d+) 通过\r?$/m.exec(smokeText);
 assert.ok(counts,'smoke 缺少最终用例数');
