@@ -141,6 +141,7 @@
 ## 年度核算与复核
 
 - `finance_annual_workpaper` 通过 [direct-finance.mjs](../06-workbench/server/direct-finance.mjs) 调用 [agency-business.mjs](../06-workbench/server/agency-business.mjs) 的原生年度工作底稿。全年账表另由 [accounting.mjs](../06-workbench/server/accounting.mjs) 读取。
+- 月度与年度底稿的账本金额、按税种筛选的应纳、实缴与差额由 [workpaper-amounts.mjs](../06-workbench/server/workpaper-amounts.mjs) 提取。期间复核用同一函数核验历史年度底稿与当时的调用摘要。
 - 按[财务报表](../plugins/finance/skills/financial-statements/SKILL.md)及[税费复核](../plugins/finance/skills/tax-review/SKILL.md)核对适用范围、缺件、报表和计算结果。
 
 ## 审计、写锁、批处理与备份恢复

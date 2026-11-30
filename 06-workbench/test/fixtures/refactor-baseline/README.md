@@ -27,3 +27,10 @@ node scripts/check-refactor-baseline.mjs --candidate HEAD --same-seal-as <上一
 ```sh
 node test/helpers/compare-refactor-tests.mjs --baseline <Step0日志目录> --candidate <本轮日志目录>
 ```
+
+期间复核另按相同历史编号跨版本对照。在 `06-workbench` 下依次运行两条命令。第一条签发两份底稿和两版增值税交接，保存改造前的完整 MCP 响应。第二条复用原调用目录，对照原件齐全、原件改变、原件缺失及次月追溯时的完整响应，并核对 SQLite 全表。
+
+```sh
+node test/helpers/period-review-history.mjs record 5eb21ee
+node test/helpers/period-review-history.mjs compare HEAD <第一条命令输出的目录>
+```

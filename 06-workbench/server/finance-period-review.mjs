@@ -12,7 +12,7 @@ import {digest as vatDigest} from './finance-prebook-evidence.mjs';
 import {handoffFiles,vatCodeVersion,bookSnapshot} from './vat-handoff-versions.mjs';
 import {captureAgencyCode} from './agency-business-evidence.mjs';
 import {workpaperBookState} from './direct-finance-details.mjs';
-import {workpaperLedgerAmounts,taxSummary} from './direct-finance.mjs';
+import {workpaperLedgerAmounts,taxSummary} from './workpaper-amounts.mjs';
 import {AGENCY_RULE_VERSION} from './agency-business.mjs';
 import {FINANCE_SUMMARY_RULE_VERSION} from './finance-summary-engine.mjs';
 

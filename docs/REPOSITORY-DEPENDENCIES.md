@@ -52,7 +52,10 @@ flowchart LR
   SCOPE -. 启动与接续 .-> CLAUDE["Claude launcher"]
   CLAUDE --> BINDING
   DIRECT -. 期间复核 .-> REVIEW["finance-period-review"]
-  REVIEW -->|"taxSummary / workpaperLedgerAmounts"| DIRECT
+  DIRECT -. 增值税交接 .-> VAT["vat-period-handoff"]
+  VAT -->|"loadRecord / safeFile"| REVIEW
+  REVIEW --> AMOUNTS["workpaper-amounts"]
+  DIRECT --> AMOUNTS
   LOG --> EVIDENCE["business-evidence"]
   EVIDENCE --> DETAILS["direct-finance-details"]
   DETAILS --> CTX["finance-call-context"]
@@ -63,13 +66,12 @@ flowchart LR
 
 ## 源码循环
 
-Step 0 的静态导入有 2 组循环，纳入动态导入共 6 组。调用取证改造后分别剩 1 组和 5 组，宿主启动改造后分别剩 **1 组**和 **4 组**。下表列出尚存的强连通分量。
+Step 0 有 2 组静态循环，纳入动态导入共 6 组。拆开调用取证、四宿主启动和期间复核后，总数依次降至 5、4、3 组，目前其中 1 组含静态循环。下表列出尚存的强连通分量。
 
 | 类型 | 闭环与代表符号 |
 | --- | --- |
 | 静态 7 文件 · 扩展后 10 文件 | `local-audit-storage` 与 `local-backup` 双向导入。另一支经 `local-write-lock`、`local-batch-storage` 回到审计。静态成员还含 `auxiliary-storage`、`bank-storage`、`business-memory-storage`。动态边并入 `db`、`import-storage`、`local-restore-batch`。 |
 | 延迟 · 2 文件 | `agency-business-rules` 引用 `agency-tax-rules`，`calculateAgencyAnnualAdjustments` 再动态读取 `replayAgencyFinancials`。 |
-| 延迟 · 3 文件 | `direct-finance` 动态进入 `finance-period-review`，后者回用金额投影。`vat-period-handoff` 经 `loadRecord` / `safeFile` 连入同组。 |
 | 延迟 · 2 文件 | `agent-tools` 在请求时取 `finance-model-entry.callModelTool`，模型入口将 `callAgentTool` 作为默认原生调用。 |
 
 ## 热点与维护范围
@@ -80,7 +82,7 @@ Step 0 的静态导入有 2 组循环，纳入动态导入共 6 组。调用取�
 | --- | ---: | ---: | --- |
 | [offline-material-adapters](../06-workbench/server/offline-material-adapters.mjs) | 35 | 4 | `fields`、`validateScope`、`normalizeMaterial` 跨领域复用。 |
 | [money](../06-workbench/server/money.mjs) | 27 | 0 | `parseMoney` 等金额基础合同。 |
-| [direct-finance](../06-workbench/server/direct-finance.mjs) | 3 | 24 | `callDirectFinanceTool` 汇集不同业务入口。 |
+| [direct-finance](../06-workbench/server/direct-finance.mjs) | 2 | 25 | `callDirectFinanceTool` 汇集不同业务入口。 |
 | [local-audit-storage](../06-workbench/server/local-audit-storage.mjs) | 18 | 8 | `executePreparedOperation`、`withAuditSavepoint` 连接事务与恢复。 |
 | [business-session](../05-reconstruction/codex/hosts/shared/business-session.mjs) | 10 | 6 | 为已生成工作区提供稳定入口，按需加载各宿主启动器和 Claude hook。 |
 | [business-session-binding](../05-reconstruction/codex/hosts/shared/business-session-binding.mjs) | 6 | 2 | 从实际账库核实会话身份、审计目录与记忆路径。 |
@@ -93,7 +95,7 @@ Step 0 的静态导入有 2 组循环，纳入动态导入共 6 组。调用取�
 ```sh
 npm ci --prefix tools/dependency-cycles --ignore-scripts
 node tools/dependency-cycles/check.mjs
-node tools/dependency-cycles/check.mjs --before 23ae166 --after HEAD --removed 05-reconstruction/codex/hosts/shared/business-session.mjs
+node tools/dependency-cycles/check.mjs --before 5eb21ee --after HEAD --removed 06-workbench/server/finance-period-review.mjs
 ```
 
-Step 0 共 262 个文件、734 条静态边和 827 条含字面量动态导入的边。第 2 环后为 264 个文件、736 条静态边及 829 条含字面量动态导入的边。枚举四个宿主适配器后共有 833 条边。报告另列依赖操作者参数或外部 SDK 的运行时加载点。新增未能归类的加载点会使体检失败。
+Step 0 共 262 个文件、734 条静态边和 827 条含字面量动态导入的边。第 3 环后为 265 个文件、738 条静态边及 831 条含字面量动态导入的边。枚举四个宿主适配器后共有 835 条边。报告另列依赖操作者参数或外部 SDK 的运行时加载点。新增未能归类的加载点会使体检失败。
