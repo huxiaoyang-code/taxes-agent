@@ -166,7 +166,8 @@ test("every fixed required file is mandatory, even when the historical optional 
     assert.throws(() => validateReleaseManifest(manifest), {code:"bundle_manifest_required_missing"});
   }
   for (const rel of ["06-workbench/scripts/local-batch.mjs", "05-reconstruction/codex/mcp/finance-mcp/direct-tools.mjs",
-    "plugins/finance/skills/tax-review/references/vat-planning.md", "05-reconstruction/codex/hosts/shared/task-routing.mjs"]) {
+    "plugins/finance/skills/tax-review/references/vat-planning.md", "05-reconstruction/codex/hosts/shared/task-routing.mjs",
+    "05-reconstruction/codex/hosts/shared/business-session-binding.mjs"]) {
     const file = join(cold.destRoot, rel);
     const held = next("held");
     fs.renameSync(file, held);

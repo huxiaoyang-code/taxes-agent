@@ -6,9 +6,12 @@
 node --test test/refactor-baseline-comparison.test.mjs
 node scripts/check-refactor-baseline.mjs
 node scripts/check-refactor-baseline.mjs --candidate <commit>
+node scripts/check-refactor-baseline.mjs --candidate HEAD --same-seal-as <上一环提交>
 ```
 
 标准答案来自 [expected.json](expected.json) 固定的主线提交和 26 份合成输入。默认候选是当前 `HEAD`。每轮从同一份合成种子库开始，固定合成进程的日期、审计耗时和 UUID，使凭证编号、调用引用及审计记录可逐项比较。
+
+对于应当沿用上一环底稿封条的改造，`--same-seal-as` 会在固定基线验收完成后，另用同一份资料和种子库重放上一环。两环须有相同封条、摘要、原始底稿哈希和 SQLite 全表数据。新进程还须按上一环签发的月度和年度引用读回完全相同的响应。
 
 每次运行在 `.agent-runs/step0-*/` 下保存独立结果。`input-inventory.json` 记录原件、事实和清单的逐文件 SHA-256。`A0/` 保存同一组输入经真实 MCP 得到的完整响应、两份原始底稿、入账回执及 SQLite 全库快照。`result.json` 记录每轮文件摘要、差异位置和门禁结论。
 

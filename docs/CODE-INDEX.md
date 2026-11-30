@@ -4,7 +4,7 @@
 
 月度抵扣的会计交接由 [vat-period-handoff.mjs](../06-workbench/server/vat-period-handoff.mjs) 生成，本机报告由 [vat-handoff-html.mjs](../06-workbench/server/vat-handoff-html.mjs) 排版，后续会话通过 [期间复核](../06-workbench/server/finance-period-review.mjs) 取回。
 
-换月时由[宿主会话绑定](../05-reconstruction/codex/hosts/shared/business-session.mjs)核定本账套的调用目录，实际记录和资料整理使用绑定回执的 `auditDir`。[跨工作区交接回归](../06-workbench/test/vat-handoff-mcp.test.mjs)覆盖次月分页查回以及沿用旧目录。
+换月时由[宿主会话绑定](../05-reconstruction/codex/hosts/shared/business-session-binding.mjs)核定本账套的调用目录，实际记录和资料整理使用绑定回执的 `auditDir`。[跨工作区交接回归](../06-workbench/test/vat-handoff-mcp.test.mjs)覆盖次月分页查回以及沿用旧目录。
 
 从任务定位入口与测试；行为、规则和支持范围直接查看对应源码及工具契约。当前需求在 [Issues](https://github.com/huxiaoyang-code/taxes-agent/issues)，未完工作参见 [#76](https://github.com/huxiaoyang-code/taxes-agent/issues/76) 及相关 Issue / PR。
 
@@ -46,7 +46,7 @@
 - 企业方法记忆：`06-workbench/server/business-memory-storage.mjs`（不可变版本/案例、组件迁移、只读/备份恢复、整账级联）、`business-memory-bootstrap.mjs`（初始化及live只读来源观察）、`business-memory-contracts.mjs`（objectScope/JSON匹配及参数合同）、`business-memory.mjs`（摘要/方法/案例/候选/按版本执行、对象匹配及有效区间）、`06-workbench/scripts/review-business-method.mjs`（本机TTY选择，展示受影响版本，不接受模型自批）。direct MCP工具名与实际合同见 `direct-tools.mjs`，企业scope由 `direct-finance-target.mjs` 从实际DB推导。
 - 企业历史自动接续：`05-reconstruction/codex/mcp/finance-mcp/server.mjs` 的 `executeRecordedTool` 核已绑定普通计算scope、原生写成功同步，以及完整计算/方法执行记录落盘后的后台同步；`06-workbench/server/finance-direct-method-result.mjs` 保留原生VAT/季度等安全业务结果/产物。读取的cache差异不当作业务失效，跨获准来源/记录根保留不可访问旧依据，known changed/missing仍阻断。
 - 方法适用/取数边界：`business-memory.mjs` 的 `matchingState` 不忽略额外自由scope/conditions，`parametersFor` 固定constant保存值，`bindNativeObjectSources` 仅为原生summary originals分支绑定已匹配路径/SHA/原件ID；其他native business_object明确not_supported。`finance-calculation.mjs` 按后端expectedSourceVersions核实际snapshot，版本不符不向子脚本放行；方法记录保留matchedSources，计算记录保留methodSourceVersionChecks，后置变化/未知副作用核原执行。资产/结转方法的结构化account_set与解释notes见bootstrap。
-- 账套绑定：[business-session.mjs](../05-reconstruction/codex/hosts/shared/business-session.mjs) 校验实际账库、账套、本期，绑定中的 `memoryPath` 由账库文件、实例和账套确定。Claude [启动器](../05-reconstruction/codex/hosts/claude-code/launcher.mjs) 传原生 `autoMemoryDirectory`，[hook](../05-reconstruction/codex/hosts/claude-code/business-memory-hook.mjs) 仅管理会话身份绑定。Pi、dsh、ZCode 使用各自的文件工具。
+- [宿主会话入口](../05-reconstruction/codex/hosts/shared/business-session.mjs)选择启动器。[账套绑定](../05-reconstruction/codex/hosts/shared/business-session-binding.mjs)校验实际账库、账套、本期，绑定中的 `memoryPath` 由账库文件、实例和账套确定。Claude [启动器](../05-reconstruction/codex/hosts/claude-code/launcher.mjs) 传原生 `autoMemoryDirectory`，[hook](../05-reconstruction/codex/hosts/claude-code/business-memory-hook.mjs) 仅管理会话身份绑定。Pi、dsh、ZCode 使用各自的文件工具。
 - 按需方法与案例：[业务参考](../plugins/finance/skills/shared/references/business-memory.md)；[business-memory-acceptance.mjs](../06-workbench/scripts/business-memory-acceptance.mjs) 验证已选方法接续。
 - 相关验证：[账库方法存储](../06-workbench/test/business-memory-storage.test.mjs)、[账库方法端到端](../06-workbench/test/business-memory-e2e.test.mjs)、[Claude argv](../06-workbench/test/host-claude-argv.test.mjs)。宿主参数配置与模型实际原生读写分别验证。
 - 接续投影：`06-workbench/server/finance-period-review-contracts.mjs`、`finance-period-review.mjs` 与 direct MCP 注册；同范围固定只读投影、分页覆盖、未知及未决保留，未绑定记录分支不确认企业或整期状态。发现元数据：`05-reconstruction/codex/mcp/finance-mcp/skill-metadata.mjs` 解析实际 frontmatter，`skills_list.entries` 保留有效性状态。

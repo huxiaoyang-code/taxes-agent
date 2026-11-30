@@ -16,7 +16,7 @@ const root = resolve(here,'../..');
 const workbench = join(root,'06-workbench');
 const helper = join(workbench,'test/helpers/refactor-baseline-case.mjs');
 const expected = readJson(join(workbench,'test/fixtures/refactor-baseline/expected.json'));
-const {values} = parseArgs({options:{candidate:{type:'string',default:'HEAD'}}});
+const {values} = parseArgs({options:{candidate:{type:'string',default:'HEAD'},'same-seal-as':{type:'string'}}});
 const git = args => execFileSync('git',args,{cwd:root,maxBuffer:128*1024*1024});
 function commit(ref) {
   const id = git(['rev-parse','--verify','--end-of-options',ref+'^{commit}']).toString().trim();
@@ -24,6 +24,7 @@ function commit(ref) {
   return id;
 }
 const base = commit(expected.baselineCommit), candidate = commit(values.candidate);
+const previous = values['same-seal-as'] === undefined ? null : commit(values['same-seal-as']);
 const parent = join(workbench,'.agent-runs');
 mkdirSync(parent,{recursive:true});
 const run = mkdtempSync(join(parent,'step0-'));
@@ -110,13 +111,14 @@ async function exercise(repo,label,fixture) {
   writeJson(join(dir,'papers-compared.json'),papers);
   writeJson(join(dir,'cold-post.json'),{annualPages,page:pageWire,receipt:receiptWire,localValue,posted});
   finishRound(dir);
-  report.rounds[label] = {codeDigest:month.codeDigest,paperHashes:[month.rawPaperSha256,year.rawPaperSha256],
+  const paperHashes = [month.rawPaperSha256,year.rawPaperSha256];
+  report.rounds[label] = {codeDigest:month.codeDigest,paperHashes,
     tools:raw.tools.length,monthlyVouchers:raw.monthly.vouchers.count,annualVouchers:raw.annual.vouchers.count,
     coldRead:page.provenance.recovery,posted,sqliteTables:Object.keys(sqlite.tables).length,sqliteRows:Object.values(sqlite.tables).reduce((n,t)=>n+t.rows.length,0),
     fileSha256:Object.fromEntries(['mcp.json','summaries-compared.json','papers-compared.json','sqlite-final.json','cold-post.json'].map(name=>[name,sha(readFileSync(join(dir,name)))]))};
   console.log(label + ' 重启读回且已入账');
   const comparableReceipt = {...receipt,localRef:'<已实际读回凭证的临时引用>'};
-  return {dir,repo,raw,wire,summary,papers,tools:wire.list,sqlite,annualPages,page:pageWire,receipt:withPayload(receiptWire,comparableReceipt),localValue,codeDigest:month.codeDigest,inventory:month.inventory};
+  return {dir,repo,raw,wire,summary,papers,paperHashes,tools:wire.list,sqlite,annualPages,page:pageWire,receipt:withPayload(receiptWire,comparableReceipt),localValue,codeDigest:month.codeDigest,inventory:month.inventory};
 }
 
 function difference(a,b) {
@@ -139,7 +141,7 @@ function compare(a,b,label) {
   for (const key of ['summary','papers','sqlite','tools','annualPages','page','receipt','localValue']) result[key] = difference(a[key],b[key]);
   if (a.codeDigest === b.codeDigest) {
     result.rawSummaries = difference(a.wire,b.wire);
-    result.rawPaperHashes = difference(report.rounds.A0.paperHashes,report.rounds[label].paperHashes);
+    result.rawPaperHashes = difference(a.paperHashes,b.paperHashes);
   }
   report.comparisons[label] = result;
   const failed = Object.entries(result).filter(([,v])=>v.count);
@@ -247,6 +249,17 @@ try {
   assert.equal(oldDiff.count,0,'旧月底稿及年度底稿读回差异 '+JSON.stringify(oldDiff));
   if (result.codeDigest === a.codeDigest) requireParity(a,result,'candidate');
   else requireSealedParity(a,result,'candidate');
+  if (previous) {
+    report.previous = previous;
+    const prior = await exercise(extractRevision(previous,'source-previous'),'previous',fixture);
+    assert.equal(result.codeDigest,prior.codeDigest,'本环改变了预期沿用的底稿封条');
+    requireParity(prior,result,'previousToCandidate');
+    const priorRead = await checkOld(prior.repo,'previous',prior,prior.codeDigest,fixture);
+    const currentRead = await checkOld(repo,'previous-in-candidate',prior,result.codeDigest,fixture);
+    const delta = difference(priorRead,currentRead);
+    report.seals['previous-in-candidate'].responseDiff = delta;
+    assert.equal(delta.count,0,'上一环的月底稿、年度底稿在本环读回有差异');
+  }
   checkInputs();
   report.passed = true;
 } catch(error) {

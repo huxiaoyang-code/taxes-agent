@@ -784,6 +784,8 @@ const correctionModule = "06-workbench/server/voucher-correction-proof.mjs";
 const correctionGuide = "plugins/finance/skills/reconciliation/references/voucher-correction.md";
 const correctionOcr = "06-workbench/server/voucher-correction-ocr.ps1";
 const claudeDiscoveryCheck = "06-workbench/scripts/claude-direct-discovery.mjs";
+const hostSessionEntry = "05-reconstruction/codex/hosts/shared/business-session.mjs";
+const hostSessionBinding = "05-reconstruction/codex/hosts/shared/business-session-binding.mjs";
 const BUNDLE_KIND = "local-product-source-bundle";
 const bundleCompare = (a, b) => a < b ? -1 : a > b ? 1 : 0;
 const bundleError = (code, path = null) => new StageError(code, { details: path === null ? null : { path } });
@@ -798,7 +800,7 @@ function bundlePathAllowed(path, schemaVersion) {
   if (!bundlePathWellFormed(path)) return false;
   const backendSource = /^06-workbench\/(server|public)\/.+/.test(path);
   if (schemaVersion === 1) return backendBundleFiles.includes(path) || backendSource;
-  if (requiredBundleFiles(schemaVersion).includes(path) || path === correctionGuide || path === correctionOcr || path === claudeDiscoveryCheck) return true;
+  if (requiredBundleFiles(schemaVersion).includes(path) || path === correctionGuide || path === correctionOcr || path === claudeDiscoveryCheck || path === hostSessionBinding) return true;
   if (!backendSource || path.split("/").some(generatedDirectory)) return false;
   return /^06-workbench\/server\/.+\.mjs$/.test(path)
     || /^06-workbench\/public\/(?:app\.js|index\.html|styles\.css)$/.test(path);
@@ -885,6 +887,8 @@ export function inspectReleaseBundle(releasePath) {
   const packageJson = JSON.parse(readBundleFile(root, "06-workbench/package.json").toString("utf8"));
   // 新包随 npm 命令交付真实宿主检查。
   if (schemaVersion >= 2 && packageJson.scripts?.['check:claude-direct']) paths.push(claudeDiscoveryCheck);
+  // 同为第 4 版的旧宿主包在入口内实现绑定，新入口引用的同级模块须一并交付。
+  if (schemaVersion >= 2 && /\bfrom\s*['"]\.\/business-session-binding\.mjs['"]/.test(readBundleFile(root, hostSessionEntry).toString("utf8"))) paths.push(hostSessionBinding);
   const walk = (rel, depth = 0) => {
     const path = join(root, ...rel.split("/"));
     const audit = auditDirectoryRoot(path, "bundle_source_directory");

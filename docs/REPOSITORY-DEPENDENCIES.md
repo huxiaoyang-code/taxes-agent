@@ -48,8 +48,9 @@ flowchart LR
   DIRECT --> METHODS
   STDIO -. 读取会话绑定 .-> SCOPE["business-session"]
   METHODS -. 按需读取 .-> METHOD_DB["business-memory-storage"]
-  CLAUDE["Claude launcher"] --> SCOPE
-  SCOPE -. 启动与接续 .-> CLAUDE
+  SCOPE --> BINDING["business-session-binding"]
+  SCOPE -. 启动与接续 .-> CLAUDE["Claude launcher"]
+  CLAUDE --> BINDING
   DIRECT -. 期间复核 .-> REVIEW["finance-period-review"]
   REVIEW -->|"taxSummary / workpaperLedgerAmounts"| DIRECT
   LOG --> EVIDENCE["business-evidence"]
@@ -62,12 +63,11 @@ flowchart LR
 
 ## 源码循环
 
-Step 0 的静态导入有 2 组循环，纳入动态导入共 6 组。调用取证改造后分别剩 **1 组**和 **5 组**。下表列出尚存的强连通分量。
+Step 0 的静态导入有 2 组循环，纳入动态导入共 6 组。调用取证改造后分别剩 1 组和 5 组，宿主启动改造后分别剩 **1 组**和 **4 组**。下表列出尚存的强连通分量。
 
 | 类型 | 闭环与代表符号 |
 | --- | --- |
 | 静态 7 文件 · 扩展后 10 文件 | `local-audit-storage` 与 `local-backup` 双向导入。另一支经 `local-write-lock`、`local-batch-storage` 回到审计。静态成员还含 `auxiliary-storage`、`bank-storage`、`business-memory-storage`。动态边并入 `db`、`import-storage`、`local-restore-batch`。 |
-| 延迟 · 6 文件 | `business-session` 动态加载四宿主启动器及 Claude hook，启动器或 hook 再引用 `prepareBoundBusinessSession` 或 `loadBoundBusinessSession`。 |
 | 延迟 · 2 文件 | `agency-business-rules` 引用 `agency-tax-rules`，`calculateAgencyAnnualAdjustments` 再动态读取 `replayAgencyFinancials`。 |
 | 延迟 · 3 文件 | `direct-finance` 动态进入 `finance-period-review`，后者回用金额投影。`vat-period-handoff` 经 `loadRecord` / `safeFile` 连入同组。 |
 | 延迟 · 2 文件 | `agent-tools` 在请求时取 `finance-model-entry.callModelTool`，模型入口将 `callAgentTool` 作为默认原生调用。 |
@@ -82,7 +82,8 @@ Step 0 的静态导入有 2 组循环，纳入动态导入共 6 组。调用取�
 | [money](../06-workbench/server/money.mjs) | 27 | 0 | `parseMoney` 等金额基础合同。 |
 | [direct-finance](../06-workbench/server/direct-finance.mjs) | 3 | 24 | `callDirectFinanceTool` 汇集不同业务入口。 |
 | [local-audit-storage](../06-workbench/server/local-audit-storage.mjs) | 18 | 8 | `executePreparedOperation`、`withAuditSavepoint` 连接事务与恢复。 |
-| [business-session](../05-reconstruction/codex/hosts/shared/business-session.mjs) | 15 | 7 | `prepareBoundBusinessSession` 核实会话身份与记忆路径。 |
+| [business-session](../05-reconstruction/codex/hosts/shared/business-session.mjs) | 10 | 6 | 为已生成工作区提供稳定入口，按需加载各宿主启动器和 Claude hook。 |
+| [business-session-binding](../05-reconstruction/codex/hosts/shared/business-session-binding.mjs) | 6 | 2 | 从实际账库核实会话身份、审计目录与记忆路径。 |
 | [MCP server](../05-reconstruction/codex/mcp/finance-mcp/server.mjs) | 0 | 21 | `callTool`、`executeRecordedTool` 组合目录、验证、分派与记录。 |
 | [business-memory](../06-workbench/server/business-memory.mjs) | 5 | 11 | 依据账套与版本准备、读取、审阅和执行方法。 |
 | [finance-skill-assets](../06-workbench/server/finance-skill-assets.mjs) | 4 | 0 | 中文 Skill 与受控旧资源名的随包声明。 |
@@ -92,7 +93,7 @@ Step 0 的静态导入有 2 组循环，纳入动态导入共 6 组。调用取�
 ```sh
 npm ci --prefix tools/dependency-cycles --ignore-scripts
 node tools/dependency-cycles/check.mjs
-node tools/dependency-cycles/check.mjs --before 6bd74a4 --after HEAD --removed 06-workbench/server/finance-call-chain.mjs
+node tools/dependency-cycles/check.mjs --before 23ae166 --after HEAD --removed 05-reconstruction/codex/hosts/shared/business-session.mjs
 ```
 
-Step 0 共 262 个文件、734 条静态边和 827 条含字面量动态导入的边。第 1 环后为 263 个文件、735 条静态边及 828 条含字面量动态导入的边。枚举四个宿主适配器后共有 832 条边。报告另列依赖操作者参数或外部 SDK 的运行时加载点。新增未能归类的加载点会使体检失败。
+Step 0 共 262 个文件、734 条静态边和 827 条含字面量动态导入的边。第 2 环后为 264 个文件、736 条静态边及 829 条含字面量动态导入的边。枚举四个宿主适配器后共有 833 条边。报告另列依赖操作者参数或外部 SDK 的运行时加载点。新增未能归类的加载点会使体检失败。

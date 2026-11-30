@@ -4,7 +4,7 @@ import {fileURLToPath} from 'node:url';
 import {spawn} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
 import {PERIOD_TASK_ROUTING} from '../shared/task-routing.mjs';
-import {BUSINESS_MEMORY_ROUTING,sessionPath,prepareBoundBusinessSession,loadBoundBusinessSession} from '../shared/business-session.mjs';
+import {BUSINESS_MEMORY_ROUTING,sessionPath,prepareBoundBusinessSession,loadBoundBusinessSession} from '../shared/business-session-binding.mjs';
 
 const HELP='node start-pi.mjs --pi-root <absolute @earendil-works/pi-coding-agent package> [--check | --task-file <absolute task.txt> [--json] [--tools <explicit subset>]]\n默认启动官方 deepseek/deepseek-flash 交互主 Agent；--check 不调用模型。';
 export const MAIN_TOOLS=['read','write','edit',process.platform==='win32'?'powershell':'bash','tool_search','mcp__finance__finance_rules','mcp__finance__skills_read'];

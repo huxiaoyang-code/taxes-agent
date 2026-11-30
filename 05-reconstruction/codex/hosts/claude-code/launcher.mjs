@@ -4,7 +4,7 @@ import {isAbsolute,join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {randomUUID} from 'node:crypto';
 import {spawn} from 'node:child_process';
-import {loadBoundBusinessSession,prepareBoundBusinessSession,readHostJson,sessionPath} from '../shared/business-session.mjs';
+import {loadBoundBusinessSession,prepareBoundBusinessSession,readHostJson,sessionPath} from '../shared/business-session-binding.mjs';
 import {assertClaudeSessionBinding,claudeBusinessHooks} from './business-memory-hook.mjs';
 
 const fail=code=>{throw Object.assign(new Error(code),{code});};
