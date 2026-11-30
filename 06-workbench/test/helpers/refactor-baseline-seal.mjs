@@ -88,5 +88,5 @@ export function inspectPaper(repo, audit, summary, annual = false) {
       month.dependencyDigest = '<已核验依赖摘要>';
     }
   } else comparablePaper.codeDigest = '<已核验代码摘要>';
-  return {summary:comparableSummary,paper:comparablePaper,codeDigest,rawPaperSha256:descriptor.sha256,rawSummary:summary};
+  return {summary:comparableSummary,paper:comparablePaper,inventory,codeDigest,rawPaperSha256:descriptor.sha256,rawSummary:summary};
 }

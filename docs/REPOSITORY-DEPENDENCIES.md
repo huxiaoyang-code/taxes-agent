@@ -54,18 +54,18 @@ flowchart LR
   REVIEW -->|"taxSummary / workpaperLedgerAmounts"| DIRECT
   LOG --> EVIDENCE["business-evidence"]
   EVIDENCE --> DETAILS["direct-finance-details"]
-  DETAILS --> LOG
+  DETAILS --> CTX["finance-call-context"]
+  LOG --> CTX
 ```
 
 [工具目录](../05-reconstruction/codex/mcp/finance-mcp/direct-tool-catalog.mjs) · [Skill 清单](../06-workbench/server/finance-skill-assets.mjs) · [会话绑定](../05-reconstruction/codex/hosts/shared/business-session.mjs) · [原生记忆](../06-workbench/server/business-memory.mjs)
 
 ## 源码循环
 
-静态导入有 **2 组**，纳入字面量动态导入后共 **6 组**。表中是强连通分量的代表边及成员范围。
+Step 0 的静态导入有 2 组循环，纳入动态导入共 6 组。调用取证改造后分别剩 **1 组**和 **5 组**。下表列出尚存的强连通分量。
 
 | 类型 | 闭环与代表符号 |
 | --- | --- |
-| 静态 · 3 文件 | `finance-call-chain` → `business-evidence` → `direct-finance-details` → `finance-call-chain`，分别涉及 `captureBusinessEvidence`、`captureWorkpaperAmount`、`annotateFinanceCall`。 |
 | 静态 7 文件 · 扩展后 10 文件 | `local-audit-storage` 与 `local-backup` 双向导入。另一支经 `local-write-lock`、`local-batch-storage` 回到审计。静态成员还含 `auxiliary-storage`、`bank-storage`、`business-memory-storage`。动态边并入 `db`、`import-storage`、`local-restore-batch`。 |
 | 延迟 · 6 文件 | `business-session` 动态加载四宿主启动器及 Claude hook，启动器或 hook 再引用 `prepareBoundBusinessSession` 或 `loadBoundBusinessSession`。 |
 | 延迟 · 2 文件 | `agency-business-rules` 引用 `agency-tax-rules`，`calculateAgencyAnnualAdjustments` 再动态读取 `replayAgencyFinancials`。 |
@@ -87,4 +87,12 @@ flowchart LR
 | [business-memory](../06-workbench/server/business-memory.mjs) | 5 | 11 | 依据账套与版本准备、读取、审阅和执行方法。 |
 | [finance-skill-assets](../06-workbench/server/finance-skill-assets.mjs) | 4 | 0 | 中文 Skill 与受控旧资源名的随包声明。 |
 
-用 Serena 2.1.0 和 TypeScript 5.9.3 索引 JS/TS 文件，采用 TypeScript AST 提取静态导入、再导出和字面量动态导入。文件对去重后用 Tarjan 算法求强连通分量。排除 `test/`、`tests/`、`evals/`、`fixtures/`、`upstream/` 和 `*-test.mjs` 后，运行源码有 **261 个文件、734 条静态边、827 条扩展边**。注册配置、文件访问和非字面量动态加载按实际入口核对。
+从仓库根运行以下命令。体检使用 TypeScript 5.9.3 的语法树解析运行源码，按文件对去重，再用 Tarjan 算法求强连通分量。默认命令只有在总环数为零时才返回成功。逐环命令另核对消失的成员组及所有剩余组的完整成员。
+
+```sh
+npm ci --prefix tools/dependency-cycles --ignore-scripts
+node tools/dependency-cycles/check.mjs
+node tools/dependency-cycles/check.mjs --before 6bd74a4 --after HEAD --removed 06-workbench/server/finance-call-chain.mjs
+```
+
+Step 0 共 262 个文件、734 条静态边和 827 条含字面量动态导入的边。第 1 环后为 263 个文件、735 条静态边及 828 条含字面量动态导入的边。枚举四个宿主适配器后共有 832 条边。报告另列依赖操作者参数或外部 SDK 的运行时加载点。新增未能归类的加载点会使体检失败。

@@ -1,0 +1,11 @@
+{
+  "name": "finance-dependency-check",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "check": "node check.mjs"
+  },
+  "dependencies": {
+    "typescript": "5.9.3"
+  }
+}

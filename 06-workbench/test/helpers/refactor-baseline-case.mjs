@@ -11,6 +11,7 @@ import {validateModelEnvelope} from '../../../05-reconstruction/codex/mcp/financ
 
 const enterpriseKey = 'SYNTHETIC-STEP0';
 const clock = fileURLToPath(new URL('./refactor-baseline-clock.cjs', import.meta.url));
+const witness = fileURLToPath(new URL('./refactor-baseline-hash-witness.cjs', import.meta.url));
 export const writeJson = (path, value) => writeFileSync(path, JSON.stringify(value, null, 2) + '\n', {flag:'wx'});
 export const readJson = path => JSON.parse(readFileSync(path, 'utf8'));
 
@@ -23,7 +24,8 @@ export function childEnv(live, stage, apiBase = 'http://127.0.0.1:1') {
     HOST:'127.0.0.1', PORT:'0', WORKBENCH_DATA_DIR:join(live,'data'),
     FINANCE_DATABASE_PATH:join(live,'data','workbench.db'), FINANCE_AUDIT_DIR:join(live,'audit'),
     FINANCE_SOURCE_ROOT:join(live,'inputs'), FINANCE_API_BASE:apiBase, STEP0_FIXTURE_STAGE:stage,
-    NODE_OPTIONS:'--require ' + JSON.stringify(clock.replaceAll('\\','/'))};
+    STEP0_HASH_WITNESSES:join(live,'..','hash-witnesses'),
+    NODE_OPTIONS:[clock,witness].map(file=>'--require '+JSON.stringify(file.replaceAll('\\','/'))).join(' ')};
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
