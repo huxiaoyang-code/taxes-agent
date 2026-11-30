@@ -34,3 +34,10 @@ node test/helpers/compare-refactor-tests.mjs --baseline <Step0日志目录> --ca
 node test/helpers/period-review-history.mjs record 5eb21ee
 node test/helpers/period-review-history.mjs compare HEAD <第一条命令输出的目录>
 ```
+
+模型与原生入口使用上一环对账产出的合成已入账库。两次调用分别读取同一张分录，核对投影、完整原文、错误及引用在同一进程与重启后的行为。对照保留所有字段，仅映射两个实际读回并核验绑定的随机引用。
+
+```sh
+node test/helpers/model-tools-parity.mjs record <上一环工作树> <上一环对账的step0目录>
+node test/helpers/model-tools-parity.mjs compare <本环工作树> <第一条命令输出的目录>
+```

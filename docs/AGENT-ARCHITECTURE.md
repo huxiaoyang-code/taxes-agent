@@ -45,6 +45,8 @@ Agent 根据目标自主调查与选择工具；后台没有为它建立新的�
 | 财税 MCP | `mcp/finance-mcp/server.mjs`、`direct-tools.mjs`、`direct-tool-catalog.mjs` | 默认 direct 工具面、输入校验、真实模块分派、模型投影 |
 | 原生业务 | `06-workbench/server/direct-finance.mjs`、`agency-business.mjs`、`accounting.mjs` | 已支持的底稿/税费/凭证/账簿/报表计算与受控写入 |
 
+工作台原有 `agent-tools.mjs` 入口从 `agent-tools-raw.mjs` 导出原生工具。模型调用按需加载 `finance-model-entry.mjs`，该入口复用原生执行，签发、读取与撤销本机引用共用同一进程内的引用池。
+
 四宿主共用的 `finance_vat_plan` 从明确账套、决策日与本机来源映射构造逐票候选，按 Agent 给出的两个计划逐月调用一般计税算式。来源索引、预测条件和账期结果可按调用编号复核。模拟只读打开现库；正式确认、申报及缴款由业务的实际回执证明。
 
 已绑定工作区的调用记录按账库文件、实例和账套隔离，换月后从同一目录取回会计交接。宿主会话及其 MCP 使用绑定中核实的 `auditDir`。既有明确目录和绑定前已产生的资料沿用原址，接续步骤见[启动指南](../05-reconstruction/codex/hosts/START-HERE.md)。

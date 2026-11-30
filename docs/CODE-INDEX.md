@@ -68,7 +68,7 @@
 ## 服务与网页入口
 
 - HTTP 路由：[server.mjs](../06-workbench/server/server.mjs) 的 `api`，包括 `/api/account-sets`、`/api/import/parse`、`/agent/tools/` 与 `/agent/model-tools/`；网页入口 [index.html](../06-workbench/public/index.html)、[app.js](../06-workbench/public/app.js)。
-- Agent 分派：[agent-tools.mjs](../06-workbench/server/agent-tools.mjs) 的 `AGENT_TOOL_NAMES`、`callAgentTool`、`callAgentModelTool`。
+- 工具分派仍从 [agent-tools.mjs](../06-workbench/server/agent-tools.mjs) 导出 `AGENT_TOOL_NAMES`、`callAgentTool` 和 `callAgentModelTool`。原生注册表与执行在 [agent-tools-raw.mjs](../06-workbench/server/agent-tools-raw.mjs)，模型入口复用该模块的 `callAgentTool`。
 - 依赖与 npm 命令：[package.json](../06-workbench/package.json)。CLI 参数见各脚本的帮助 / 参数解析；仅在明确任务与数据范围内执行。
 
 <a id="account-import"></a>

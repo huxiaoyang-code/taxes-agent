@@ -56,6 +56,9 @@ flowchart LR
   VAT -->|"loadRecord / safeFile"| REVIEW
   REVIEW --> AMOUNTS["workpaper-amounts"]
   DIRECT --> AMOUNTS
+  AGENT["agent-tools"] -. 模型投影 .-> MODEL["finance-model-entry"]
+  MODEL --> RAW["agent-tools-raw"]
+  AGENT --> RAW
   LOG --> EVIDENCE["business-evidence"]
   EVIDENCE --> DETAILS["direct-finance-details"]
   DETAILS --> CTX["finance-call-context"]
@@ -66,13 +69,12 @@ flowchart LR
 
 ## 源码循环
 
-Step 0 有 2 组静态循环，纳入动态导入共 6 组。拆开调用取证、四宿主启动和期间复核后，总数依次降至 5、4、3 组，目前其中 1 组含静态循环。下表列出尚存的强连通分量。
+Step 0 有 2 组静态循环，纳入动态导入共 6 组。拆开调用取证、四宿主启动、期间复核以及模型与原生工具后，总数依次降至 5、4、3、2 组，目前其中 1 组含静态循环。下表列出尚存的强连通分量。
 
 | 类型 | 闭环与代表符号 |
 | --- | --- |
 | 静态 7 文件 · 扩展后 10 文件 | `local-audit-storage` 与 `local-backup` 双向导入。另一支经 `local-write-lock`、`local-batch-storage` 回到审计。静态成员还含 `auxiliary-storage`、`bank-storage`、`business-memory-storage`。动态边并入 `db`、`import-storage`、`local-restore-batch`。 |
 | 延迟 · 2 文件 | `agency-business-rules` 引用 `agency-tax-rules`，`calculateAgencyAnnualAdjustments` 再动态读取 `replayAgencyFinancials`。 |
-| 延迟 · 2 文件 | `agent-tools` 在请求时取 `finance-model-entry.callModelTool`，模型入口将 `callAgentTool` 作为默认原生调用。 |
 
 ## 热点与维护范围
 
@@ -95,7 +97,7 @@ Step 0 有 2 组静态循环，纳入动态导入共 6 组。拆开调用取证�
 ```sh
 npm ci --prefix tools/dependency-cycles --ignore-scripts
 node tools/dependency-cycles/check.mjs
-node tools/dependency-cycles/check.mjs --before 5eb21ee --after HEAD --removed 06-workbench/server/finance-period-review.mjs
+node tools/dependency-cycles/check.mjs --before c21fb63 --after HEAD --removed 06-workbench/server/finance-model-entry.mjs
 ```
 
-Step 0 共 262 个文件、734 条静态边和 827 条含字面量动态导入的边。第 3 环后为 265 个文件、738 条静态边及 831 条含字面量动态导入的边。枚举四个宿主适配器后共有 835 条边。报告另列依赖操作者参数或外部 SDK 的运行时加载点。新增未能归类的加载点会使体检失败。
+Step 0 共 262 个文件、734 条静态边和 827 条含字面量动态导入的边。第 4 环后为 266 个文件、739 条静态边及 832 条含字面量动态导入的边。枚举四个宿主适配器后共有 836 条边。报告另列依赖操作者参数或外部 SDK 的运行时加载点。新增未能归类的加载点会使体检失败。

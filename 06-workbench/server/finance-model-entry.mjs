@@ -6,11 +6,10 @@ import { extractOperationMetadata,withRequestMetadata,onBankInvalidation } from 
 //     raw `callAgentTool` 仍然是本机兼容入口，模型通道只经 adapter 的投影信封；
 //   - 本机引用读取（read / compute）由同一个进程级 FinanceOutputPolicy 实例签发，
 //     能力对象（channel）只留在本模块闭包里，**不序列化到 HTTP / 模型 / 日志**；
-//   - 不复制任何业务计算、DB 访问、输入业务校验或事务（全部复用 agent-tools.mjs）。
+//   - 业务计算、DB 访问、输入校验和事务均复用 agent-tools-raw.mjs。
 //
-// 本模块只被 06-workbench/server/server.mjs（HTTP 入口）与本机测试引用。
-// adapter 本身不 import agent-tools，避免循环与额外 DB 初始化。
-import { callAgentTool } from "./agent-tools.mjs";
+// 本机服务和 agent-tools 的模型入口共用下方的进程级实例。
+import { callAgentTool } from "./agent-tools-raw.mjs";
 import { createFinanceModelAdapter } from "./finance-model-adapter.mjs";
 import { FinanceOutputPolicy, OutputPolicyError, safeErrorProjection } from "./finance-output-policy.mjs";
 
