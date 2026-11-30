@@ -7,7 +7,7 @@ import {fileURLToPath} from 'node:url';
 import {parseArgs,isDeepStrictEqual} from 'node:util';
 import {DatabaseSync} from 'node:sqlite';
 import {unzipSync} from 'fflate';
-import {childEnv,details,makeInputs,readAndPost,readJson,snapshot,successful,withClient,writeJson} from '../test/helpers/refactor-baseline-case.mjs';
+import {call,childEnv,details,makeInputs,payload,readAndPost,readJson,snapshot,withClient,withPayload,writeJson} from '../test/helpers/refactor-baseline-case.mjs';
 import {inspectPaper,sha,verifyPostingEvidence} from '../test/helpers/refactor-baseline-seal.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -77,14 +77,15 @@ async function exercise(repo,label,fixture) {
   const dir = join(run,label);
   mkdirSync(dir);
   freshDatabase();
-  const raw = await withClient(repo,live,'issue',async client=>{
+  const wire = await withClient(repo,live,'issue',async client=>{
     const list = await client.rpc('tools/list');
     assert.ok(Array.isArray(list.result?.tools));
-    const monthly = successful(await client.call('finance_workpaper',{manifestPath:fixture.monthly}));
-    const annual = successful(await client.call('finance_annual_workpaper',{manifestPaths:fixture.manifests}));
-    return {tools:list.result.tools,monthly,annual};
+    const monthly = await call(client,'finance_workpaper',{manifestPath:fixture.monthly});
+    const annual = await call(client,'finance_annual_workpaper',{manifestPaths:fixture.manifests});
+    return {list,monthly,annual};
   });
-  writeJson(join(dir,'mcp.json'),raw);
+  writeJson(join(dir,'mcp.json'),wire);
+  const raw = {tools:wire.list.result.tools,monthly:payload(wire.monthly),annual:payload(wire.annual)};
   const audit = join(live,'audit');
   const month = inspectPaper(repo,audit,raw.monthly);
   const year = inspectPaper(repo,audit,raw.annual,true);
@@ -95,16 +96,16 @@ async function exercise(repo,label,fixture) {
   for (const [period,fields] of Object.entries(expected.ledgerAmounts)) {
     for (const [key,value] of Object.entries(fields)) assert.equal(raw[period].ledgerAmounts[key],value,period+'/'+key);
   }
-  const {page,receipt,localValue} = await readAndPost(repo,live,fixture,raw.monthly);
+  const {pageWire,page,receiptWire,receipt,localValue} = await readAndPost(repo,live,fixture,raw.monthly);
   const posted = checkPosted(fixture.target,page);
   verifyPostingEvidence(live,localValue,raw.monthly);
   const sqlite = snapshot(dbFile);
   writeJson(join(dir,'sqlite-final.json'),sqlite);
-  const summary = {monthly:month.summary,annual:year.summary};
+  const summary = {monthly:withPayload(wire.monthly,month.summary),annual:withPayload(wire.annual,year.summary)};
   const papers = {monthly:month.paper,annual:year.paper};
   writeJson(join(dir,'summaries-compared.json'),summary);
   writeJson(join(dir,'papers-compared.json'),papers);
-  writeJson(join(dir,'cold-post.json'),{page,receipt,localValue,posted});
+  writeJson(join(dir,'cold-post.json'),{page:pageWire,receipt:receiptWire,localValue,posted});
   finishRound(dir);
   report.rounds[label] = {codeDigest:month.codeDigest,paperHashes:[month.rawPaperSha256,year.rawPaperSha256],
     tools:raw.tools.length,monthlyVouchers:raw.monthly.vouchers.count,annualVouchers:raw.annual.vouchers.count,
@@ -112,7 +113,7 @@ async function exercise(repo,label,fixture) {
     fileSha256:Object.fromEntries(['mcp.json','summaries-compared.json','papers-compared.json','sqlite-final.json','cold-post.json'].map(name=>[name,sha(readFileSync(join(dir,name)))]))};
   console.log(label + ' 重启读回且已入账');
   const comparableReceipt = {...receipt,localRef:'<已实际读回凭证的临时引用>'};
-  return {dir,raw,summary,papers,tools:raw.tools,sqlite,page,receipt:comparableReceipt,localValue,codeDigest:month.codeDigest};
+  return {dir,raw,wire,summary,papers,tools:wire.list,sqlite,page:pageWire,receipt:withPayload(receiptWire,comparableReceipt),localValue,codeDigest:month.codeDigest};
 }
 
 function difference(a,b) {
@@ -134,7 +135,7 @@ function compare(a,b,label) {
   const result = {};
   for (const key of ['summary','papers','sqlite','tools','page','receipt','localValue']) result[key] = difference(a[key],b[key]);
   if (a.codeDigest === b.codeDigest) {
-    result.rawSummaries = difference(a.raw,b.raw);
+    result.rawSummaries = difference(a.wire,b.wire);
     result.rawPaperHashes = difference(report.rounds.A0.paperHashes,report.rounds[label].paperHashes);
   }
   report.comparisons[label] = result;
@@ -151,19 +152,19 @@ async function checkOld(repo,label,reference,currentDigest,fixture) {
   freshDatabase();
   cpSync(join(reference.dir,'audit'),join(live,'audit'),{recursive:true});
   const before = snapshot(dbFile);
-  const statuses = {};
+  const statuses = {}, responses = {};
   await withClient(repo,live,'old-read',async client=>{
     for (const [kind,period] of [['monthly',fixture.target.period],['annual','2026-12']]) {
       const summary = reference.raw[kind], paper = join(live,'audit/artifacts',summary.evidence.callRef,'workpaper.json');
       const oldHash = sha(readFileSync(paper));
       assert.equal(oldHash,summary.evidence.result.sha256);
       const reply = await details(client,{...fixture.target,period},summary);
+      responses[kind] = reply;
       if (currentDigest !== reference.codeDigest) {
-        assert.equal(reply.isError,true);
-        assert.match(reply.text,/finance_details_version_changed/);
+        assert.equal(payload(reply,{error:true}).error,'finance_details_version_changed');
         statuses[kind] = 'finance_details_version_changed';
       } else {
-        const result = successful(reply);
+        const result = payload(reply);
         assert.equal(result.provenance.callId,summary.evidence.callRef);
         assert.ok(result.rows.length>0);
         statuses[kind] = 'readable';
@@ -172,7 +173,7 @@ async function checkOld(repo,label,reference,currentDigest,fixture) {
     }
   });
   assert.ok(isDeepStrictEqual(before,snapshot(dbFile)),'查旧底稿改变了账库');
-  writeJson(join(dir,'old-receipts.json'),statuses);
+  writeJson(join(dir,'old-receipts.json'),{statuses,responses});
   finishRound(dir);
   report.seals[label] = statuses;
 }

@@ -20,7 +20,7 @@ export function childEnv(live, stage, apiBase = 'http://127.0.0.1:1') {
     if (/^(FINANCE_|WORKBENCH_|STEP0_)|^NODE_OPTIONS$/i.test(key)) delete env[key];
   }
   return {...env, FINANCE_MCP_PROFILE:'direct', FINANCE_QUERY_DISCOVERY:'canonical', FINANCE_SKILL_DISCOVERY:'focused',
-    PORT:'0', WORKBENCH_DATA_DIR:join(live,'data'),
+    HOST:'127.0.0.1', PORT:'0', WORKBENCH_DATA_DIR:join(live,'data'),
     FINANCE_DATABASE_PATH:join(live,'data','workbench.db'), FINANCE_AUDIT_DIR:join(live,'audit'),
     FINANCE_SOURCE_ROOT:join(live,'inputs'), FINANCE_API_BASE:apiBase, STEP0_FIXTURE_STAGE:stage,
     NODE_OPTIONS:'--require ' + JSON.stringify(clock.replaceAll('\\','/'))};
@@ -81,13 +81,31 @@ export async function withClient(repo, live, stage, action, apiBase) {
   finally {await client.close();}
 }
 
-export function successful(reply) {
-  assert.equal(reply.isError, false, reply.text?.slice(0,1200));
-  return reply.structured ?? reply.data;
+export function call(client,name,args) {
+  return client.rpc('tools/call',{name,arguments:args});
+}
+
+export function payload(reply,{error=false}={}) {
+  assert.equal(reply.jsonrpc,'2.0');
+  assert.ok(reply.result,JSON.stringify(reply.error));
+  assert.equal(reply.result.isError === true,error,reply.result.content?.[0]?.text?.slice(0,1200));
+  const value = reply.result.structuredContent;
+  assert.ok(value);
+  assert.equal(reply.result.content[0].type,'text');
+  assert.equal(reply.result.content[0].text,JSON.stringify(value,null,2),'MCP 文本与结构化内容不一致');
+  return value;
+}
+
+// 只映射已验证的封条值或已实际解引用的随机票据，保留整包的元数据、附加内容和 JSON-RPC 外层。
+export function withPayload(reply,value) {
+  const result = structuredClone(reply);
+  result.result.structuredContent = value;
+  result.result.content[0].text = JSON.stringify(value,null,2);
+  return result;
 }
 
 export function details(client, target, summary) {
-  return client.call('finance_workpaper_details',{target,artifactRef:summary.vouchers.detailRef,section:'vouchers',offset:0,limit:1});
+  return call(client,'finance_workpaper_details',{target,artifactRef:summary.vouchers.detailRef,section:'vouchers',offset:0,limit:1});
 }
 
 async function withBackend(repo, live, action) {
@@ -114,7 +132,8 @@ async function withBackend(repo, live, action) {
 
 export async function readAndPost(repo, live, fixture, summary) {
   return withBackend(repo,live,url=>withClient(repo,live,'read-and-post',async client=>{
-    const page = successful(await details(client,fixture.target,summary));
+    const pageWire = await details(client,fixture.target,summary);
+    const page = payload(pageWire);
     assert.equal(page.provenance.callId,summary.evidence.callRef);
     assert.equal(page.provenance.recovery,'verified_call_record');
     const entries = page.rows[0].entries;
@@ -127,9 +146,10 @@ export async function readAndPost(repo, live, fixture, summary) {
           sources:[{calculation:{artifactRef:summary.vouchers.detailRef,voucherIndex:0,entryIndex:i,field}}]});
       }
     }
-    const receipt = successful(await client.call('voucher_create',{...fixture.target,voucher_date:'2026-03-15',status:'posted',
+    const receiptWire = await call(client,'voucher_create',{...fixture.target,voucher_date:'2026-03-15',status:'posted',
       summary:'合成费用入账',entries:entries.map(({code,debit,credit})=>({code,debit,credit})),
-      businessEvidence:{businessLabel:'合成费用',method:'日期取原件、分录取已签发底稿',mappings}}));
+      businessEvidence:{businessLabel:'合成费用',method:'日期取原件、分录取已签发底稿',mappings}});
+    const receipt = payload(receiptWire);
     assert.ok(validateModelEnvelope(receipt).ok);
     assert.equal(receipt.ok,true);
     assert.equal(receipt.applied,true);
@@ -141,7 +161,7 @@ export async function readAndPost(repo, live, fixture, summary) {
     const local = await response.json();
     assert.equal(local.channel,'local');
     assert.equal(local.value.id,receipt.projection.voucherId);
-    return {page,receipt,localValue:local.value};
+    return {pageWire,page,receiptWire,receipt,localValue:local.value};
   },url));
 }
 
@@ -153,9 +173,20 @@ export function snapshot(path) {
     assert.equal(db.prepare('PRAGMA integrity_check').get().integrity_check,'ok');
     assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(),[]);
     const schema = db.prepare('SELECT type,name,tbl_name,sql FROM sqlite_schema ORDER BY type,name').all();
+    const rowidTables = new Set(db.prepare('PRAGMA main.table_list').all()
+      .filter(table => table.wr === 0).map(table => table.name));
     const tables = {};
     for (const {name,type} of schema) if (type === 'table') {
-      const stmt = db.prepare('SELECT * FROM '+quote(name));
+      let fields = '*';
+      if (rowidTables.has(name)) {
+        const declared = new Set(db.prepare('SELECT name FROM pragma_table_xinfo(?)').all(name).map(c => c.name.toLowerCase()));
+        const alias = ['_rowid_','rowid','oid'].find(key => !declared.has(key));
+        assert.ok(alias,'无法读取原生 rowid 的表 '+name);
+        let label = '@sqlite-rowid';
+        while (declared.has(label)) label += '_';
+        fields += ', '+quote(alias)+' AS '+quote(label);
+      }
+      const stmt = db.prepare('SELECT '+fields+' FROM '+quote(name));
       stmt.setReadBigInts(true);
       stmt.setReturnArrays(true);
       const rows = stmt.all().map(row=>row.map(value=>typeof value==='bigint'?{integer:value.toString()}:
@@ -163,7 +194,8 @@ export function snapshot(path) {
       rows.sort((a,b)=>Buffer.compare(Buffer.from(JSON.stringify(a)),Buffer.from(JSON.stringify(b))));
       tables[name]={columns:stmt.columns().map(c=>c.name),rows};
     }
-    return {schema,userVersion:db.prepare('PRAGMA user_version').get().user_version,
+    return {schema,journalMode:db.prepare('PRAGMA main.journal_mode').get().journal_mode,
+      userVersion:db.prepare('PRAGMA user_version').get().user_version,
       applicationId:db.prepare('PRAGMA application_id').get().application_id,tables};
   } finally {db.close();}
 }

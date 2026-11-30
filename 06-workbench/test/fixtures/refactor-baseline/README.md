@@ -3,6 +3,7 @@
 在 `06-workbench` 安装锁文件指定的依赖，使用支持 `node:sqlite` 的 Node 环境运行。已验证 Node 24.15.0。脚本通过 Git 读取已提交的版本，测试进程需要能连接本机回环地址。
 
 ```sh
+node --test test/refactor-baseline-comparison.test.mjs
 node scripts/check-refactor-baseline.mjs
 node scripts/check-refactor-baseline.mjs --candidate <commit>
 ```
@@ -16,4 +17,4 @@ node scripts/check-refactor-baseline.mjs --candidate <commit>
 - **严格门禁的反例**。凭证入账会留存底稿字节摘要。在上述临时注释对照中，入账证据摘要及 SQLite 的 10 个审计、备份和记忆单元格随版本而变。脚本要求严格门禁能发现并报告这些差异。真实候选的 SQLite 表结构、每列及每行始终按零差异验收。
 - **实际候选**。用相同入口重放已提交的候选。原件、摘要、底稿业务内容、冷启动读回、凭证回执、全部表与审计数据任一项有差异即返回非零。进程内随机回执引用先按原值实际解引用，再比较其指向的完整结果。
 
-此语料覆盖一个合成小企业、每月一笔未付费用、年度汇总和一张正式入账凭证。仓库原有的四项验收命令另行运行并记录退出状态。
+此语料覆盖一个合成小企业、每月一笔未付费用、年度汇总和一张正式入账凭证。[历史测试实测结果](historical-tests.json)保存了基线提交上四项原有命令的退出状态、失败用例或套件名称，以及本机原始日志的 SHA-256。
