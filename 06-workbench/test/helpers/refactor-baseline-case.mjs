@@ -104,8 +104,8 @@ export function withPayload(reply,value) {
   return result;
 }
 
-export function details(client, target, summary) {
-  return call(client,'finance_workpaper_details',{target,artifactRef:summary.vouchers.detailRef,section:'vouchers',offset:0,limit:1});
+export function details(client, target, summary, offset=0, limit=1) {
+  return call(client,'finance_workpaper_details',{target,artifactRef:summary.vouchers.detailRef,section:'vouchers',offset,limit});
 }
 
 async function withBackend(repo, live, action) {
@@ -130,8 +130,20 @@ async function withBackend(repo, live, action) {
   } finally {clearTimeout(timer);child.kill();await closed;}
 }
 
-export async function readAndPost(repo, live, fixture, summary) {
+export async function readAndPost(repo, live, fixture, summary, annualSummary) {
   return withBackend(repo,live,url=>withClient(repo,live,'read-and-post',async client=>{
+    const annualPages = [], total = annualSummary.vouchers.count, limit = 5;
+    for (let offset=0;offset<total;offset+=limit) {
+      const wire = await details(client,{...fixture.target,period:'2026-12'},annualSummary,offset,limit);
+      const page = payload(wire);
+      assert.equal(page.provenance.recovery,'verified_call_record');
+      assert.equal(page.provenance.callId,annualSummary.evidence.callRef);
+      assert.equal(page.total,total);
+      assert.equal(page.offset,offset);
+      assert.equal(page.rows.length,Math.min(limit,total-offset));
+      assert.equal(page.nextOffset,offset+limit<total?offset+limit:null);
+      annualPages.push(wire);
+    }
     const pageWire = await details(client,fixture.target,summary);
     const page = payload(pageWire);
     assert.equal(page.provenance.callId,summary.evidence.callRef);
@@ -161,7 +173,7 @@ export async function readAndPost(repo, live, fixture, summary) {
     const local = await response.json();
     assert.equal(local.channel,'local');
     assert.equal(local.value.id,receipt.projection.voucherId);
-    return {pageWire,page,receiptWire,receipt,localValue:local.value};
+    return {annualPages,pageWire,page,receiptWire,receipt,localValue:local.value};
   },url));
 }
 

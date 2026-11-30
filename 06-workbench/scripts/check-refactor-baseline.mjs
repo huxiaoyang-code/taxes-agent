@@ -96,7 +96,7 @@ async function exercise(repo,label,fixture) {
   for (const [period,fields] of Object.entries(expected.ledgerAmounts)) {
     for (const [key,value] of Object.entries(fields)) assert.equal(raw[period].ledgerAmounts[key],value,period+'/'+key);
   }
-  const {pageWire,page,receiptWire,receipt,localValue} = await readAndPost(repo,live,fixture,raw.monthly);
+  const {annualPages,pageWire,page,receiptWire,receipt,localValue} = await readAndPost(repo,live,fixture,raw.monthly,raw.annual);
   const posted = checkPosted(fixture.target,page);
   verifyPostingEvidence(live,localValue,raw.monthly);
   const sqlite = snapshot(dbFile);
@@ -105,7 +105,7 @@ async function exercise(repo,label,fixture) {
   const papers = {monthly:month.paper,annual:year.paper};
   writeJson(join(dir,'summaries-compared.json'),summary);
   writeJson(join(dir,'papers-compared.json'),papers);
-  writeJson(join(dir,'cold-post.json'),{page:pageWire,receipt:receiptWire,localValue,posted});
+  writeJson(join(dir,'cold-post.json'),{annualPages,page:pageWire,receipt:receiptWire,localValue,posted});
   finishRound(dir);
   report.rounds[label] = {codeDigest:month.codeDigest,paperHashes:[month.rawPaperSha256,year.rawPaperSha256],
     tools:raw.tools.length,monthlyVouchers:raw.monthly.vouchers.count,annualVouchers:raw.annual.vouchers.count,
@@ -113,7 +113,7 @@ async function exercise(repo,label,fixture) {
     fileSha256:Object.fromEntries(['mcp.json','summaries-compared.json','papers-compared.json','sqlite-final.json','cold-post.json'].map(name=>[name,sha(readFileSync(join(dir,name)))]))};
   console.log(label + ' 重启读回且已入账');
   const comparableReceipt = {...receipt,localRef:'<已实际读回凭证的临时引用>'};
-  return {dir,raw,wire,summary,papers,tools:wire.list,sqlite,page:pageWire,receipt:withPayload(receiptWire,comparableReceipt),localValue,codeDigest:month.codeDigest};
+  return {dir,raw,wire,summary,papers,tools:wire.list,sqlite,annualPages,page:pageWire,receipt:withPayload(receiptWire,comparableReceipt),localValue,codeDigest:month.codeDigest};
 }
 
 function difference(a,b) {
@@ -133,7 +133,7 @@ function difference(a,b) {
 }
 function compare(a,b,label) {
   const result = {};
-  for (const key of ['summary','papers','sqlite','tools','page','receipt','localValue']) result[key] = difference(a[key],b[key]);
+  for (const key of ['summary','papers','sqlite','tools','annualPages','page','receipt','localValue']) result[key] = difference(a[key],b[key]);
   if (a.codeDigest === b.codeDigest) {
     result.rawSummaries = difference(a.wire,b.wire);
     result.rawPaperHashes = difference(report.rounds.A0.paperHashes,report.rounds[label].paperHashes);
@@ -176,6 +176,7 @@ async function checkOld(repo,label,reference,currentDigest,fixture) {
   writeJson(join(dir,'old-receipts.json'),{statuses,responses});
   finishRound(dir);
   report.seals[label] = statuses;
+  return responses;
 }
 
 try {
@@ -197,11 +198,12 @@ try {
   const a = await exercise(baselineRepo,'A0',fixture);
   const repeat = await exercise(baselineRepo,'A1',fixture);
   requireParity(a,repeat,'A1');
+  const oldReadable = await checkOld(baselineRepo,'A0',a,a.codeDigest,fixture);
   const control = extractRevision(base,'source-control');
   appendFileSync(join(control,'06-workbench/server/agency-tax-rules.mjs'),'\n// Step 0 合成版本对照。\n');
   const changed = await exercise(control,'seal-control',fixture);
   assert.notEqual(changed.codeDigest,a.codeDigest,'对照样本必须触发现有版本封条');
-  await checkOld(control,'seal-control',a,changed.codeDigest,fixture);
+  const oldRejected = await checkOld(control,'seal-control',a,changed.codeDigest,fixture);
   // 这份临时注释只用于检验封条和严格门禁。真实候选始终走 requireParity。
   const detected = compare(a,changed,'seal-control');
   assert.deepEqual(detected.map(([area])=>area),['sqlite','localValue']);
@@ -222,7 +224,10 @@ try {
   report.seals['seal-control'].strictGate = 'rejected';
   const repo = extractRevision(candidate,'source-candidate');
   const result = await exercise(repo,'candidate',fixture);
-  await checkOld(repo,'candidate',a,result.codeDigest,fixture);
+  const oldCandidate = await checkOld(repo,'candidate',a,result.codeDigest,fixture);
+  const oldDiff = difference(result.codeDigest === a.codeDigest ? oldReadable : oldRejected,oldCandidate);
+  report.seals.candidate.responseDiff = oldDiff;
+  assert.equal(oldDiff.count,0,'旧月底稿及年度底稿读回差异 '+JSON.stringify(oldDiff));
   requireParity(a,result,'candidate');
   checkInputs();
   report.passed = true;
