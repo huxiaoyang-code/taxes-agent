@@ -888,7 +888,8 @@ export function inspectReleaseBundle(releasePath) {
   // 新包随 npm 命令交付真实宿主检查。
   if (schemaVersion >= 2 && packageJson.scripts?.['check:claude-direct']) paths.push(claudeDiscoveryCheck);
   // 同为第 4 版的旧宿主包在入口内实现绑定，新入口引用的同级模块须一并交付。
-  if (schemaVersion >= 2 && /\bfrom\s*['"]\.\/business-session-binding\.mjs['"]/.test(readBundleFile(root, hostSessionEntry).toString("utf8"))) paths.push(hostSessionBinding);
+  const hostEntryBytes = schemaVersion >= 2 ? readBundleFile(root, hostSessionEntry) : null;
+  if (hostEntryBytes && /\bfrom\s*['"]\.\/business-session-binding\.mjs['"]/.test(hostEntryBytes.toString("utf8"))) paths.push(hostSessionBinding);
   const walk = (rel, depth = 0) => {
     const path = join(root, ...rel.split("/"));
     const audit = auditDirectoryRoot(path, "bundle_source_directory");
@@ -908,7 +909,7 @@ export function inspectReleaseBundle(releasePath) {
   walk("06-workbench/server");
   walk("06-workbench/public");
   const files = [...new Set(paths)].sort(bundleCompare).map((rel) => {
-    const buffer = readBundleFile(root, rel);
+    const buffer = rel === hostSessionEntry ? hostEntryBytes : readBundleFile(root, rel);
     return { path: rel, bytes: buffer.length, sha256: createHash("sha256").update(buffer).digest("hex") };
   });
   const bundleManifest = { schemaVersion, kind: BUNDLE_KIND, packageVersion: String(packageJson.version ?? ""), files };
