@@ -4,8 +4,10 @@ import { assertRestoreWritable } from './local-restore-control.mjs';
 import { randomUUID } from 'node:crypto';
 import { lstatSync, realpathSync, statSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
-import { acquireLock, releaseLock, renewLock, assertFence, batchError, validResourceKey } from './local-batch-storage.mjs';
-import { hasActiveAuditExecution } from './local-audit-storage.mjs';
+import { FAIL, positive, batchTech, LOCAL_BATCH_COMPONENT, batchError, validResourceKey } from './local-batch-schema.mjs';
+import { isProcessAlive } from './local-batch-maintenance.mjs';
+import { withCommitFence } from './local-commit-fence.mjs';
+import { hasActiveAuditExecution, withAuditSavepoint } from './local-audit-storage.mjs';
 import { normalizeEnterpriseIdentity } from './enterprise-identity.mjs';
 const groups=new WeakMap(), active=new WeakMap(), pendingCleanup=new WeakMap(), cleanupTimers=new WeakMap();
 const fail=code=>{throw batchError(code);};
@@ -73,10 +75,10 @@ export function withWriteResources(db,handle,fn) {
  const g=groups.get(handle);assertGroup(db,g);const old=active.get(db);
  if(old&&old!==g)fail('lock_capability_invalid');
  active.set(db,g);
- try {const value=fn();if(value&&typeof value.then==='function')fail('lock_async_transaction');assertGroup(db,g);return value;}
+ try {const value=withCommitFence(db,()=>assertGroup(db,g),fn);if(value&&typeof value.then==='function')fail('lock_async_transaction');assertGroup(db,g);return value;}
  finally {if(old)active.set(db,old);else active.delete(db);}
 }
-export function assertWriteCommitFence(db) {const g=active.get(db);if(g)assertGroup(db,g);}
+export { assertWriteCommitFence } from './local-commit-fence.mjs';
 function boundKey(db,setId) {if(!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='import_enterprise_account_sets'").get())return null;return db.prepare('SELECT enterprise_key FROM import_enterprise_account_sets WHERE account_set_id=?').get(setId)?.enterprise_key??null;}
 export function domainResources(db,options) {
  const keys=[],request=options.request;
@@ -134,4 +136,69 @@ export function withBatchStageResources(db,options,children,fn) {
  const keys=[...new Set([domainResources(db,options),...children.map(child=>domainResources(db,child))].flat())].sort(resourceOrder),g=active.get(db);
  if(g){assertGroup(db,g);if(keys.some(key=>![...(g.parent?.locks??[]),...g.locks].some(l=>l.resourceKey===key)))fail('lock_resource_missing');return fn();}
  const handle=acquireWriteResources(db,keys);try{return withWriteResources(db,handle,()=>{const current=[...new Set([domainResources(db,options),...children.map(child=>domainResources(db,child))].flat())].sort(resourceOrder);if(JSON.stringify(current)!==JSON.stringify(keys))fail('lock_binding_changed');return fn();});}finally{releaseWriteResources(db,handle);}
+}
+
+const nowIso = () => new Date().toISOString();
+// ---------------------------------------------------------------- 锁 / fencing
+const nowMs = () => Date.now();
+
+/**
+ * 原子申请 / 续租锁。
+ * - 自己已持有：续租（token 不变）；
+ * - 他人在租约内：lock_active；
+ * - 租约已过但 PID 仍存活或无法确认：owner_active（保守拒绝，不按超时抢锁）；
+ * - 租约已过且 PID 确认不存在：递增 fence 接管。
+ */
+export function acquireLock(db, { resourceKey, instance, pid=process.pid, leaseMs = 120000 }) {
+ assertRestoreWritable(db);
+  if(!validResourceKey(resourceKey)||!batchTech(instance)||!positive(pid)||!positive(leaseMs))FAIL('lock_request_invalid');
+  if(db.prepare('SELECT version FROM local_batch_component WHERE component=?').get(LOCAL_BATCH_COMPONENT)?.version!==3)FAIL('migration_requires_backup');
+  const nested=hasActiveAuditExecution(db);
+  if(db.isTransaction&&!nested)FAIL('audit_transaction_conflict');
+  const run=()=>{
+    const row=db.prepare('SELECT * FROM local_batch_locks WHERE resource_key=?').get(resourceKey);
+    const historical=db.prepare('SELECT last_token FROM local_batch_lock_epochs WHERE resource_key=?').get(resourceKey);
+    if(historical&&!positive(historical.last_token))FAIL('lock_epoch_invalid');
+    if(row) {
+      if(!historical||row.fencing_token!==historical.last_token)FAIL('lock_epoch_invalid');
+      const alive=isProcessAlive(Number(row.pid));
+      // 相同的公开 owner/PID 仅用于识别，不是续租能力。
+      if(alive!==false)FAIL(row.lease_expires_at>nowIso()?'lock_active':'owner_active',{resourceKey,pidAlive:alive});
+    }
+    const next=(historical?.last_token??0)+1;if(!positive(next))FAIL('lock_epoch_overflow');
+    const at=nowIso(),expires=new Date(Date.now()+leaseMs).toISOString();
+    db.prepare('INSERT INTO local_batch_lock_epochs VALUES(?,?) ON CONFLICT(resource_key) DO UPDATE SET last_token=excluded.last_token').run(resourceKey,next);
+    db.prepare(`INSERT INTO local_batch_locks VALUES(?,?,?,?,?,?,?) ON CONFLICT(resource_key) DO UPDATE SET owner_instance=excluded.owner_instance,fencing_token=excluded.fencing_token,pid=excluded.pid,acquired_at=excluded.acquired_at,heartbeat_at=excluded.heartbeat_at,lease_expires_at=excluded.lease_expires_at`).run(resourceKey,instance,next,pid,at,at,expires);
+    return {token:next,acquired:true,takeover:!!row,previousOwner:row?.owner_instance};
+  };
+  if(nested)return withAuditSavepoint(db,run);
+  db.exec('BEGIN IMMEDIATE');try{const out=run();db.exec('COMMIT');return out;}catch(e){try{db.exec('ROLLBACK');}catch{}throw e;}
+}
+
+export function renewLock(db, { resourceKey, instance, token, leaseMs = 120000 }, capability) {
+ assertRestoreWritable(db);
+  if(!authorizesResourceRenewal(db,capability,{resourceKey,instance,token}))FAIL('lock_capability_invalid');
+  const at = new Date(nowMs()).toISOString();
+  const expires = new Date(nowMs() + leaseMs).toISOString();
+  const info = db.prepare(`UPDATE local_batch_locks SET heartbeat_at=?, lease_expires_at=?
+      WHERE resource_key=? AND owner_instance=? AND fencing_token=?`)
+    .run(at, expires, resourceKey, instance, token);
+  if (Number(info.changes) !== 1) FAIL("fence_lost", { resourceKey });
+  return { renewed: true };
+}
+
+export function releaseLock(db, { resourceKey, instance, token }) {
+ assertRestoreWritable(db);
+  const info = db.prepare(`DELETE FROM local_batch_locks
+      WHERE resource_key=? AND owner_instance=? AND fencing_token=?`)
+    .run(resourceKey, instance, token);
+  return Number(info.changes) === 1;
+}
+
+/** 事务内 fence 校验：旧 token / 旧 owner 一律 fence_lost（必须在 BEGIN IMMEDIATE 内调用）。 */
+export function assertFence(db, { resourceKey, instance, token }) {
+  const row = db.prepare(`SELECT l.owner_instance, l.fencing_token, e.last_token FROM local_batch_locks l JOIN local_batch_lock_epochs e USING(resource_key) WHERE resource_key=?`).get(resourceKey);
+  if (!row || row.owner_instance !== instance || Number(row.fencing_token) !== Number(token) || row.last_token!==token) {
+    FAIL("fence_lost", { resourceKey, expectedToken: token, actual: row ? { owner: row.owner_instance, token: Number(row.fencing_token) } : null });
+  }
 }

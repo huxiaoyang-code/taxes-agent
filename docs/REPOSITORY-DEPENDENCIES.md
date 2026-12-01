@@ -72,11 +72,7 @@ flowchart LR
 
 ## 源码循环
 
-Step 0 有 2 组静态循环，纳入动态导入共 6 组。依次拆开调用取证、四宿主启动、期间复核、模型与原生工具、年度税务后，总数降至 5、4、3、2、1 组。下表列出尚存的强连通分量。
-
-| 类型 | 闭环与代表符号 |
-| --- | --- |
-| 静态 7 文件 · 扩展后 10 文件 | `local-audit-storage` 与 `local-backup` 双向导入。另一支经 `local-write-lock`、`local-batch-storage` 回到审计。静态成员还含 `auxiliary-storage`、`bank-storage`、`business-memory-storage`。动态边并入 `db`、`import-storage`、`local-restore-batch`。 |
+Step 0 有 2 组静态循环，纳入动态导入共 6 组。依次拆开调用取证、四宿主启动、期间复核、模型与原生工具、年度税务、存储与恢复后，总数分别为 5、4、3、2、1、0 组。全库门禁分别检查静态导入、字面量动态导入和枚举宿主后的完整图。
 
 ## 热点与维护范围
 
@@ -87,7 +83,7 @@ Step 0 有 2 组静态循环，纳入动态导入共 6 组。依次拆开调用�
 | [offline-material-adapters](../06-workbench/server/offline-material-adapters.mjs) | 36 | 4 | `fields`、`validateScope`、`normalizeMaterial` 跨领域复用。 |
 | [money](../06-workbench/server/money.mjs) | 27 | 0 | `parseMoney` 等金额基础合同。 |
 | [direct-finance](../06-workbench/server/direct-finance.mjs) | 2 | 25 | `callDirectFinanceTool` 汇集不同业务入口。 |
-| [local-audit-storage](../06-workbench/server/local-audit-storage.mjs) | 18 | 8 | `executePreparedOperation`、`withAuditSavepoint` 连接事务与恢复。 |
+| [local-audit-storage](../06-workbench/server/local-audit-storage.mjs) | 16 | 12 | `executePreparedOperation`、`withAuditSavepoint` 负责审计事务和回滚。 |
 | [business-session](../05-reconstruction/codex/hosts/shared/business-session.mjs) | 10 | 6 | 为已生成工作区提供稳定入口，按需加载各宿主启动器和 Claude hook。 |
 | [business-session-binding](../05-reconstruction/codex/hosts/shared/business-session-binding.mjs) | 6 | 2 | 从实际账库核实会话身份、审计目录与记忆路径。 |
 | [MCP server](../05-reconstruction/codex/mcp/finance-mcp/server.mjs) | 0 | 21 | `callTool`、`executeRecordedTool` 组合目录、验证、分派与记录。 |
@@ -98,8 +94,8 @@ Step 0 有 2 组静态循环，纳入动态导入共 6 组。依次拆开调用�
 
 ```sh
 npm ci --prefix tools/dependency-cycles --ignore-scripts
-node tools/dependency-cycles/check.mjs
-node tools/dependency-cycles/check.mjs --before 6edc335 --after HEAD --removed 06-workbench/server/agency-tax-rules.mjs
+npm run check:cycles
+node tools/dependency-cycles/check.mjs --before f95646a --after HEAD --removed 06-workbench/server/local-audit-storage.mjs
 ```
 
-Step 0 共 262 个文件、734 条静态边和 827 条含字面量动态导入的边。第 5 环后为 267 个文件、742 条静态边及 835 条含字面量动态导入的边。枚举四个宿主适配器后共有 839 条边。报告另列依赖操作者参数或外部 SDK 的运行时加载点。新增未能归类的加载点会使体检失败。
+Step 0 共 262 个运行文件、734 条静态边和 827 条含字面量动态导入的边。第 6 环后共 280 个运行文件、776 条静态边、865 条含字面量动态导入的边。枚举四个宿主适配器后共有 869 条边。报告另列依赖操作者参数或外部 SDK 的运行时加载点。新增未能归类的加载点会使体检失败。

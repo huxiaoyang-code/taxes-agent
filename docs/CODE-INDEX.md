@@ -146,6 +146,8 @@
 
 ## 审计、写锁、批处理与备份恢复
 
+提交前的写锁校验由 `assertWriteCommitFence` 执行。银行失败批次通过 `markBatchFailed` 写入，恢复计划通过 `validateRestorePlan` 核对目标实例、每项作业及输入。[提交校验](../06-workbench/server/local-commit-fence.mjs) · [银行失败写回](../06-workbench/server/bank-batch-failure.mjs) · [恢复计划](../06-workbench/server/local-restore-plan.mjs) · [四场景对账入口](../06-workbench/test/helpers/check-storage-recovery.mjs)
+
 - 审计 / 锁：[local-audit.mjs](../06-workbench/server/local-audit.mjs) 的 `serializeAuditResult`；[local-audit-operation.mjs](../06-workbench/server/local-audit-operation.mjs)；[local-write-lock.mjs](../06-workbench/server/local-write-lock.mjs) 的 `acquireWriteResources`、`withDomainWrite`。
 - 批处理：[local-batch-runner.mjs](../06-workbench/server/local-batch-runner.mjs) 的 `createAndRun`、`resumeJob`；备份恢复：[local-backup.mjs](../06-workbench/server/local-backup.mjs) 的 `activateRestoreTarget`；[local-restore-control.mjs](../06-workbench/server/local-restore-control.mjs) 的 `inspectRestoreControl`。
 - 命令行入口（CLI）：[local-audit](../06-workbench/scripts/local-audit.mjs)、[local-batch](../06-workbench/scripts/local-batch.mjs)、[local-backup](../06-workbench/scripts/local-backup.mjs)。测试：[local-audit](../06-workbench/test/local-audit.test.mjs)、[local-write-lock](../06-workbench/test/local-write-lock.test.mjs)、[local-batch-domain](../06-workbench/test/local-batch-domain.test.mjs)、[local-backup](../06-workbench/test/local-backup.test.mjs)、[local-restore-domain](../06-workbench/test/local-restore-domain.test.mjs)。

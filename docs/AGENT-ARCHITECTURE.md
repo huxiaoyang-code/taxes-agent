@@ -88,6 +88,8 @@ Agent 根据目标自主调查与选择工具；后台没有为它建立新的�
 
 原生 `local-audit-coordinator.mjs` / `local-audit-storage.mjs` 继续负责账库写入的操作身份、请求/结果摘要、凭证引用与事务恢复。它与自动 MCP 记录职责不同，既不替换原生写审计，也不要求 Agent 手工维护审计。
 
+写入时，持锁者在同步作用域登记提交前的锁校验，审计和批量事务在提交边界执行它。银行导入回滚后，审计在新的事务内一并记录失败批次与失败回执。恢复到新库时，备份模块读取各组件的结构契约、核验恢复计划，并在私有凭据有效的事务内执行迁移和写入激活凭据。[提交前锁校验](../06-workbench/server/local-commit-fence.mjs) · [银行失败写回](../06-workbench/server/bank-batch-failure.mjs) · [恢复计划](../06-workbench/server/local-restore-plan.mjs)
+
 ## 人工核对顺序
 
 1. **账本金额**：企业、账套、期间、科目与关键余额，明确草稿和已入账。
