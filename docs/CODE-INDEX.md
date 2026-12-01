@@ -154,6 +154,7 @@ MCP 运行源码进入工作台的唯一导入目标是[内部门面](../06-work
 
 - 审计 / 锁：[local-audit.mjs](../06-workbench/server/local-audit.mjs) 的 `serializeAuditResult`；[local-audit-operation.mjs](../06-workbench/server/local-audit-operation.mjs)；[local-write-lock.mjs](../06-workbench/server/local-write-lock.mjs) 的 `acquireWriteResources`、`withDomainWrite`。
 - 批处理：[local-batch-runner.mjs](../06-workbench/server/local-batch-runner.mjs) 的 `createAndRun`、`resumeJob`；备份恢复：[local-backup.mjs](../06-workbench/server/local-backup.mjs) 的 `activateRestoreTarget`；[local-restore-control.mjs](../06-workbench/server/local-restore-control.mjs) 的 `inspectRestoreControl`。
+- 批量报表整套查询与回退：本机 CLI 用 `reports-current --data-dir <目录> --account-set-id <账套ID> --period <YYYY-MM>` 取回当前版本和文件，`reports-rollback` 额外要求提供该版本的 `--job-key`。[版本选择与回退](../06-workbench/server/local-batch-report-versions.mjs) · [跨进程功能测试](../06-workbench/test/local-batch-report-versions.test.mjs)
 - 命令行入口（CLI）：[local-audit](../06-workbench/scripts/local-audit.mjs)、[local-batch](../06-workbench/scripts/local-batch.mjs)、[local-backup](../06-workbench/scripts/local-backup.mjs)。测试：[local-audit](../06-workbench/test/local-audit.test.mjs)、[local-write-lock](../06-workbench/test/local-write-lock.test.mjs)、[local-batch-domain](../06-workbench/test/local-batch-domain.test.mjs)、[local-backup](../06-workbench/test/local-backup.test.mjs)、[local-restore-domain](../06-workbench/test/local-restore-domain.test.mjs)。
 
 <a id="model-output-boundary"></a>

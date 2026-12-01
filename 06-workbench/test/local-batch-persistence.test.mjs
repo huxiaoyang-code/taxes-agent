@@ -8,7 +8,7 @@
  *  E. 崩溃真实新进程恢复：导入 commit 后 checkpoint 前、计提 / 结转事务中、产物发布后 checkpoint 前
  *     （子进程 SIGKILL + 测试可控同步点），重启只继续未完成阶段，业务 / 来源 / 文件 / 状态一致。
  *  F. 两 CLI 竞争与 fence：同 jobKey 同时 start、同账套两任务、租约过期旧 owner 仍活（保守拒绝）、
- *     确认死 owner 接管（fence 递增）、旧 token / 旧 attempt 迟到提交被拒；取消在同步写边界与渲染阶段。
+ *     确认死 owner 接管（fence 递增）、旧 token / 旧 attempt 迟到提交被拒；账务阶段可取消，整套报表继续生成。
  *  G. 输入 / 证据失效：原资料被改 / 消失、快照 hash 被改、凭证被反过账 / 删除、完成文件丢失，
  *     稳定拒绝或 needs_review，只重做报表、不重做会计。
  *  H. 持久化与备份依赖：既有库缺批量结构时拒绝自动建表（migration_requires_backup /
@@ -201,7 +201,7 @@ function reopenPeriod(dataDir, setId) {
 /** 程序式执行器（仅测试用）：可在指定同步点注入 kill / pause，不进入 CLI / HTTP。 */
 const RUN_JOB_CODE = `
 import { dirname } from "node:path";
-import { existsSync } from "node:fs";
+import { existsSync, writeFileSync } from "node:fs";
 import * as storage from "./server/local-batch-storage.mjs";
 const manifestPath = process.env.MANIFEST_PATH;
 const outDir = process.env.OUT_DIR;
@@ -214,12 +214,12 @@ const runner = await import("./server/local-batch-runner.mjs");
 const hooks = {};
 const mode = process.env.HOOK_MODE || "";
 const kill = () => process.kill(process.pid, "SIGKILL");
-const pause = () => {
-  const gate = process.env.GATE_FILE;
+const pauseAt = (gate) => {
   const deadline = Date.now() + 30000;
   const cell = new Int32Array(new SharedArrayBuffer(4));
   while (!existsSync(gate) && Date.now() < deadline) Atomics.wait(cell, 0, 0, 50);
 };
+const pause = () => pauseAt(process.env.GATE_FILE);
 if (mode === "kill-after-import") hooks.afterStageCommit = ({stage,result})=>{if(stage.stage_key.startsWith('import:')&&result?.status==='succeeded')kill();};
 if (mode === "kill-in-import") hooks.afterImportCommit=kill;
 if (mode === "kill-in-depreciation") hooks.inDepreciationTransaction = kill;
@@ -249,7 +249,19 @@ if (mode === "draft-after-check") {
 }
 if (mode === "kill-after-publish") hooks.afterArtifactPublish = kill;
 if (mode === "pause-after-import") hooks.afterStageCommit=({stage,result})=>{if(stage.stage_key.startsWith('import:')&&result?.status==='succeeded')pause();};
-if (mode === "pause-after-report-stage") hooks.afterReportStage = pause;
+if (mode === "pause-mixed-report") hooks.beforeArtifactPublish = () => {
+  const gate = process.env.GATE_FILE + ".first";
+  if (!existsSync(gate)) {
+    writeFileSync(gate + ".running", "ready");
+    pauseAt(gate);
+  }
+};
+if (mode === "pause-after-report-stage" || mode === "pause-mixed-report") hooks.afterReportStage = ({value}) => {
+  if (value.status === storage.STAGE_STATUS.SUCCEEDED && !existsSync(process.env.GATE_FILE)) {
+    writeFileSync(process.env.GATE_FILE + ".ready", value.stageKey);
+    pause();
+  }
+};
 if (mode === "pause-after-stage") hooks.afterStageCommit = pause;
 try{const result = await runner.createAndRun({
   manifest: validated.manifest,
@@ -785,19 +797,17 @@ await test("F5 旧 token / 旧 attempt 迟到提交被 fence 拒绝，不覆盖�
   } finally { db.close(); }
 });
 
-await test("F6 渲染阶段取消：cancel_requested 由执行者确认，已提交动作不倒撤", async () => {
+await test("F6 整套报表生成中及完成后拒绝取消，全部报表按原证据发布", async () => {
   const dataDir = join(ROOT, "f6-data");
   const outDir = join(ROOT, "f6-out");
   primeDataDir(dataDir);
-  const spec = { itemKey: "item-1", enterpriseKey: "91350000CANCEL001A", name: "取消渲染", revenue: 1000, other: 0, capital: 10000 };
+  const spec = { itemKey: "item-1", enterpriseKey: "91350000CANCEL001A", name: "整套报表" };
   const [fixture] = createFixture(dataDir, [spec]);
   const gate = join(ROOT, "f6-gate");
   const manifestPath = writeManifest("f6", jobManifest({
-    jobKey: "cancel-render",
+    jobKey: "cancel-render", concurrency: 1,
     items: [itemFor(fixture, spec, {
       period: "2026-01",
-      imports: [{ batchId: `${spec.enterpriseKey}-b1`, mode: "append", confirmNewBinding: true, payload: payloadFor(spec) }],
-      carryforward: { yearEnd: false },
       reports: ["balance-sheet", "income-statement", "trial-balance", "cash-flow-statement", "ledger"].map((kind) => ({
         kind, formats: ["csv", "xlsx"], ...(kind === "ledger" ? { code: "1002" } : {}),
       })),
@@ -806,34 +816,103 @@ await test("F6 渲染阶段取消：cancel_requested 由执行者确认，已提
   const running = spawnNode(RUN_JOB_CODE, {
     env: { WORKBENCH_DATA_DIR: dataDir, MANIFEST_PATH: manifestPath, OUT_DIR: outDir, HOOK_MODE: "pause-after-report-stage", GATE_FILE: gate },
   });
-  await waitFor("第一个报表发布后暂停", () => count(dataDir, `SELECT COUNT(*) FROM local_batch_artifacts WHERE status='published'`) >= 1);
-  const cancel = runCli(["cancel", "--data-dir", dataDir, "--job-key", "cancel-render"]);
-  const cancelJson = cliJson(cancel);
-  assert.equal(cancel.status, 0, cancel.stderr);
-  assert.equal(cancelJson.cancelRequested, true);
-  writeFileSync(gate, "go");
-  const finished = await running.done;
-  assert.equal(finished.status, 0, finished.stderr);
+  const cancel = () => {
+    const result = runCli(["cancel", "--data-dir", dataDir, "--job-key", "cancel-render"]);
+    assert.equal(result.status, 2, result.stdout + result.stderr);
+    assert.equal(cliJson(result).error.code, "report_generation_not_cancellable");
+  };
+  let finished;
+  try {
+    await waitFor("首个报表已生成", () => {
+      assert.equal(running.child.exitCode, null, "执行器在首份报表生成前退出");
+      return existsSync(gate + ".ready");
+    });
+    cancel();
+  } finally {
+    writeFileSync(gate, "go");
+    finished = await running.done;
+  }
+  assert.equal(finished.status, 0, finished.stderr + finished.stdout);
+  cancel();
   const db = openDb(dataDir);
   try {
     const job = db.prepare(`SELECT status, cancel_requested FROM local_batch_jobs WHERE job_key='cancel-render'`).get();
-    assert.equal(job.cancel_requested, 1);
-    assert.equal(job.status, "cancelled");
-    assert.equal(scalar(db, `SELECT COUNT(*) FROM local_batch_stages WHERE status='running'`), 0, "不得留下 running");
-    assert.ok(scalar(db, `SELECT COUNT(*) FROM local_batch_stages WHERE status='cancelled'`) >= 1, "必须有被取消的未完成阶段");
-    // 已成功阶段必须有已发布产物；取消不得回滚导入 / 结转。
-    assert.equal(scalar(db, `SELECT COUNT(*) FROM vouchers WHERE kind IN ('normal','carryforward')`), 2);
+    assert.equal(job.cancel_requested, 0);
+    assert.equal(job.status, "succeeded");
     const succeededReports = db.prepare(`SELECT stage_key, evidence_json FROM local_batch_stages WHERE stage_key LIKE 'report:%' AND status='succeeded'`).all();
+    assert.equal(succeededReports.length, 10, "五种报表的 CSV 和 XLSX 均已生成");
     for (const stage of succeededReports) {
       const evidence = JSON.parse(stage.evidence_json);
       const artifact = db.prepare(`SELECT status, relative_path FROM local_batch_artifacts WHERE artifact_key=?`).get(evidence.artifactKey);
       assert.equal(artifact.status, "published");
-      assert.ok(existsSync(join(outDir, artifact.relative_path)));
+      assert.equal(storage.sha256(readFileSync(join(outDir, artifact.relative_path))), evidence.bytesHash);
     }
-    assert.equal(scalar(db, `SELECT COUNT(*) FROM local_batch_stages WHERE stage_key LIKE 'report:%' AND status='failed'`), 0);
   } finally { db.close(); }
   const status = runCli(["status", "--data-dir", dataDir, "--job-key", "cancel-render"]);
-  assert.equal(cliJson(status).status, "cancelled");
+  assert.equal(cliJson(status).status, "succeeded");
+  const scope = ["--data-dir", dataDir, "--account-set-id", String(fixture.setId), "--period", "2026-01"];
+  const current = runCli(["reports-current", ...scope]);
+  assert.equal(current.status, 0, current.stdout + current.stderr);
+  const set = cliJson(current).current;
+  assert.equal(set.jobKey, "cancel-render");
+  assert.equal(set.files.length, 10);
+  const rollback = runCli(["reports-rollback", ...scope, "--job-key", set.jobKey]);
+  assert.equal(rollback.status, 0, rollback.stdout + rollback.stderr);
+  assert.equal(cliJson(rollback).rolledBack, true);
+  assert.equal(cliJson(rollback).current, null);
+  const after = runCli(["reports-current", ...scope]);
+  assert.equal(after.status, 0, after.stdout + after.stderr);
+  assert.equal(cliJson(after).current, null);
+  for (const file of set.files) assert.equal(storage.sha256(readFileSync(file.path)), file.bytesHash);
+
+  // A 的首份正在发布时，显式 retry 让 B 的导入重新排队，重现作业内两家处在不同阶段。
+  const other = { itemKey: "item-2", enterpriseKey: "91350000CANCEL002B", name: "待导入企业" };
+  const [otherFixture] = createFixture(dataDir, [other]);
+  const mixed = "cancel-mixed";
+  const mixedGate = join(ROOT, "f6-mixed-gate");
+  const mixedManifest = writeManifest(mixed, jobManifest({
+    jobKey: mixed, concurrency: 1,
+    items: [
+      itemFor(fixture, spec, { period: "2026-01", reports: [{ kind: "trial-balance", formats: ["csv", "xlsx"] }] }),
+      itemFor(otherFixture, { ...other, enterpriseKey: "91350000CANCEL003C" }, {
+        period: "2026-01", imports: [{ batchId: "mixed-import", mode: "append", confirmNewBinding: true, payload: {} }],
+      }),
+    ],
+  }));
+  const mixedRun = spawnNode(RUN_JOB_CODE, {
+    env: { WORKBENCH_DATA_DIR: dataDir, MANIFEST_PATH: mixedManifest, OUT_DIR: outDir, HOOK_MODE: "pause-mixed-report", GATE_FILE: mixedGate },
+  });
+  const args = ["--data-dir", dataDir, "--job-key", mixed];
+  try {
+    await waitFor("跨账套任务首份报表已认领", () => {
+      assert.equal(mixedRun.child.exitCode, null, "跨账套任务提前退出");
+      return existsSync(mixedGate + ".first.running");
+    });
+    const retry = runCli(["retry", ...args, "--item", other.itemKey]);
+    assert.equal(retry.status, 0, retry.stdout + retry.stderr);
+    assert.deepEqual(cliJson(retry).reopened.map(row => row.stageKey), ["import:mixed-import"]);
+    const denyCancel = () => {
+      const forbidden = runCli(["cancel", ...args]);
+      assert.equal(forbidden.status, 2, forbidden.stdout + forbidden.stderr);
+      assert.equal(cliJson(forbidden).error.code, "report_generation_not_cancellable");
+    };
+    denyCancel();
+    writeFileSync(mixedGate + ".first", "go");
+    await waitFor("跨账套任务首份已发布、第二份待生成", () => existsSync(mixedGate + ".ready"));
+    denyCancel();
+  } finally {
+    writeFileSync(mixedGate + ".first", "go");
+    writeFileSync(mixedGate, "go");
+    const result = await mixedRun.done;
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+  }
+  const allowed = runCli(["cancel", ...args]);
+  assert.equal(allowed.status, 0, allowed.stdout + allowed.stderr);
+  assert.equal(cliJson(allowed).confirmedStages, 1, "A 整套完成后仍可取消 B 的待执行导入");
+  const mixedStatus = runCli(["status", ...args]);
+  const byItem = cliJson(mixedStatus).items;
+  assert.deepEqual(byItem.find(item => item.itemKey === spec.itemKey).stages.map(stage => stage.status), ["succeeded", "succeeded"]);
+  assert.deepEqual(byItem.find(item => item.itemKey === other.itemKey).stages.map(stage => stage.status), ["cancelled"]);
 });
 
 await test("F7 同步写边界取消：导入已提交保留，后续阶段 cancelled，不伪报已回滚", async () => {
