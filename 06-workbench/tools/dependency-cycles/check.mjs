@@ -68,17 +68,54 @@ function components(graph) {
 const mcpDirectory = '05-reconstruction/codex/mcp/finance-mcp/';
 const facade = '06-workbench/server/finance-mcp-facade.mjs';
 
+// Node 按宿主文件系统解析路径。图中的节点始终使用 Git 登记的原拼写。
+const pathKey = name => process.platform==='win32' ? name.toLowerCase() : name;
+function requireCalls(ast) {
+  const factories = new Set(), modules = new Set(), loaders = new Map();
+  for (const statement of ast.statements) {
+    if (!ts.isImportDeclaration(statement) || !['module','node:module'].includes(statement.moduleSpecifier.text)) continue;
+    const clause = statement.importClause, bindings = clause?.namedBindings;
+    if (clause?.name) modules.add(clause.name.text);
+    if (bindings && ts.isNamespaceImport(bindings)) modules.add(bindings.name.text);
+    if (bindings && ts.isNamedImports(bindings)) for (const name of bindings.elements) {
+      if ((name.propertyName ?? name.name).text==='createRequire') factories.add(name.name.text);
+    }
+  }
+  function factoryCall(node) {
+    if (!node || !ts.isCallExpression(node)) return false;
+    const f = node.expression;
+    return ts.isIdentifier(f) ? factories.has(f.text) : ts.isPropertyAccessExpression(f)
+      && ts.isIdentifier(f.expression) && modules.has(f.expression.text) && f.name.text==='createRequire';
+  }
+  function collect(node) {
+    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && factoryCall(node.initializer))
+      loaders.set(node.name.text,node.initializer);
+    ts.forEachChild(node,collect);
+  }
+  if (factories.size || modules.size) collect(ast);
+  return expression => {
+    if (factoryCall(expression)) return expression;
+    if (ts.isIdentifier(expression)) return loaders.get(expression.text) ?? (expression.text==='require' ? true : null);
+    if (ts.isPropertyAccessExpression(expression) && ts.isIdentifier(expression.expression)
+        && expression.expression.text==='module' && expression.name.text==='require') return true;
+    return null;
+  };
+}
+
 function scan(ref,checkBoundary=false) {
   const {ref:version,files} = loadFiles(ref);
+  const spellings = new Map([...files.keys()].map(path=>[pathKey(path),path]));
+  assert.equal(spellings.size,files.size,'当前文件系统无法区分部分 Git 路径');
   const graphs = Array.from({length:3},()=>new Map([...files.keys()].map(p=>[p,new Set()])));
   const runtimeInputs = [], templateEdges = [], violations = [], facadeImports = [];
   for (const [path,text] of files) {
     const ast = ts.createSourceFile(path,text,ts.ScriptTarget.Latest,true);
     assert.equal(ast.parseDiagnostics.length,0,'源码解析失败 '+path);
+    const getRequire = requireCalls(ast);
     function inspectBoundary(target,node) {
       if (!checkBoundary) return;
-      const forward = path.startsWith(mcpDirectory) && target.startsWith('06-workbench/');
-      const reverse = path.startsWith('06-workbench/server/') && target.startsWith(mcpDirectory);
+      const forward = pathKey(path).startsWith(mcpDirectory) && pathKey(target).startsWith('06-workbench/');
+      const reverse = pathKey(path).startsWith('06-workbench/server/') && pathKey(target).startsWith(mcpDirectory);
       if (!forward && !reverse) return;
       const line = ast.getLineAndCharacterOfPosition(node.getStart(ast)).line+1;
       const entry = {source:path,line,target};
@@ -88,29 +125,34 @@ function scan(ref,checkBoundary=false) {
     function edge(target,level) {
       for (let i=level;i<graphs.length;i++) graphs[i].get(path).add(target);
     }
-    function spec(node,level) {
+    function spec(node,level,loader=true) {
       if (!node) return;
+      if (loader!==true && (ts.isStringLiteralLike(node) ? node.text.startsWith('.') : true)) {
+        const anchor = loader.arguments[0]?.getText(ast);
+        assert.ok(anchor==='import.meta.url' || anchor==='__filename','无法定位本地 createRequire 的基准 '+path+' '+anchor);
+      }
       if (ts.isStringLiteralLike(node)) {
         const value = node.text;
         let name;
+        const fileUrl = /^file:/i.test(value);
+        const absolute = fileUrl || isAbsolute(value);
         if (value.startsWith('.')) {
           const url = new URL(value,pathToFileURL(join(root,path)));
           name = relative(root,fileURLToPath(url)).replaceAll('\\','/');
-        } else if (value.startsWith('file:') || isAbsolute(value)) {
-          name = relative(root,value.startsWith('file:')?fileURLToPath(value):value).replaceAll('\\','/');
-          if (!files.has(name) && !excluded.test(name)) return;
+        } else if (absolute) {
+          name = relative(root,fileUrl?fileURLToPath(value):value).replaceAll('\\','/');
         } else return;
-        if (excluded.test(name)) {inspectBoundary(name,node);return;}
-        const found = [name,name+'.mjs',name+'.js',name+'.ts',name+'/index.js'].find(p=>files.has(p));
+        const found = [name,name+'.mjs',name+'.js',name+'.ts',name+'/index.js'].map(p=>spellings.get(pathKey(p))).find(Boolean);
+        inspectBoundary(found ?? name,node);
+        if (excluded.test(pathKey(name)) || (absolute && !found)) return;
         assert.ok(found,'无法解析本地模块 '+path+' → '+value);
-        inspectBoundary(found,node);
         edge(found,level);
         return;
       }
       if (ts.isTemplateExpression(node) && node.head.text.startsWith('.') && node.templateSpans.length===1) {
         const pattern = posix.normalize(posix.join(posix.dirname(path),node.head.text+'{part}'+node.templateSpans[0].literal.text));
-        const [prefix,suffix] = pattern.split('{part}');
-        const matches = [...files.keys()].filter(p=>p.startsWith(prefix)&&p.endsWith(suffix)&&
+        const [prefix,suffix] = pathKey(pattern).split('{part}');
+        const matches = [...files.keys()].filter(p=>pathKey(p).startsWith(prefix)&&pathKey(p).endsWith(suffix)&&
           !p.slice(prefix.length,suffix?p.length-suffix.length:p.length).includes('/'));
         assert.ok(matches.length>0,'动态入口没有候选文件 '+path+' '+pattern);
         for (const target of matches) {inspectBoundary(target,node);edge(target,2);templateEdges.push([path,target]);}
@@ -123,7 +165,10 @@ function scan(ref,checkBoundary=false) {
     function walk(node) {
       if (ts.isImportDeclaration(node)||ts.isExportDeclaration(node)) spec(node.moduleSpecifier,0);
       else if (ts.isCallExpression(node) && node.expression.kind===ts.SyntaxKind.ImportKeyword) spec(node.arguments[0],1);
-      else if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text==='require') spec(node.arguments[0],0);
+      else if (ts.isCallExpression(node)) {
+        const loader = getRequire(node.expression);
+        if (loader) spec(node.arguments[0],0,loader);
+      }
       ts.forEachChild(node,walk);
     }
     walk(ast);

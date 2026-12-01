@@ -35,6 +35,8 @@ flowchart TD
 
 ## 核心源码依赖
 
+下图记录 Step 2A 收口前的依赖。当前 MCP 只从工作台内部门面导入，门面按调用场景加载具名绑定。[现行调用图](architecture-map.md#模块依赖关系) · [门面与门禁](CODE-INDEX.md)
+
 实线为静态导入，虚线为已定位的字面量 `import()`。下图聚焦宿主、工具合约、技能清单、自动留痕和账套记忆。跨进程调用和实际读写见上图。
 
 ```mermaid
@@ -96,6 +98,8 @@ Step 0 有 2 组静态循环，纳入动态导入共 6 组。依次拆开调用�
 cd 06-workbench/tools/dependency-cycles
 npm ci --ignore-scripts
 npm run check:cycles
+npm run check:mcp-boundary
+npm test
 npm run check:cycles -- --before f95646a --after HEAD --removed 06-workbench/server/local-audit-storage.mjs
 ```
 
