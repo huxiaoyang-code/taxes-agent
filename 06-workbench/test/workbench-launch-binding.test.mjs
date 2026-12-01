@@ -13,11 +13,11 @@ import { buildConfig } from '../../05-reconstruction/codex/hosts/dsh/adapter.mjs
 import { prepareWorkbenchLaunch } from '../server/workbench-launch-binding.mjs';
 
 const serverPath = fileURLToPath(new URL('../server/server.mjs', import.meta.url));
-function fixture(t, port = 8787) {
+function fixture(t, port = 8787, hostname = '127.0.0.1') {
   const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'workbench-launch-')));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const databasePath = join(root, '账库', 'workbench.db');
-  const apiBase = 'http://127.0.0.1:' + port;
+  const apiBase = 'http://' + hostname + ':' + port;
   function generate(name, modelBackend, db = databasePath) {
     const context = createContext({ nodePath: process.execPath, apiBase, modelBackend, databasePath: db, outputDir: join(root, name) });
     writeBundle(context, buildConfig(context));
@@ -114,10 +114,19 @@ test('真实工作台在冲突时不建库，单独启动可在现场端口打�
   assert.equal(existsSync(wrong), false);
   assert.equal(existsSync(databasePath), false);
 
-  // Windows 的 child.kill() 会强行结束进程。由测试父进程触发服务原有的正常关机处理。
+  await withPrintedAddress(workspace, env, async base => {
+    assert.equal(base, apiBase);
+    const db = new DatabaseSync(databasePath, { readOnly: true });
+    try { assert.equal(db.prepare('SELECT COUNT(*) AS n FROM account_sets').get().n, 0); }
+    finally { db.close(); }
+  });
+});
+
+// 按输出的两个入口核对同一地址，并实际打开页面及 API。
+async function withPrintedAddress(cwd, env, verify) {
   const stopSignal = 'data:text/javascript,' + encodeURIComponent("process.once('message', () => process.emit('SIGTERM'))");
   const child = spawn(process.execPath, ['--import', stopSignal, serverPath], {
-    cwd: workspace, env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+    cwd, env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
   });
   const closed = once(child, 'close');
   let stdout = '', stderr = '';
@@ -128,18 +137,38 @@ test('真实工作台在冲突时不建库，单独启动可在现场端口打�
       closed.then(() => { clearTimeout(timer); reject(Error(stderr)); }, reject);
       child.stdout.on('data', bytes => {
         stdout += bytes;
-        if (stdout.includes(apiBase + '/')) { clearTimeout(timer); resolve(); }
+        if (stdout.includes('/agent/tools/<name>')) { clearTimeout(timer); resolve(); }
       });
     });
-    const response = await fetch(apiBase + '/api/meta');
+    const base = stdout.match(/^记账\+报表工作台:\s+(http:\/\/\S+)\/$/m)?.[1];
+    assert.ok(base, stdout);
+    assert.equal(stdout.match(/^Agent 工具入口:\s+(\S+)/m)?.[1], base + '/agent/tools/<name>');
+    assert.equal((await fetch(base + '/')).status, 200);
+    const response = await fetch(base + '/api/meta');
     assert.equal(response.status, 200);
     assert.ok((await response.json()).coa);
-    const db = new DatabaseSync(databasePath, { readOnly: true });
-    try { assert.equal(db.prepare('SELECT COUNT(*) AS n FROM account_sets').get().n, 0); }
-    finally { db.close(); }
+    await verify(base);
   } finally {
     if (child.connected) child.send('stop');
     const killTimer = setTimeout(() => child.kill(), 10000);
     try { await closed; } finally { clearTimeout(killTimer); }
   }
+}
+
+test('IPv6 工作区和手工启动都打印可打开的地址，随机端口取实际分配值', async t => {
+  const probe = createServer();
+  probe.listen(0, '::1');
+  await once(probe, 'listening');
+  const port = probe.address().port;
+  await new Promise(resolve => probe.close(resolve));
+  const { root, apiBase, generate } = fixture(t, port, '[::1]');
+  const workspace = generate('IPv6 工作区', 'builtin');
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(FINANCE_|WORKBENCH_|HOST$|PORT$|NODE_OPTIONS$)/i.test(key)));
+  Object.assign(env, { TEMP: root, TMP: root, TMPDIR: root });
+  await withPrintedAddress(workspace, env, base => assert.equal(base, apiBase));
+  await withPrintedAddress(root, { ...env, HOST:'::1', PORT:'0', WORKBENCH_DATA_DIR:join(root, '手工启动') }, base => {
+    const url = new URL(base);
+    assert.equal(url.hostname, '[::1]');
+    assert.ok(Number(url.port) > 0);
+  });
 });

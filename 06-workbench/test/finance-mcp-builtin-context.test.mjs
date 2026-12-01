@@ -276,6 +276,47 @@ test('同库工作台与生成的宿主读写实际指定账套', async t => {
         assert.fail('宿主不应在错库上启动');
       }), /host_business_binding_mismatch/);
     });
+    await t.test('首次绑账缺库时按工作区端口区分旧工作台、已登记工作台和离线', async () => {
+      const dbPath = join(dir, 'missing-first-bind', 'workbench.db');
+      function prepare(site, expected, extra = {}) {
+        const sessionFile = site.config.env.FINANCE_BUSINESS_SESSION;
+        assert.equal(existsSync(sessionFile), false);
+        const result = spawnSync(process.execPath, [join(site.cwd, 'start-business-session.mjs'),
+          '--account-set-id', String(accountSetId), '--period', '2026-02', '--prepare-only'], {
+          cwd:site.cwd, env:{...process.env,...clean,...site.config.env,...extra}, encoding:'utf8', windowsHide:true, timeout:10000,
+        });
+        assert.ifError(result.error);
+        assert.equal(result.status, 1, result.stderr);
+        assert.match(result.stderr, expected);
+        assert.equal(existsSync(sessionFile), false);
+        assert.equal(existsSync(dbPath), false);
+      }
+      const missing = /Error: finance_target_database_missing/;
+      prepare(workspace('first-bind-registered', {dbPath}), missing);
+      const requests = [];
+      const old = createServer((req,res) => {requests.push(req.url); res.writeHead(503).end();});
+      old.listen(0, '127.0.0.1');
+      await once(old, 'listening');
+      const base = 'http://127.0.0.1:' + old.address().port;
+      let site;
+      try {
+        site = workspace('first-bind-builtin', {base,dbPath});
+        prepare(site, /Error: finance_workbench_restart_required.*工作台和宿主.*同一工作区.*重新启动/);
+        prepare(site, missing, {FINANCE_API_TOKEN:randomUUID()});
+        for (const mode of [null,'http']) prepare(workspace('first-bind-' + (mode ?? 'legacy'), {base,dbPath,mode}), missing);
+        const incomplete = workspace('first-bind-no-host', {base,dbPath});
+        const configFile = join(incomplete.cwd, '.finance', 'host.json');
+        renameSync(configFile, configFile + '.saved');
+        prepare(incomplete, /Error: host_business_file_missing/);
+      } finally {
+        const closed = once(old, 'close');
+        old.close();
+        old.closeAllConnections();
+        await closed;
+      }
+      assert.deepEqual(requests, []);
+      prepare(site, missing);
+    });
     await t.test('同一宿主进程在工作台释放的原端口重查新服务时拒绝错库', async () => {
       await withHost(host, {}, async client => {
         assert.deepEqual(await selected(client, accountSetId, '2026-01', 1, 1), []);

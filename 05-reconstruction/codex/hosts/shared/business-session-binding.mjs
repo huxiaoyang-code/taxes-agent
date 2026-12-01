@@ -39,9 +39,9 @@ export function loadBusinessHost(workspace,{builtinOnly=false,previousInstallati
  if(!samePath(config.mcpEnv.FINANCE_DATABASE_PATH,config.databasePath)||!samePath(config.mcpEnv.FINANCE_AUDIT_DIR,config.auditDir)||!samePath(config.mcpEnv.FINANCE_BUSINESS_SESSION,sessionPath(workspace)))fail('host_business_config_invalid');
  return config;
 }
-// 只在已有绑定因缺库失败后识别同一地址上的旧工作台，离线时保留原错误。
+// 首次绑账和接续已有绑定均以已核实的工作区识别旧工作台，离线时保留原缺库错误。
 export async function boundDatabaseError(error, workspace, checkBinding) {
-  if (error?.code !== 'finance_target_database_missing' || !existsSync(sessionPath(workspace))) return error;
+  if (error?.code !== 'finance_target_database_missing') return error;
   if (!checkBinding) {
     const config = loadBusinessHost(workspace, {builtinOnly:true});
     if (!config || config.mcpEnv.FINANCE_API_TOKEN || process.env.FINANCE_API_TOKEN) return error;

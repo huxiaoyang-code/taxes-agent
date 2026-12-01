@@ -533,10 +533,14 @@ try {
 }
 server.off('request', duringStartup);
 server.on('request', handleRequest);
-// 实际监听端口：PORT=0 时由系统分配，日志必须报告实际端口，测试才能连到本进程。
-const actualPort = server.address().port;
-console.log(`记账+报表工作台:  http://127.0.0.1:${actualPort}/`);
-console.log(`Agent 工具入口:   http://127.0.0.1:${actualPort}/agent/tools/<name>`);
+// 通配地址用于监听，给操作者的链接使用同一地址族的本机回环地址。
+const listener = server.address();
+const localHosts = { '0.0.0.0': '127.0.0.1', '::': '::1' };
+const localHost = localHosts[listener.address] ?? listener.address;
+const urlHost = listener.family === 'IPv6' ? `[${localHost}]` : localHost;
+const baseUrl = `http://${urlHost}:${listener.port}`;
+console.log(`记账+报表工作台:  ${baseUrl}/`);
+console.log(`Agent 工具入口:   ${baseUrl}/agent/tools/<name>`);
 
 // 正常关闭时，只关闭本后端拥有的浏览器进程。
 // 操作系统强制终止无法保证清理，不能声称已经清理。
