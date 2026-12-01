@@ -903,6 +903,17 @@ await test("F6 整套报表生成中及完成后拒绝取消，全部报表按�
         assert.equal(cliJson(forbidden).error.code, "report_generation_not_cancellable");
       };
       denyCancel();
+      if (conflict) {
+        // 渲染子进程仍在同步点，将合成租约推进到已到期，模拟耗时超过一次续租的报表。
+        const db = new DatabaseSync(join(dataDir, "workbench.db"));
+        try {
+          const changed = db.prepare(`UPDATE local_batch_locks SET lease_expires_at=heartbeat_at
+            WHERE resource_key=('job:' || (SELECT id FROM local_batch_jobs WHERE job_key=?)) AND pid=?`)
+            .run(mixed, mixedRun.child.pid);
+          assert.equal(changed.changes, 1);
+        } finally { db.close(); }
+        denyCancel();
+      }
       writeFileSync(mixedGate + ".first", "go");
       await waitFor("跨账套任务首份已结束、第二份待生成", () => existsSync(mixedGate + ".ready"));
       denyCancel();

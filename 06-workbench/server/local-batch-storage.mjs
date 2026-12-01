@@ -923,7 +923,8 @@ export function requestCancel(db, jobKey, { pid = process.pid, instance = newIns
     if (!job) FAIL("job_not_found", { jobKey });
     assertDirectBatchJob(db, job);
     const jobLock = db.prepare(`SELECT * FROM local_batch_locks WHERE resource_key=?`).get(`job:${job.id}`);
-    const ownerActive = !!jobLock && jobLock.lease_expires_at > nowIso() && isProcessAlive(Number(jobLock.pid)) !== false;
+    const ownerMayBeRunning = !!jobLock && isProcessAlive(Number(jobLock.pid)) !== false;
+    const ownerActive = ownerMayBeRunning && jobLock.lease_expires_at > nowIso();
     // 取消针对整个作业。任一企业的当期报表正在生成，都不能因另一家仍有待办而截断。
     const work = db.prepare(`WITH periods AS (
       SELECT
@@ -936,7 +937,7 @@ export function requestCancel(db, jobKey, { pid = process.pid, instance = newIns
       WHERE i.job_id=? GROUP BY s.item_id,s.period
     ) SELECT sum(accounting) AS accounting, sum(reports) AS reports,
         max(rendering > 0 OR (attempted > 0 AND waiting > 0)) AS generating FROM periods`).get(job.id);
-    if (!job.cancel_requested && ((ownerActive && work.generating) || (work.reports > 0 && work.accounting === 0))) {
+    if (!job.cancel_requested && ((ownerMayBeRunning && work.generating) || (work.reports > 0 && work.accounting === 0))) {
       FAIL("report_generation_not_cancellable", { jobKey }, "本作业的报表生成阶段不支持取消，整套生成后可回退。");
     }
     db.prepare(`UPDATE local_batch_jobs SET cancel_requested=1, updated_at=? WHERE id=?`).run(nowIso(), job.id);
