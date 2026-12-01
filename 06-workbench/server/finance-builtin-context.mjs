@@ -1,0 +1,91 @@
+// 宿主显式提供现有账库。仅在本次只读事务内取得作用域与待投影的账套资料。
+import { isAbsolute } from 'node:path';
+import { assertWorkbenchDatabase } from './workbench-endpoint-binding.mjs';
+import { DatabaseSync } from 'node:sqlite';
+import { assertRestoreOpenPath, assertRestoreWritable } from './local-restore-control.mjs';
+import { accountSetProfileForControls } from './period-end-controls.mjs';
+import { getAccountSetEnterprise } from './import-storage.mjs';
+import { annotateFinanceCall } from './finance-call-context.mjs';
+import { callModelTool, MODEL_ADAPTER_VERSION } from './finance-model-adapter.mjs';
+import { safeErrorProjection } from './finance-output-policy.mjs';
+import { currentRequestMetadata, extractOperationMetadata, withRequestMetadata } from './local-audit-coordinator.mjs';
+
+function reject(code) {
+  throw Object.assign(new Error(code), { code });
+}
+
+function openContextDatabase() {
+  const path = process.env.FINANCE_DATABASE_PATH;
+  if (!path || !isAbsolute(path)) reject('finance_target_database_required');
+  try {
+    assertRestoreOpenPath(path);
+    return new DatabaseSync(path, { readOnly: true });
+  } catch {
+    // 此入口不向模型回传路径及操作系统错误。
+    reject('finance_target_database_invalid');
+  }
+}
+
+function checkContextScope(db, args, expectedScope) {
+  const active = db.prepare('SELECT instance_id FROM audit_database_instances WHERE is_active=1').all();
+  if (active.length !== 1 || typeof active[0].instance_id !== 'string' || !active[0].instance_id) {
+    reject('finance_target_instance_ambiguous');
+  }
+  if (!expectedScope) return;
+  const { accountSetId, enterpriseKey, databaseInstanceId } = expectedScope;
+  if (!Number.isSafeInteger(accountSetId) || accountSetId <= 0 || args.accountSetId !== accountSetId ||
+      !enterpriseKey || typeof enterpriseKey !== 'string' || active[0].instance_id !== databaseInstanceId) {
+    reject('finance_method_backend_identity_mismatch');
+  }
+  const bindings = db.prepare(`SELECT b.enterprise_key FROM account_sets a
+    JOIN import_enterprise_account_sets b ON b.account_set_id=a.id WHERE a.id=?`).all(accountSetId);
+  if (bindings.length !== 1 || bindings[0].enterprise_key !== enterpriseKey) {
+    reject('finance_method_backend_identity_mismatch');
+  }
+}
+
+function readContext(db, { accountSetId }) {
+  if (!accountSetId) {
+    // 全局分页只取模型适配器使用的列；排序与工作台的账套列表相同。
+    const sets = db.prepare('SELECT id, name, start_period, taxpayer_type, accounting_standard FROM account_sets ORDER BY id DESC').all();
+    return { account_sets: sets, periods: [] };
+  }
+  // 指定账套沿用工作台的持久准则和企业读取，未绑定的旧账套允许核对；损坏准则按原错误投影。
+  const { set } = accountSetProfileForControls(db, accountSetId);
+  getAccountSetEnterprise(db, accountSetId);
+  const periods = db.prepare('SELECT period, status FROM periods WHERE account_set_id=? ORDER BY period').all(accountSetId);
+  return { account_sets: [set], periods };
+}
+
+export function callBuiltinFinanceContext(name, args = {}, { expectedScope, apiBase } = {}) {
+  if (name !== 'account_context' && name !== 'finance_context_resolve') reject('model_tool_unknown');
+  const operationId = Object.getOwnPropertyDescriptor(args, 'operationId')?.value;
+  return withRequestMetadata({ actor: 'mcp', operationId, explicit: operationId !== undefined }, async () => {
+    annotateFinanceCall({ nativeOperationId: currentRequestMetadata().operationId });
+    if (JSON.stringify(args).length > 5_000_000) reject('body_too_large');
+
+    const db = openContextDatabase();
+    try {
+      try {
+        db.exec('BEGIN');
+        assertRestoreWritable(db);
+        checkContextScope(db, args, expectedScope);
+      } catch (error) {
+        if (error.code === 'finance_method_backend_identity_mismatch' || error.code === 'finance_target_instance_ambiguous') throw error;
+        reject('finance_target_unavailable');
+      }
+      if (apiBase !== undefined) await assertWorkbenchDatabase(apiBase, db);
+      let payload;
+      try {
+        ({ payload } = extractOperationMetadata(args, { actor: 'mcp' }));
+      } catch (error) {
+        return { ...safeErrorProjection(error, { operation: name }),
+          adapter: MODEL_ADAPTER_VERSION, channel: 'model', rawValuesIncluded: false };
+      }
+      return await callModelTool(name, payload, { executeRaw: (_name, normalized) => readContext(db, normalized) });
+    } finally {
+      // 关闭专用只读连接同时释放快照，异常也不会保留事务。
+      db.close();
+    }
+  });
+}

@@ -19,7 +19,7 @@ import {
   validateModelEnvelope,
 } from "./finance-model-transport.mjs";
 import { MODEL_PLAIN_TOOL_NAMES, MODEL_WRITE_TOOL_NAMES } from "./tools.mjs";
-import { callBuiltinFinanceQueryCatalog, matchesRequestedQuery, loadFinanceMcpCatalog } from '../../../../06-workbench/server/finance-mcp-facade.mjs';
+import { callBuiltinFinanceQueryCatalog, callBuiltinFinanceContext, matchesRequestedQuery, loadFinanceMcpCatalog } from '../../../../06-workbench/server/finance-mcp-facade.mjs';
 const { annotateFinanceCall } = await loadFinanceMcpCatalog();
 
 const API_BASE = String(process.env.FINANCE_API_BASE ?? "http://127.0.0.1:8787").replace(/\/+$/, "");
@@ -86,6 +86,25 @@ export async function callBuiltinQueryCatalog(args, options) {
   return checkedModelResult('finance_query_catalog', args, validateModelEnvelope(result), false);
 }
 
+export async function callBuiltinContext(name, args, options) {
+  let result;
+  try {
+    result = await callBuiltinFinanceContext(name, args, {...options, apiBase:API_BASE});
+  } catch (error) {
+    if (error.code === 'finance_workbench_restart_required') {
+      throw new BackendError(error.code, '端口上正在运行的服务无法确认账库。请关闭旧工作台和宿主，用新版在同一工作区重新启动。');
+    }
+    if (error.code === 'finance_workbench_database_mismatch') {
+      throw new BackendError(error.code, '工作台与宿主的账库不一致，请用同一工作区启动。');
+    }
+    if (error.code?.startsWith('finance_target_')) {
+      throw new BackendError(error.code, '无法核实工作区指定的账库，请检查账库文件和工作区配置。');
+    }
+    throw modelFailure('backend_http_error', false);
+  }
+  return checkedModelResult(name, args, validateModelEnvelope(result), false);
+}
+
 /**
  * 把 MCP 工具调用翻译成后端 HTTP 调用。
  * 普通财务工具返回**已校验的纯数据信封**；税务 / 目录工具返回既有原始 DTO。
@@ -93,6 +112,9 @@ export async function callBuiltinQueryCatalog(args, options) {
 export async function callBackend(name, args, catalog, options={}) {
   const modelMode = isModelTool(name);
   const forWrite = modelMode && MODEL_WRITE_TOOLS.has(name);
+
+  // 已核实此次调用时工作台离线，不向随后可能占用该端口的进程发送账务操作。
+  if (modelMode && options.workbenchOnline === false) throw modelFailure('backend_unreachable', forWrite);
 
   if (!API_BASE) {
     if (modelMode) throw modelFailure("backend_not_configured", forWrite);

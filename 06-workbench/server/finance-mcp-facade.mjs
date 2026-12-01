@@ -6,6 +6,7 @@ export {
   validateModelEnvelope, isModelEnvelope, parseModelEnvelope,
 } from './finance-model-envelope.mjs';
 export { PAGE_LIMIT, matchesRequestedQuery } from './query-view-contract.mjs';
+export { assertWorkbenchFile, checkWorkbenchBinding } from './workbench-endpoint-binding.mjs';
 
 // 旧信封入口也经本门面加载。按需取得目录和恢复合同，保持独立校验的冷启动行为。
 export function loadFinanceMcpCatalog() {
@@ -20,6 +21,11 @@ export function loadFinanceMcpService() {
 export async function callBuiltinFinanceQueryCatalog(args, options) {
   const { callBuiltinFinanceQueryCatalog } = await import('./finance-builtin-query-catalog.mjs');
   return callBuiltinFinanceQueryCatalog(args, options);
+}
+
+export async function callBuiltinFinanceContext(name, args, options) {
+  const { callBuiltinFinanceContext } = await import('./finance-builtin-context.mjs');
+  return callBuiltinFinanceContext(name, args, options);
 }
 
 export async function loadFinanceMcpRecovery() {

@@ -1,3 +1,5 @@
+import './workbench-launch-binding.mjs';
+import { registerWorkbenchEndpoint } from './workbench-endpoint-binding.mjs';
 import { randomUUID } from 'node:crypto';
 import { withRequestMetadata,operationErrorEvidence } from './local-audit-coordinator.mjs';
 // server.mjs — 记账 + 报表 工作台 HTTP 服务（REST + Codex Agent 工具 + 静态网页）
@@ -513,6 +515,15 @@ const server = createServer(async (req, res) => {
 });
 
 server.listen(PORT, HOST, () => {
+  try {
+    const release = registerWorkbenchEndpoint(server.address(), db);
+    server.once('close', release);
+    process.once('exit', release);
+  } catch (error) {
+    console.error(error?.code || 'workbench_endpoint_registration_failed');
+    server.close();
+    process.exit(1);
+  }
   // 实际监听端口：PORT=0 时由系统分配，日志必须报告实际端口，测试才能连到本进程。
   const actualPort = server.address().port;
   console.log(`记账+报表工作台:  http://127.0.0.1:${actualPort}/`);
