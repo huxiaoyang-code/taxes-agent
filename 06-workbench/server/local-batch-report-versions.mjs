@@ -132,7 +132,13 @@ function materialize(db, scope, version) {
       || getAccountSetEnterprise(db, scope.accountSetId)?.enterprise_key !== item.enterprise_key) {
     throw batchError('report_set_archive_invalid');
   }
-  const root = effectiveOutputRoot(db, job);
+  let root;
+  try {
+    root = effectiveOutputRoot(db, job);
+  } catch (error) {
+    if (error.code === 'ENOENT' || error.code === 'ENOTDIR') throw batchError('report_set_archive_invalid');
+    throw error;
+  }
   const stages = db.prepare(`SELECT * FROM local_batch_stages WHERE item_id=? AND period=?
     AND stage_key LIKE 'report:%' ORDER BY stage_order,id`).all(item.id, scope.period);
   const expected = reports.flatMap(report => report.formats.map(format => [report.kind, report.code ?? null, format]));
