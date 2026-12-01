@@ -23,7 +23,7 @@ node 06-workbench/scripts/finance-host-config.mjs --host pi --node '<node.exe绝
 ```
 
 - `--host` 可选 `pi`、`claude-code`、`dsh` 或 `zcode`。
-- 为本项目内置工作台生成新工作区时，可加 `--model-backend builtin`。宿主从本机取得查询目录，工作台关闭时也能列出节点。其余未迁移工具仍使用指定的 `--api-base`。已有工作区、自定义后端及带 `FINANCE_API_TOKEN` 的配置沿用原目标与鉴权。
+- 为本项目内置工作台生成新工作区时，可加 `--model-backend builtin`。宿主从本机取得查询目录，工作台关闭时也能列出节点。其余未迁移工具仍使用指定的 `--api-base`。已有工作区及自定义后端沿用原目标。工作区元数据或宿主进程任一处配置了非空 `FINANCE_API_TOKEN` 时，查询目录也走原 HTTP 后端。请求只使用启动进程实际收到的令牌，鉴权结果由该后端返回。
 - `--source-root` 指定已有获准原件目录。Claude 正式更正委托允许从该目录查找和读取本期原件、交接表和登记簿。`--correction-original` 单独指定可以用来证明更正的原件。其他现场沿用已有的宿主文件权限。
 - 需要运行 Python 计算时，加 `--python '<python.exe绝对路径>'`；JavaScript 计算无需此项。
 - 完成账套绑定后，处理记录默认保存在 `<账库目录>/.finance-call-records/<账库文件名>/<实例编号>/<账套ID>`。同一账套的下月工作区可直接查回上月交接。未绑定的工作区使用本地 `finance-call-records`；若首次绑定前已在该目录留存资料，继续使用原址。整理件及回复写在实际记录目录的 `agent-materials`。

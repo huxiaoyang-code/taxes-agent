@@ -14,7 +14,7 @@
 import { createInterface } from "node:readline";
 import { readFileSync, existsSync, openSync, closeSync, fstatSync, lstatSync, readSync, realpathSync, constants } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { dirname, join, resolve, isAbsolute, posix } from "node:path";
+import { basename, dirname, join, resolve, isAbsolute, posix } from "node:path";
 import { callBackend, callBuiltinQueryCatalog, backendInfo, BackendError, ModelTransportError } from "./backend.mjs";
 import { CANONICAL_QUERY_NODES, isModelEnvelope, validateModelEnvelope } from "./finance-model-transport.mjs";
 import { TOOL_BY_NAME, validateArgs, ToolCallError, MODEL_PLAIN_TOOL_NAMES, MODEL_WRITE_TOOL_NAMES } from "./tools.mjs";
@@ -40,6 +40,30 @@ const {
 if ((process.env.FINANCE_MCP_PROFILE ?? 'direct') !== 'direct') {
   throw new Error('finance_mcp_profile_invalid: use the direct host configuration');
 }
+// Windows 可按目录启用大小写敏感。名称仅大小写不同时，核实文件或最近已存在的父目录。
+function sameHostPath(configured, actual) {
+  if (!isAbsolute(configured) || !isAbsolute(actual)) return false;
+  let left = resolve(configured), right = resolve(actual);
+  if (left === right) return true;
+  if (process.platform !== 'win32' || left.toLowerCase() !== right.toLowerCase()) return false;
+  try {
+    for (;;) {
+      const a = lstatSync(left, { bigint: true, throwIfNoEntry: false });
+      const b = lstatSync(right, { bigint: true, throwIfNoEntry: false });
+      if (a || b) {
+        return Boolean(a && b && a.dev === b.dev && a.ino === b.ino
+          && realpathSync.native(left) === realpathSync.native(right));
+      }
+      // 初启时账库或会话可能尚未创建。未创建的部分须逐段同名。
+      if (basename(left) !== basename(right) || dirname(left) === left) return false;
+      left = dirname(left);
+      right = dirname(right);
+    }
+  } catch {
+    return false;
+  }
+}
+
 // 启动配置与工作区同时选中内置执行才启用。旧工作区、自定义端点和鉴权沿用原调用。
 async function workspaceUsesBuiltinBackend(env) {
   if (env.FINANCE_MODEL_BACKEND !== 'builtin' || !env.FINANCE_API_BASE || env.FINANCE_API_TOKEN) return false;
@@ -47,10 +71,13 @@ async function workspaceUsesBuiltinBackend(env) {
   const workspace = dirname(dirname(env.FINANCE_BUSINESS_SESSION));
   if (!existsSync(join(workspace, '.finance', 'host.json'))) return false;
   const {loadBusinessHost} = await import('../../hosts/shared/business-session-binding.mjs');
-  const {mcpEnv} = loadBusinessHost(workspace);
-  return mcpEnv.FINANCE_MODEL_BACKEND === 'builtin' && mcpEnv.FINANCE_API_BASE === env.FINANCE_API_BASE
-    && resolve(mcpEnv.FINANCE_BUSINESS_SESSION) === resolve(env.FINANCE_BUSINESS_SESSION)
-    && resolve(mcpEnv.FINANCE_DATABASE_PATH) === resolve(env.FINANCE_DATABASE_PATH);
+  const config = loadBusinessHost(workspace), {mcpEnv} = config;
+  return mcpEnv.FINANCE_MODEL_BACKEND === 'builtin' && !mcpEnv.FINANCE_API_TOKEN
+    && mcpEnv.FINANCE_API_BASE === env.FINANCE_API_BASE
+    && sameHostPath(config.workspace, workspace)
+    && sameHostPath(mcpEnv.FINANCE_BUSINESS_SESSION, env.FINANCE_BUSINESS_SESSION)
+    && sameHostPath(config.databasePath, mcpEnv.FINANCE_DATABASE_PATH)
+    && sameHostPath(mcpEnv.FINANCE_DATABASE_PATH, env.FINANCE_DATABASE_PATH);
 }
 const builtinModelBackend = await workspaceUsesBuiltinBackend(process.env);
 // 四宿主在生成配置时尚未选择账套。MCP 启动后以已核实的会话统一定位本次调用和会计交接。
@@ -58,7 +85,8 @@ if(process.env.FINANCE_AUDIT_MODE==='bound_account'&&process.env.FINANCE_BUSINES
   const {loadBoundBusinessSession}=await import('../../hosts/shared/business-session.mjs');
   const workspace=dirname(dirname(process.env.FINANCE_BUSINESS_SESSION));
   const bound=loadBoundBusinessSession(workspace);
-  if(resolve(bound.path)!==resolve(process.env.FINANCE_BUSINESS_SESSION)||resolve(bound.session.databasePath)!==resolve(process.env.FINANCE_DATABASE_PATH))throw Error('host_business_binding_mismatch');
+  const matchesBindingPath = builtinModelBackend ? sameHostPath : (a, b) => resolve(a) === resolve(b);
+  if(!matchesBindingPath(bound.path,process.env.FINANCE_BUSINESS_SESSION)||!matchesBindingPath(bound.session.databasePath,process.env.FINANCE_DATABASE_PATH))throw Error('host_business_binding_mismatch');
   process.env.FINANCE_AUDIT_DIR=bound.session.auditDir;
 }
 const reviewOnly=process.env.FINANCE_DIRECT_ROLE==='delivery_reviewer';
