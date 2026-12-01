@@ -10,7 +10,7 @@ import { PROJECTION_NUMBER_LIMIT } from './finance-output-policy.mjs';
 import { getAccountingRoles } from './accounting-profiles.mjs';
 import { runFinanceCalculation } from './finance-calculation.mjs';
 import {readDirectMethodProjection} from './finance-direct-method-result.mjs';
-import { isModelEnvelope, validateModelEnvelope } from '../../05-reconstruction/codex/mcp/finance-mcp/finance-model-transport.mjs';
+import { isModelEnvelope, validateModelEnvelope } from './finance-model-envelope.mjs';
 import { BUSINESS_MEMORY_SCHEMAS, MEMORY_DEFINITION_SCHEMA, NATIVE_METHOD_TOOLS, MEMORY_TOPICS, MEMORY_DATE_FIELDS, MEMORY_AMOUNT_BASES, MEMORY_DEDUPLICATION, MEMORY_ALLOCATION, MEMORY_ACCOUNT_ROLES, MEMORY_INPUT_MEANINGS, MEMORY_INPUT_FIELDS, MEMORY_SOURCE_ROLES, MEMORY_TRANSFORMATIONS, MEMORY_CONDITIONS, MEMORY_GAPS } from './business-memory-contracts.mjs';
 
 const fail=code=>{throw Object.assign(Error(code),{code});};
