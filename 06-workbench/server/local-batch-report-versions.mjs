@@ -4,9 +4,9 @@ import { resolve } from 'node:path';
 import { getAccountSetEnterprise } from './import-storage.mjs';
 import { auditCanonicalDigest, correlationToken, isAuditPeriod, isTechnicalRowId } from './local-audit.mjs';
 import { prepareOperation, executePreparedOperation } from './local-audit-storage.mjs';
-import { batchTech } from './local-batch-schema.mjs';
+import { batchReportRowsValid, batchTech, canonicalJson, sha256 } from './local-batch-schema.mjs';
 import {
-  batchError, effectiveOutputRoot, getItem, getJob, readBatchInstance, verifyCurrentReportRows, withReadSnapshot,
+  batchError, effectiveOutputRoot, getItem, getJob, readBatchInstance, stageAuditOperationId, verifyCurrentReportRows, withReadSnapshot,
 } from './local-batch-storage.mjs';
 import { assertRestoreWritable, plainRestorePath } from './local-restore-control.mjs';
 
@@ -121,6 +121,38 @@ function verifyFile(root, artifact) {
     path, bytes: artifact.bytes, bytesHash: artifact.bytes_hash };
 }
 
+// resume 发现今天的账已变化，会给当时成功的检查点追加 verificationFailure。
+// 历史版本只认该次发布的终态回执，并按成功检查点的原合同重新核对留存的证据。
+function archivedAfterReview(db, { job, item, stage, snapshot, artifact }) {
+  const evidence = JSON.parse(stage.evidence_json);
+  const awaitingReview = stage.status === 'needs_review' && ['evidence_changed', 'report_snapshot_changed'].includes(stage.error_code);
+  const awaitingRetry = stage.status === 'pending' && stage.error_code === null;
+  if ((!awaitingReview && !awaitingRetry) || evidence.verificationFailure !== 'report_evidence_changed'
+      || evidence.accountSetId !== item.account_set_id || evidence.businessHash !== snapshot.business_hash) return false;
+  const spec = JSON.parse(stage.spec_json);
+  const inputHash = sha256(canonicalJson({ dtoHash: snapshot.dto_hash, businessHash: snapshot.business_hash,
+    format: spec.format, code: spec.code ?? null }));
+  if (inputHash !== stage.input_hash || (spec.format === 'csv' && snapshot.csv_hash !== artifact.bytes_hash)) return false;
+  for (const [column, field] of [['worker_thread_id', 'workerThreadId'], ['render_started', 'renderStarted'], ['render_finished', 'renderFinished']]) {
+    if (evidence[field] !== undefined && evidence[field] !== artifact[column]) return false;
+  }
+  const archived = { ...stage, status: 'succeeded' };
+  if (!batchReportRowsValid(db, { jobMap: new Map([[job.id, job]]), itemMap: new Map([[item.id, item]]),
+    actualStages: [archived], expectedStages: new Map([[`${item.id}:${stage.period}:${stage.stage_key}`, { spec }]]),
+    snapshotRows: [snapshot], artifactRows: [artifact] })) return false;
+  const id = stageAuditOperationId(stage);
+  const instance = db.prepare('SELECT instance_id,audit_instance_id FROM local_batch_database_instances WHERE is_active=1').get();
+  if (!instance?.audit_instance_id || !db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='audit_operations'").get()) return false;
+  const receipt = db.prepare(`${LINEAGE}
+    SELECT 1 FROM audit_events e JOIN audit_operations o ON o.terminal_event_id=e.event_id
+    WHERE e.database_instance_id IN (SELECT audit_id FROM lineage) AND e.action='batch.stage' AND e.actor='batch'
+      AND e.outcome='succeeded' AND o.state='succeeded' AND e.account_set_id=? AND e.period=?
+      AND e.job_id=? AND e.item_id=? AND e.stage_id=? AND e.operation_id IN (?,?)`).get(
+    instance.instance_id, item.account_set_id, stage.period, String(job.id), String(item.id), String(stage.id),
+    id + '.report-published', id + '.report-recover');
+  return Boolean(receipt);
+}
+
 function materialize(db, scope, version) {
   if (!version) return null;
   const job = getJob(db, version.jobId);
@@ -148,7 +180,7 @@ function materialize(db, scope, version) {
   let businessHash;
   const files = stages.map(stage => {
     const proof = verifyCurrentReportRows(db, { job, item, stage });
-    if (!proof.ok || stage.status !== 'succeeded' || proof.artifact?.status !== 'published'
+    if (!proof.ok || proof.artifact?.status !== 'published' || (stage.status !== 'succeeded' && !archivedAfterReview(db, proof))
         || !stage.finished_at || new Date(stage.finished_at).toJSON() !== stage.finished_at) throw batchError('report_set_archive_invalid');
     const artifact = proof.artifact;
     const index = expected.findIndex(([kind, code, format]) => artifact.kind === kind && artifact.account_code === code && artifact.format === format);

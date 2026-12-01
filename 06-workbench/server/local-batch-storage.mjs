@@ -601,13 +601,19 @@ export function getSnapshot(db, { itemId, period, kind }) {
 
 export function saveSnapshot(db, { jobId, itemId, period, kind, dtoHash, businessHash, dtoJson, csvText, csvHash }) {
  assertRestoreWritable(db);
-  db.prepare(`INSERT INTO local_batch_snapshots
+  // 任一格式已发布后，同一作业的重试只能复用该次快照。新账务数据用新作业发布。
+  const saved = db.prepare(`INSERT INTO local_batch_snapshots
       (snapshot_key, job_id, item_id, period, kind, dto_hash, business_hash, dto_json, csv_text, csv_hash, created_at)
       VALUES (?,?,?,?,?,?,?,?,?,?,?)
       ON CONFLICT(snapshot_key) DO UPDATE SET
         dto_hash=excluded.dto_hash, business_hash=excluded.business_hash,
-        dto_json=excluded.dto_json, csv_text=excluded.csv_text, csv_hash=excluded.csv_hash`)
+        dto_json=excluded.dto_json, csv_text=excluded.csv_text, csv_hash=excluded.csv_hash
+      WHERE (local_batch_snapshots.dto_hash=excluded.dto_hash AND local_batch_snapshots.business_hash=excluded.business_hash
+             AND local_batch_snapshots.csv_hash IS excluded.csv_hash)
+         OR NOT EXISTS (SELECT 1 FROM local_batch_artifacts a WHERE a.job_id=excluded.job_id AND a.item_id=excluded.item_id
+                        AND a.period=excluded.period AND a.kind=excluded.kind AND a.status='published')`)
     .run(`${jobId}:${itemId}:${period}:${kind}`, jobId, itemId, period, kind, dtoHash, businessHash, dtoJson, csvText ?? null, csvHash ?? null, nowIso());
+  if (!saved.changes) FAIL('report_snapshot_changed', { publishedReportSnapshot: true });
 }
 
 export function getInput(db, { jobId, itemId, batchId }) {
@@ -916,24 +922,24 @@ export function requestCancel(db, jobKey, { pid = process.pid, instance = newIns
     const job = getJobByKey(db, jobKey);
     if (!job) FAIL("job_not_found", { jobKey });
     assertDirectBatchJob(db, job);
+    const jobLock = db.prepare(`SELECT * FROM local_batch_locks WHERE resource_key=?`).get(`job:${job.id}`);
+    const ownerActive = !!jobLock && jobLock.lease_expires_at > nowIso() && isProcessAlive(Number(jobLock.pid)) !== false;
     // 取消针对整个作业。任一企业的当期报表正在生成，都不能因另一家仍有待办而截断。
     const work = db.prepare(`WITH periods AS (
       SELECT
         count(*) FILTER (WHERE s.stage_key NOT GLOB 'report:*' AND s.status IN ('pending','running')) AS accounting,
         count(*) FILTER (WHERE s.stage_key GLOB 'report:*') AS reports,
         count(*) FILTER (WHERE s.stage_key GLOB 'report:*' AND s.status='running') AS rendering,
-        count(*) FILTER (WHERE s.stage_key GLOB 'report:*' AND s.status='succeeded') AS published,
+        count(*) FILTER (WHERE s.stage_key GLOB 'report:*' AND s.attempt>0) AS attempted,
         count(*) FILTER (WHERE s.stage_key GLOB 'report:*' AND s.status='pending') AS waiting
       FROM local_batch_stages s JOIN local_batch_items i ON i.id=s.item_id
       WHERE i.job_id=? GROUP BY s.item_id,s.period
     ) SELECT sum(accounting) AS accounting, sum(reports) AS reports,
-        max(rendering > 0 OR (published > 0 AND waiting > 0)) AS generating FROM periods`).get(job.id);
-    if (!job.cancel_requested && (work.generating || (work.reports > 0 && work.accounting === 0))) {
+        max(rendering > 0 OR (attempted > 0 AND waiting > 0)) AS generating FROM periods`).get(job.id);
+    if (!job.cancel_requested && ((ownerActive && work.generating) || (work.reports > 0 && work.accounting === 0))) {
       FAIL("report_generation_not_cancellable", { jobKey }, "本作业的报表生成阶段不支持取消，整套生成后可回退。");
     }
     db.prepare(`UPDATE local_batch_jobs SET cancel_requested=1, updated_at=? WHERE id=?`).run(nowIso(), job.id);
-    const jobLock = db.prepare(`SELECT * FROM local_batch_locks WHERE resource_key=?`).get(`job:${job.id}`);
-    const ownerActive = !!jobLock && jobLock.lease_expires_at > nowIso() && isProcessAlive(Number(jobLock.pid)) !== false;
     let confirmed = 0;
     let running = 0;
     if (!ownerActive) {

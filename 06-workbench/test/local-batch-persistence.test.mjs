@@ -257,7 +257,7 @@ if (mode === "pause-mixed-report") hooks.beforeArtifactPublish = () => {
   }
 };
 if (mode === "pause-after-report-stage" || mode === "pause-mixed-report") hooks.afterReportStage = ({value}) => {
-  if (value.status === storage.STAGE_STATUS.SUCCEEDED && !existsSync(process.env.GATE_FILE)) {
+  if ((mode === "pause-mixed-report" || value.status === storage.STAGE_STATUS.SUCCEEDED) && !existsSync(process.env.GATE_FILE)) {
     writeFileSync(process.env.GATE_FILE + ".ready", value.stageKey);
     pause();
   }
@@ -868,51 +868,61 @@ await test("F6 整套报表生成中及完成后拒绝取消，全部报表按�
   // A 的首份正在发布时，显式 retry 让 B 的导入重新排队，重现作业内两家处在不同阶段。
   const other = { itemKey: "item-2", enterpriseKey: "91350000CANCEL002B", name: "待导入企业" };
   const [otherFixture] = createFixture(dataDir, [other]);
-  const mixed = "cancel-mixed";
-  const mixedGate = join(ROOT, "f6-mixed-gate");
-  const mixedManifest = writeManifest(mixed, jobManifest({
-    jobKey: mixed, concurrency: 1,
-    items: [
-      itemFor(fixture, spec, { period: "2026-01", reports: [{ kind: "trial-balance", formats: ["csv", "xlsx"] }] }),
-      itemFor(otherFixture, { ...other, enterpriseKey: "91350000CANCEL003C" }, {
-        period: "2026-01", imports: [{ batchId: "mixed-import", mode: "append", confirmNewBinding: true, payload: {} }],
-      }),
-    ],
-  }));
-  const mixedRun = spawnNode(RUN_JOB_CODE, {
-    env: { WORKBENCH_DATA_DIR: dataDir, MANIFEST_PATH: mixedManifest, OUT_DIR: outDir, HOOK_MODE: "pause-mixed-report", GATE_FILE: mixedGate },
-  });
-  const args = ["--data-dir", dataDir, "--job-key", mixed];
-  try {
-    await waitFor("跨账套任务首份报表已认领", () => {
-      assert.equal(mixedRun.child.exitCode, null, "跨账套任务提前退出");
-      return existsSync(mixedGate + ".first.running");
+  for (const conflict of [false, true]) {
+    const mixed = conflict ? "cancel-mixed-conflict" : "cancel-mixed";
+    const mixedGate = join(ROOT, mixed + "-gate");
+    const mixedManifest = writeManifest(mixed, jobManifest({
+      jobKey: mixed, concurrency: 1,
+      items: [
+        itemFor(fixture, spec, { period: "2026-01", reports: [{ kind: "trial-balance", formats: ["csv", "xlsx"] }] }),
+        itemFor(otherFixture, { ...other, enterpriseKey: "91350000CANCEL003C" }, {
+          period: "2026-01", imports: [{ batchId: "mixed-import", mode: "append", confirmNewBinding: true, payload: {} }],
+        }),
+      ],
+    }));
+    if (conflict) {
+      const dir = join(outDir, mixed, spec.itemKey, "2026-01");
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, "trial-balance-2026-01.csv"), "已有文件");
+    }
+    const mixedRun = spawnNode(RUN_JOB_CODE, {
+      env: { WORKBENCH_DATA_DIR: dataDir, MANIFEST_PATH: mixedManifest, OUT_DIR: outDir, HOOK_MODE: "pause-mixed-report", GATE_FILE: mixedGate },
     });
-    const retry = runCli(["retry", ...args, "--item", other.itemKey]);
-    assert.equal(retry.status, 0, retry.stdout + retry.stderr);
-    assert.deepEqual(cliJson(retry).reopened.map(row => row.stageKey), ["import:mixed-import"]);
-    const denyCancel = () => {
-      const forbidden = runCli(["cancel", ...args]);
-      assert.equal(forbidden.status, 2, forbidden.stdout + forbidden.stderr);
-      assert.equal(cliJson(forbidden).error.code, "report_generation_not_cancellable");
-    };
-    denyCancel();
-    writeFileSync(mixedGate + ".first", "go");
-    await waitFor("跨账套任务首份已发布、第二份待生成", () => existsSync(mixedGate + ".ready"));
-    denyCancel();
-  } finally {
-    writeFileSync(mixedGate + ".first", "go");
-    writeFileSync(mixedGate, "go");
-    const result = await mixedRun.done;
-    assert.equal(result.status, 0, result.stdout + result.stderr);
+    const args = ["--data-dir", dataDir, "--job-key", mixed];
+    try {
+      await waitFor("跨账套任务首份报表已认领", () => {
+        assert.equal(mixedRun.child.exitCode, null, "跨账套任务提前退出");
+        return existsSync(mixedGate + ".first.running");
+      });
+      const retry = runCli(["retry", ...args, "--item", other.itemKey]);
+      assert.equal(retry.status, 0, retry.stdout + retry.stderr);
+      assert.deepEqual(cliJson(retry).reopened.map(row => row.stageKey), ["import:mixed-import"]);
+      const denyCancel = () => {
+        const forbidden = runCli(["cancel", ...args]);
+        assert.equal(forbidden.status, 2, forbidden.stdout + forbidden.stderr);
+        assert.equal(cliJson(forbidden).error.code, "report_generation_not_cancellable");
+      };
+      denyCancel();
+      writeFileSync(mixedGate + ".first", "go");
+      await waitFor("跨账套任务首份已结束、第二份待生成", () => existsSync(mixedGate + ".ready"));
+      denyCancel();
+    } finally {
+      writeFileSync(mixedGate + ".first", "go");
+      writeFileSync(mixedGate, "go");
+      const result = await mixedRun.done;
+      assert.equal(result.status, 0, result.stdout + result.stderr);
+    }
+    const allowed = runCli(["cancel", ...args]);
+    assert.equal(allowed.status, 0, allowed.stdout + allowed.stderr);
+    assert.equal(cliJson(allowed).confirmedStages, 1, "A 的报表阶段全部结束后仍可取消 B 的待执行导入");
+    const mixedStatus = runCli(["status", ...args]);
+    const byItem = cliJson(mixedStatus).items;
+    const generated = byItem.find(item => item.itemKey === spec.itemKey).stages;
+    if (conflict) assert.equal(generated[0].errorCode, "output_conflict");
+    else assert.equal(generated[0].status, "succeeded");
+    assert.equal(generated[1].status, "succeeded");
+    assert.deepEqual(byItem.find(item => item.itemKey === other.itemKey).stages.map(stage => stage.status), ["cancelled"]);
   }
-  const allowed = runCli(["cancel", ...args]);
-  assert.equal(allowed.status, 0, allowed.stdout + allowed.stderr);
-  assert.equal(cliJson(allowed).confirmedStages, 1, "A 整套完成后仍可取消 B 的待执行导入");
-  const mixedStatus = runCli(["status", ...args]);
-  const byItem = cliJson(mixedStatus).items;
-  assert.deepEqual(byItem.find(item => item.itemKey === spec.itemKey).stages.map(stage => stage.status), ["succeeded", "succeeded"]);
-  assert.deepEqual(byItem.find(item => item.itemKey === other.itemKey).stages.map(stage => stage.status), ["cancelled"]);
 });
 
 await test("F7 同步写边界取消：导入已提交保留，后续阶段 cancelled，不伪报已回滚", async () => {

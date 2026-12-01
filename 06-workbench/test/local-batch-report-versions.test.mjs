@@ -191,7 +191,25 @@ test('整套报表按账套和月份回退，已入账凭证与历史原件保�
     assertFiles(current(root, a, february), firstJob, otherMonth);
   });
 
-  await t.test('当前或上版有一个文件损坏，拒绝整套回退', () => {
+  await t.test('新增已入账凭证后复核并重试旧报表，原件和账簿保留', () => {
+    const before = readLedger(root).business;
+    const resumed = cli(root, 'resume', ['--job-key', firstJob], 1);
+    assert.equal(resumed.status, 'needs_review');
+    const stages = status(firstJob, 1).items.find(i => i.accountSetId === a).stages.filter(s => s.period === january);
+    assert.equal(stages.length, earlier.length);
+    assert.ok(stages.every(s => s.status === 'needs_review' && s.errorCode === 'evidence_changed'));
+    const retried = cli(root, 'retry', ['--job-key', firstJob]);
+    const reopened = retried.reopened.filter(s => s.itemKey === 'item-0' && s.period === january);
+    assert.deepEqual(reopened.map(s => s.stageKey).sort(), stages.map(s => s.stageKey).sort());
+    const rerun = cli(root, 'resume', ['--job-key', firstJob], 1);
+    assert.equal(rerun.status, 'needs_review');
+    assert.deepEqual(filesFromStatus(root, status(firstJob, 1), a, january), earlier);
+    assertFiles(current(root, a, january), secondJob, later);
+    for (const file of earlier) assert.equal(sha256(readFileSync(file.path)), file.bytesHash);
+    assert.deepEqual(readLedger(root).business, before);
+  });
+
+  await t.test('当前或待复核的历史版有一个文件损坏，拒绝整套回退', () => {
     for (const damaged of [earlier[0], later[1]]) {
       const original = readFileSync(damaged.path);
       const changed = Buffer.from(original);
@@ -216,7 +234,7 @@ test('整套报表按账套和月份回退，已入账凭证与历史原件保�
     assertFiles(current(root, a, january), secondJob, later);
   });
 
-  await t.test('撤回一版、幂等重放、首版撤至未发布，其他范围及业务账独立', () => {
+  await t.test('撤回新版恢复已经复核的历史原件，幂等重放与再出表保留账簿', () => {
     const before = readLedger(root);
     assert.equal(before.business.vouchers.filter(v => v.status === 'posted').length, 2);
     assert.equal(before.business.entries.length, 4);

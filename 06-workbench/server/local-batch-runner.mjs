@@ -520,8 +520,12 @@ export async function executeJob({
               for (const stage of listPendingStages(db, item.id).filter((entry) => entry.stage_key.startsWith(`${STAGE_KEYS.REPORT}:`))) {
                 storage.resetStage(db, {
                   stageId: stage.id, status, errorCode: code,
-                  errorMessage: "报表快照生成失败：请查看错误码后修复并显式 retry",
-                  evidence: { errorCode: code, phase: "report_snapshot", period: stage.period },
+                  errorMessage: error.details?.publishedReportSnapshot
+                    ? "本作业已发布历史报表。如需按新的账务数据出表，请使用新的 jobKey"
+                    : "报表快照生成失败：请查看错误码后修复并显式 retry",
+                  // 已发布版本的检查点继续证明历史原件；当前任务状态单独登记本次重算结果。
+                  evidence: error.details?.publishedReportSnapshot && stage.outcome_hash ? undefined
+                    : { errorCode: code, phase: "report_snapshot", period: stage.period },
                 });
               }
             }
