@@ -49,9 +49,14 @@ test('深层和反向导入按 Node 实际解析的目标计入门禁',t=>{
       immediate:`import {createRequire} from 'node:module'; console.log(createRequire(import.meta.url)(${specifier}));`,
       named:`import {createRequire as make} from 'node:module'; const readLocal=make(import.meta.url); console.log(readLocal(${specifier}));`,
       namespace:`import * as Module from 'node:module'; const readLocal=Module.createRequire(import.meta.url); console.log(readLocal(${specifier}));`,
+      lazy:`const {createRequire:make}=await import('node:module'); const readLocal=make(import.meta.url); console.log(readLocal(${specifier}));`,
+      moduleClass:`import {Module} from 'node:module'; console.log(Module.createRequire(import.meta.url)(${specifier}));`,
+      cjsImmediate:`const {createRequire}=require('node:module'); console.log(createRequire(__filename)(${specifier}));`,
+      cjsAlias:`const {createRequire:make}=require('module'); const readLocal=make(__filename); console.log(readLocal(${specifier}));`,
+      cjsNamespace:`const Module=require('node:module'); const make=Module.createRequire; console.log(make(__filename)(${specifier}));`,
     };
     for (const [kind,code] of Object.entries(cases)) {
-      const source = callerDir+'/'+kind+'.mjs';
+      const source = callerDir+'/'+kind+(kind.startsWith('cjs')?'.cjs':'.mjs');
       put(source,code);
       const loaded = run(source);
       assert.equal(loaded.status,0,loaded.stderr);
@@ -67,4 +72,8 @@ test('深层和反向导入按 Node 实际解析的目标计入门禁',t=>{
   const unknown = gate();
   assert.equal(unknown.status,1);
   assert.match(unknown.stderr,/未归类动态导入/);
+  put(mcp+'/unknown.mjs',"const {createRequire:make}=await import('node:module'); const local=make(process.argv[2]); local('./inside.cjs');");
+  const unbound = gate();
+  assert.equal(unbound.status,1);
+  assert.match(unbound.stderr,/无法定位本地 createRequire 的基准/);
 });

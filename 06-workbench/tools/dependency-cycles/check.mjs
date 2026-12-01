@@ -71,34 +71,78 @@ const facade = '06-workbench/server/finance-mcp-facade.mjs';
 // Node 按宿主文件系统解析路径。图中的节点始终使用 Git 登记的原拼写。
 const pathKey = name => process.platform==='win32' ? name.toLowerCase() : name;
 function requireCalls(ast) {
-  const factories = new Set(), modules = new Set(), loaders = new Map();
-  for (const statement of ast.statements) {
-    if (!ts.isImportDeclaration(statement) || !['module','node:module'].includes(statement.moduleSpecifier.text)) continue;
-    const clause = statement.importClause, bindings = clause?.namedBindings;
-    if (clause?.name) modules.add(clause.name.text);
-    if (bindings && ts.isNamespaceImport(bindings)) modules.add(bindings.name.text);
-    if (bindings && ts.isNamedImports(bindings)) for (const name of bindings.elements) {
-      if ((name.propertyName ?? name.name).text==='createRequire') factories.add(name.name.text);
-    }
+  const factories = new Set(), modules = new Set(), loaders = new Map(), variables = [];
+  const moduleName = node => node && ts.isStringLiteralLike(node) && ['node:module','module'].includes(node.text);
+  function unwrap(node) {
+    while (node && (ts.isParenthesizedExpression(node) || ts.isAwaitExpression(node))) node = node.expression;
+    return node;
+  }
+  function member(node,name) {
+    if (ts.isPropertyAccessExpression(node) && node.name.text===name) return node.expression;
+    if (ts.isElementAccessExpression(node) && ts.isStringLiteralLike(node.argumentExpression) && node.argumentExpression.text===name) return node.expression;
+  }
+  function plainRequire(node) {
+    return ts.isIdentifier(node) && node.text==='require' || member(node,'require')?.getText(ast)==='module';
+  }
+  function moduleObject(node) {
+    node = unwrap(node);
+    if (!node) return false;
+    if (ts.isIdentifier(node)) return modules.has(node.text);
+    const moduleClass = member(node,'Module') ?? member(node,'default');
+    if (moduleClass) return moduleObject(moduleClass);
+    return ts.isCallExpression(node) && moduleName(node.arguments[0])
+      && (node.expression.kind===ts.SyntaxKind.ImportKeyword || plainRequire(node.expression));
+  }
+  function factory(node) {
+    node = unwrap(node);
+    return node && (ts.isIdentifier(node) ? factories.has(node.text) : moduleObject(member(node,'createRequire')));
   }
   function factoryCall(node) {
-    if (!node || !ts.isCallExpression(node)) return false;
-    const f = node.expression;
-    return ts.isIdentifier(f) ? factories.has(f.text) : ts.isPropertyAccessExpression(f)
-      && ts.isIdentifier(f.expression) && modules.has(f.expression.text) && f.name.text==='createRequire';
+    node = unwrap(node);
+    return node && ts.isCallExpression(node) && factory(node.expression) ? node : null;
   }
   function collect(node) {
-    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && factoryCall(node.initializer))
-      loaders.set(node.name.text,node.initializer);
+    if (ts.isImportDeclaration(node) && moduleName(node.moduleSpecifier)) {
+      const clause = node.importClause, bindings = clause?.namedBindings;
+      if (clause?.name) modules.add(clause.name.text);
+      if (bindings && ts.isNamespaceImport(bindings)) modules.add(bindings.name.text);
+      if (bindings && ts.isNamedImports(bindings)) for (const name of bindings.elements) {
+        const original = (name.propertyName ?? name.name).text;
+        if (original==='createRequire') factories.add(name.name.text);
+        if (original==='Module' || original==='default') modules.add(name.name.text);
+      }
+    }
+    if (ts.isVariableDeclaration(node) && node.initializer) variables.push(node);
     ts.forEachChild(node,collect);
   }
-  if (factories.size || modules.size) collect(ast);
+  // 同一文件可能以 ESM、CommonJS 或 await import 取得模块，再绑定工厂和加载器。
+  // 解析具名别名到稳定为止，函数体出现在外层声明之前时也使用相同的来源。
+  if (ast.text.includes('createRequire') || ast.text.includes('node:module')) {
+    collect(ast);
+    let known;
+    do {
+      known = factories.size+modules.size+loaders.size;
+      for (const {name,initializer} of variables) {
+        const value = unwrap(initializer);
+        if (moduleObject(value)) {
+          if (ts.isIdentifier(name)) modules.add(name.text);
+          if (ts.isObjectBindingPattern(name)) for (const binding of name.elements) {
+            if (!ts.isIdentifier(binding.name)) continue;
+            const original = (binding.propertyName ?? binding.name).text;
+            if (original==='createRequire') factories.add(binding.name.text);
+            if (original==='Module' || original==='default') modules.add(binding.name.text);
+          }
+        } else if (ts.isIdentifier(name)) {
+          if (factory(value)) factories.add(name.text);
+          const loader = factoryCall(value) ?? (ts.isIdentifier(value) && loaders.get(value.text));
+          if (loader) loaders.set(name.text,loader);
+        }
+      }
+    } while (known!==factories.size+modules.size+loaders.size);
+  }
   return expression => {
-    if (factoryCall(expression)) return expression;
-    if (ts.isIdentifier(expression)) return loaders.get(expression.text) ?? (expression.text==='require' ? true : null);
-    if (ts.isPropertyAccessExpression(expression) && ts.isIdentifier(expression.expression)
-        && expression.expression.text==='module' && expression.name.text==='require') return true;
-    return null;
+    const f = unwrap(expression);
+    return factoryCall(f) || (ts.isIdentifier(f) && loaders.get(f.text)) || plainRequire(f);
   };
 }
 
