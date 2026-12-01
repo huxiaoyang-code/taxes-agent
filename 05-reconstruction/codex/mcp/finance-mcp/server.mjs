@@ -15,7 +15,7 @@ import { createInterface } from "node:readline";
 import { readFileSync, existsSync, openSync, closeSync, fstatSync, lstatSync, readSync, realpathSync, constants } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join, resolve, isAbsolute, posix } from "node:path";
-import { callBackend, backendInfo, BackendError, ModelTransportError } from "./backend.mjs";
+import { callBackend, callBuiltinQueryCatalog, backendInfo, BackendError, ModelTransportError } from "./backend.mjs";
 import { CANONICAL_QUERY_NODES, isModelEnvelope, validateModelEnvelope } from "./finance-model-transport.mjs";
 import { TOOL_BY_NAME, validateArgs, ToolCallError, MODEL_PLAIN_TOOL_NAMES, MODEL_WRITE_TOOL_NAMES } from "./tools.mjs";
 import { loadFinanceMcpService } from '../../../../06-workbench/server/finance-mcp-facade.mjs';
@@ -40,6 +40,19 @@ const {
 if ((process.env.FINANCE_MCP_PROFILE ?? 'direct') !== 'direct') {
   throw new Error('finance_mcp_profile_invalid: use the direct host configuration');
 }
+// 启动配置与工作区同时选中内置执行才启用。旧工作区、自定义端点和鉴权沿用原调用。
+async function workspaceUsesBuiltinBackend(env) {
+  if (env.FINANCE_MODEL_BACKEND !== 'builtin' || !env.FINANCE_API_BASE || env.FINANCE_API_TOKEN) return false;
+  if (!isAbsolute(env.FINANCE_BUSINESS_SESSION ?? '') || !isAbsolute(env.FINANCE_DATABASE_PATH ?? '')) return false;
+  const workspace = dirname(dirname(env.FINANCE_BUSINESS_SESSION));
+  if (!existsSync(join(workspace, '.finance', 'host.json'))) return false;
+  const {loadBusinessHost} = await import('../../hosts/shared/business-session-binding.mjs');
+  const {mcpEnv} = loadBusinessHost(workspace);
+  return mcpEnv.FINANCE_MODEL_BACKEND === 'builtin' && mcpEnv.FINANCE_API_BASE === env.FINANCE_API_BASE
+    && resolve(mcpEnv.FINANCE_BUSINESS_SESSION) === resolve(env.FINANCE_BUSINESS_SESSION)
+    && resolve(mcpEnv.FINANCE_DATABASE_PATH) === resolve(env.FINANCE_DATABASE_PATH);
+}
+const builtinModelBackend = await workspaceUsesBuiltinBackend(process.env);
 // 四宿主在生成配置时尚未选择账套。MCP 启动后以已核实的会话统一定位本次调用和会计交接。
 if(process.env.FINANCE_AUDIT_MODE==='bound_account'&&process.env.FINANCE_BUSINESS_SESSION&&existsSync(process.env.FINANCE_BUSINESS_SESSION)){
   const {loadBoundBusinessSession}=await import('../../hosts/shared/business-session.mjs');
@@ -254,7 +267,9 @@ async function callTool(name, args = {}, executionOptions={}) {
     payload.accountSetId = binding.scope.accountSetId;
     executionOptions = { ...executionOptions, expectedScope: binding.scope };
   }
-  const result = await callBackend(name, payload, CATALOG, executionOptions);
+  const result = builtinModelBackend && name === 'finance_query_catalog'
+    ? await callBuiltinQueryCatalog(payload, executionOptions)
+    : await callBackend(name, payload, CATALOG, executionOptions);
   // 后端明确回报未实现时，同样升级为工具错误，避免“成功返回 not_implemented”。
   if (result && typeof result === "object" && result.not_implemented === true) {
     throw new ToolCallError("not_implemented", "not_implemented", { tool: spec.name });

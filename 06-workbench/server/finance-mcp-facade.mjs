@@ -16,6 +16,12 @@ export function loadFinanceMcpService() {
   return import('./finance-mcp-service.mjs');
 }
 
+// 仅在内置目录调用时加载，工具发现和目录生成均无需初始化默认账库。
+export async function callBuiltinFinanceQueryCatalog(args, options) {
+  const { callBuiltinFinanceQueryCatalog } = await import('./finance-builtin-query-catalog.mjs');
+  return callBuiltinFinanceQueryCatalog(args, options);
+}
+
 export async function loadFinanceMcpRecovery() {
   const { BASELINE_FACT_VALUES, BASELINE_FIELDS } = await import('./business-baseline-contracts.mjs');
   const { isIdentitySourceCountError } = await import('./business-evidence.mjs');

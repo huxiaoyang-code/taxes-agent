@@ -6,7 +6,7 @@
 
 ## 正常调用链
 
-MCP 通过工作台内部门面取得工具合同与业务分派。旧信封导入路径和业务记忆共用同一个纯校验实现。工具发现按需加载目录，写后刷新仍由成功的原生写入触发。两条既有模型 HTTP 通道继续由 MCP 后端适配器处理。[内部门面](../06-workbench/server/finance-mcp-facade.mjs) · [信封校验](../06-workbench/server/finance-model-envelope.mjs) · [后端适配器](../05-reconstruction/codex/mcp/finance-mcp/backend.mjs)
+MCP 通过工作台内部门面取得工具合同与业务分派。显式选择内置后端的宿主在本机执行 `finance_query_catalog`，复用工作台的目录投影并记录操作号。Web 继续从自己的 HTTP 入口提供服务。其余未迁移工具和自定义后端保留原通道。旧信封入口和业务记忆共用校验实现，写后刷新仍由成功的原生写入触发。[内部门面](../06-workbench/server/finance-mcp-facade.mjs) · [目录执行](../06-workbench/server/finance-builtin-query-catalog.mjs) · [后端适配器](../05-reconstruction/codex/mcp/finance-mcp/backend.mjs)
 
 已绑定整期工作区用 `finance_period_review({delivery:{}})` 一次送审。服务从 SQLite 一致性快照读取已过账分录、库存和税费，重开 `outputs/` 并核授权原件。版本随账库、文件和规则变化。返工按角色与同类诊断归集，首屏有界，按版本、问题及偏移取证，重提自动复验。连续两次返工没有新依据且证据仍相同的项目转负责人。通过三项检查后在 `reviewed/<version>/` 原子发布可打开的本机复核包；账务签认由会计完成。
 
