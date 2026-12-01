@@ -6,6 +6,8 @@
 
 ## 正常调用链
 
+MCP 通过工作台内部门面取得工具合同与业务分派。旧信封导入路径和业务记忆共用同一个纯校验实现。工具发现按需加载目录，写后刷新仍由成功的原生写入触发。两条既有模型 HTTP 通道继续由 MCP 后端适配器处理。[内部门面](../06-workbench/server/finance-mcp-facade.mjs) · [信封校验](../06-workbench/server/finance-model-envelope.mjs) · [后端适配器](../05-reconstruction/codex/mcp/finance-mcp/backend.mjs)
+
 已绑定整期工作区用 `finance_period_review({delivery:{}})` 一次送审。服务从 SQLite 一致性快照读取已过账分录、库存和税费，重开 `outputs/` 并核授权原件。版本随账库、文件和规则变化。返工按角色与同类诊断归集，首屏有界，按版本、问题及偏移取证，重提自动复验。连续两次返工没有新依据且证据仍相同的项目转负责人。通过三项检查后在 `reviewed/<version>/` 原子发布可打开的本机复核包；账务签认由会计完成。
 
 独立 Codex 可用同一绑定配置启动第二个 Direct stdio，并在该进程设置 `FINANCE_DIRECT_ROLE=delivery_reviewer`。该角色仅发现和调用期间复核、查询目录及受绑定约束的账务查询。案件队列的 `role` 是筛选条件；凭证更正与规则修改仍使用各自的实际授权。

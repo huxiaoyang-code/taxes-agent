@@ -12,6 +12,10 @@ export function loadFinanceMcpCatalog() {
   return import('./finance-mcp-catalog.mjs');
 }
 
+export function loadFinanceMcpService() {
+  return import('./finance-mcp-service.mjs');
+}
+
 export async function loadFinanceMcpRecovery() {
   const { BASELINE_FACT_VALUES, BASELINE_FIELDS } = await import('./business-baseline-contracts.mjs');
   const { isIdentitySourceCountError } = await import('./business-evidence.mjs');

@@ -2,8 +2,8 @@
 import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
 import {existsSync,readFileSync} from 'node:fs';
-import {dirname,join,posix,resolve} from 'node:path';
-import {fileURLToPath} from 'node:url';
+import {dirname,isAbsolute,join,posix,relative,resolve} from 'node:path';
+import {fileURLToPath,pathToFileURL} from 'node:url';
 import {parseArgs,isDeepStrictEqual} from 'node:util';
 import ts from 'typescript';
 
@@ -65,13 +65,26 @@ function components(graph) {
   return groups.sort((a,b)=>a[0].localeCompare(b[0]));
 }
 
-function scan(ref) {
+const mcpDirectory = '05-reconstruction/codex/mcp/finance-mcp/';
+const facade = '06-workbench/server/finance-mcp-facade.mjs';
+
+function scan(ref,checkBoundary=false) {
   const {ref:version,files} = loadFiles(ref);
   const graphs = Array.from({length:3},()=>new Map([...files.keys()].map(p=>[p,new Set()])));
-  const runtimeInputs = [], templateEdges = [];
+  const runtimeInputs = [], templateEdges = [], violations = [], facadeImports = [];
   for (const [path,text] of files) {
     const ast = ts.createSourceFile(path,text,ts.ScriptTarget.Latest,true);
     assert.equal(ast.parseDiagnostics.length,0,'源码解析失败 '+path);
+    function inspectBoundary(target,node) {
+      if (!checkBoundary) return;
+      const forward = path.startsWith(mcpDirectory) && target.startsWith('06-workbench/');
+      const reverse = path.startsWith('06-workbench/server/') && target.startsWith(mcpDirectory);
+      if (!forward && !reverse) return;
+      const line = ast.getLineAndCharacterOfPosition(node.getStart(ast)).line+1;
+      const entry = {source:path,line,target};
+      if (forward && target===facade) facadeImports.push(entry);
+      else violations.push(entry);
+    }
     function edge(target,level) {
       for (let i=level;i<graphs.length;i++) graphs[i].get(path).add(target);
     }
@@ -79,11 +92,18 @@ function scan(ref) {
       if (!node) return;
       if (ts.isStringLiteralLike(node)) {
         const value = node.text;
-        if (!value.startsWith('.')) return;
-        const name = posix.normalize(posix.join(posix.dirname(path),value));
-        if (excluded.test(name)) return;
+        let name;
+        if (value.startsWith('.')) {
+          const url = new URL(value,pathToFileURL(join(root,path)));
+          name = relative(root,fileURLToPath(url)).replaceAll('\\','/');
+        } else if (value.startsWith('file:') || isAbsolute(value)) {
+          name = relative(root,value.startsWith('file:')?fileURLToPath(value):value).replaceAll('\\','/');
+          if (!files.has(name) && !excluded.test(name)) return;
+        } else return;
+        if (excluded.test(name)) {inspectBoundary(name,node);return;}
         const found = [name,name+'.mjs',name+'.js',name+'.ts',name+'/index.js'].find(p=>files.has(p));
         assert.ok(found,'无法解析本地模块 '+path+' → '+value);
+        inspectBoundary(found,node);
         edge(found,level);
         return;
       }
@@ -93,7 +113,7 @@ function scan(ref) {
         const matches = [...files.keys()].filter(p=>p.startsWith(prefix)&&p.endsWith(suffix)&&
           !p.slice(prefix.length,suffix?p.length-suffix.length:p.length).includes('/'));
         assert.ok(matches.length>0,'动态入口没有候选文件 '+path+' '+pattern);
-        for (const target of matches) {edge(target,2);templateEdges.push([path,target]);}
+        for (const target of matches) {inspectBoundary(target,node);edge(target,2);templateEdges.push([path,target]);}
         return;
       }
       const expression = node.getText(ast);
@@ -109,12 +129,13 @@ function scan(ref) {
     walk(ast);
   }
   const [statics,literal,expanded] = graphs.map(g=>({edges:[...g.values()].reduce((sum,targets)=>sum+targets.size,0),groups:components(g)}));
-  return {version,files:files.size,static:statics,literal,expanded,templateEdges,runtimeInputs};
+  return {version,files:files.size,static:statics,literal,expanded,templateEdges,runtimeInputs,
+    ...(checkBoundary && {boundary:{facade,facadeImports,violations}})};
 }
 
-const {values} = parseArgs({options:{before:{type:'string'},after:{type:'string'},removed:{type:'string'}}});
+const {values} = parseArgs({options:{before:{type:'string'},after:{type:'string'},removed:{type:'string'},'mcp-boundary':{type:'boolean'}}});
 assert.equal(values.before!==undefined,values.removed!==undefined,'逐环验收须同时指定 --before 和 --removed');
-const after = scan(values.after);
+const after = scan(values.after,values['mcp-boundary']);
 const report = {parser:'typescript@'+ts.version,after,zero:after.expanded.groups.length===0};
 if (values.before!==undefined) {
   report.before = scan(values.before);
@@ -129,5 +150,6 @@ if (values.before!==undefined) {
   }
   report.passed = report.removed.expanded.length===1 && report.staticMatches && report.literalMatches && report.expandedMatches;
 } else report.passed = report.zero;
+if (after.boundary?.violations.length) report.passed = false;
 console.log(JSON.stringify(report,null,2));
 process.exitCode = report.passed ? 0 : 1;

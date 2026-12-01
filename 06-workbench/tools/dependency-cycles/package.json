@@ -3,8 +3,9 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "check": "node check.mjs",
-    "check:cycles": "node check.mjs"
+    "check": "node check.mjs --mcp-boundary",
+    "check:cycles": "node check.mjs",
+    "check:mcp-boundary": "node check.mjs --mcp-boundary"
   },
   "dependencies": {
     "typescript": "5.9.3"

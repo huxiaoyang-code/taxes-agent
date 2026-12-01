@@ -18,23 +18,23 @@ import { dirname, join, resolve, isAbsolute, posix } from "node:path";
 import { callBackend, backendInfo, BackendError, ModelTransportError } from "./backend.mjs";
 import { CANONICAL_QUERY_NODES, isModelEnvelope, validateModelEnvelope } from "./finance-model-transport.mjs";
 import { TOOL_BY_NAME, validateArgs, ToolCallError, MODEL_PLAIN_TOOL_NAMES, MODEL_WRITE_TOOL_NAMES } from "./tools.mjs";
-import {validateSchemaValue} from '../../../../06-workbench/server/schema-validation.mjs';
+import { loadFinanceMcpService } from '../../../../06-workbench/server/finance-mcp-facade.mjs';
 import {listDirectTools,directTools} from './direct-tool-catalog.mjs';
 import {FINANCE_MCP_DISCOVERY} from '../../hosts/shared/task-routing.mjs';
 import {DIRECT_TOOL_NAMES} from './direct-tools.mjs';
-import {callDirectFinanceTool} from '../../../../06-workbench/server/direct-finance.mjs';
-import {getFinanceSummarySafeDiagnostics} from '../../../../06-workbench/server/finance-summary.mjs';
-import {PREBOOK_INPUT_SCHEMA,PREBOOK_REPLIES_SCHEMA} from '../../../../06-workbench/server/finance-prebook-contracts.mjs';
-import {BASELINE_OBSERVATIONS_SCHEMA} from '../../../../06-workbench/server/business-baseline-contracts.mjs';
-import {validateDirectInput} from '../../../../06-workbench/server/direct-finance-contracts.mjs';
-import {withFinanceCall,currentFinanceCall,annotateFinanceCall,hasDomainManagedSources} from '../../../../06-workbench/server/finance-call-chain.mjs';
-import {resolveDirectFinanceTarget,nativeVoucherObservation} from '../../../../06-workbench/server/direct-finance-target.mjs';
-import {PLUGIN_SKILL_FILES, MOVED_SKILL_REFERENCES} from '../../../../06-workbench/server/finance-skill-assets.mjs';
 import {skillMetadata} from './skill-metadata.mjs';
 import {directRecovery,directErrorCode,directSchemaDiagnostics,directInterpretationDiagnostics,voucherCorrectionDiagnostics,DIRECT_MATERIAL_DIAGNOSTIC_TOOLS} from './direct-recovery.mjs';
-import {assertBusinessSessionToolTarget,resolveBusinessSessionBinding,prepareBusinessMemory} from '../../../../06-workbench/server/business-memory.mjs';
-import {needsBoundQuery} from '../../../../06-workbench/server/query-view-contract.mjs';
-import {retainDirectMethodProjection} from '../../../../06-workbench/server/finance-direct-method-result.mjs';
+
+const {
+  validateSchemaValue, callDirectFinanceTool, getFinanceSummarySafeDiagnostics,
+  PREBOOK_INPUT_SCHEMA, PREBOOK_REPLIES_SCHEMA, BASELINE_OBSERVATIONS_SCHEMA,
+  validateDirectInput,
+  withFinanceCall, currentFinanceCall, annotateFinanceCall, hasDomainManagedSources,
+  resolveDirectFinanceTarget, nativeVoucherObservation,
+  PLUGIN_SKILL_FILES, MOVED_SKILL_REFERENCES,
+  assertBusinessSessionToolTarget, resolveBusinessSessionBinding, prepareBusinessMemory,
+  needsBoundQuery, retainDirectMethodProjection,
+} = await loadFinanceMcpService();
 
 // 已生成的工作区仍可显式断言 direct。旧配置留在独立仓库。
 if ((process.env.FINANCE_MCP_PROFILE ?? 'direct') !== 'direct') {
@@ -293,7 +293,9 @@ async function executeRecordedTool(name,args={},onReference,executionOptions={})
   if(MODEL_WRITE_TOOL_NAMES.includes(name)&&value?.ok===true&&value.applied===true){
    // 已获准的原生写入自动刷新对应企业目录；同步失败不改写已发生的原生结果。
    try{
-    const {refreshBusinessMemoryAfterNativeWrite}=await import('../../../../06-workbench/server/business-memory.mjs'),refresh=await refreshBusinessMemoryAfterNativeWrite(args);if(refresh)annotateFinanceCall({businessMemoryRefresh:refresh});
+    const {refreshBusinessMemoryAfterNativeWrite}=await loadFinanceMcpService();
+    const refresh=await refreshBusinessMemoryAfterNativeWrite(args);
+    if(refresh)annotateFinanceCall({businessMemoryRefresh:refresh});
    }catch{annotateFinanceCall({businessMemoryRefresh:{status:'refresh_required'}});}
   }
   return value;

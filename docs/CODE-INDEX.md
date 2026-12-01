@@ -1,5 +1,7 @@
 # 代码索引
 
+MCP 运行源码进入工作台的唯一导入目标是[内部门面](../06-workbench/server/finance-mcp-facade.mjs)。它提供[信封校验](../06-workbench/server/finance-model-envelope.mjs)，按需加载[目录合同](../06-workbench/server/finance-mcp-catalog.mjs)及[服务分派所用的绑定](../06-workbench/server/finance-mcp-service.mjs)。在 `06-workbench/tools/dependency-cycles` 安装开发依赖后，运行 `npm run check:mcp-boundary`，同时检查零环、MCP 深层导入和工作台服务对 MCP 的反向导入。[门禁实现](../06-workbench/tools/dependency-cycles/check.mjs)
+
 普通凭证自主更正使用[工具合同](../06-workbench/server/voucher-correction-contract.mjs)、[原件复核](../06-workbench/server/voucher-correction-proof.mjs)和[实际入口验收](../06-workbench/test/voucher-correction-mcp.test.mjs)。现场配置及业务操作见[自主更正说明](../plugins/finance/skills/reconciliation/references/voucher-correction.md)。
 
 月度抵扣的会计交接由 [vat-period-handoff.mjs](../06-workbench/server/vat-period-handoff.mjs) 生成，本机报告由 [vat-handoff-html.mjs](../06-workbench/server/vat-handoff-html.mjs) 排版，后续会话通过 [期间复核](../06-workbench/server/finance-period-review.mjs) 取回。
