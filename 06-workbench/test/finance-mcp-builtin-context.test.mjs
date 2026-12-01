@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
-import {execFileSync, spawn} from 'node:child_process';
+import {execFileSync, spawn, spawnSync} from 'node:child_process';
 import {createHash, randomUUID} from 'node:crypto';
-import {existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
+import {existsSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync} from 'node:fs';
 import {once} from 'node:events';
 import {createServer} from 'node:http';
 import {tmpdir} from 'node:os';
@@ -166,6 +166,13 @@ test('同库工作台与生成的宿主读写实际指定账套', async t => {
         assert.deepEqual(readRequests, []);
       });
     });
+    const bound = workspace('bound');
+    execFileSync(process.execPath, [join(bound.cwd, 'start-business-session.mjs'), '--account-set-id', String(accountSetId),
+      '--period', '2026-02', '--prepare-only'], {cwd:bound.cwd, env:{...process.env, ...clean}, windowsHide:true});
+    const binding = readJson(bound.config.env.FINANCE_BUSINESS_SESSION);
+    assert.equal(binding.databasePath, database);
+    assert.equal(binding.scope.accountSetId, accountSetId);
+    assert.equal(binding.scope.enterpriseKey, selectedSet.enterprise.enterpriseKey);
     await t.test('端口和账库分别来自两个在运行的工作台时，同号账套仍会拒绝', async t => {
       const otherDir = join(dir, 'other-ledger');
       const otherFile = join(otherDir, 'workbench.db');
@@ -173,7 +180,7 @@ test('同库工作台与生成的宿主读写实际指定账套', async t => {
       try {
         for (let n = 0; n < 2; n++) {
           const enterpriseKey = 'SYNTHETIC-OTHER-' + n;
-          const result = await post(other, '/api/account-sets', {name:enterpriseKey, start_period:'2026-04', enterprise:{enterpriseKey}});
+          const result = await post(other, '/api/account-sets', {name:enterpriseKey, start_period:'2026-02', enterprise:{enterpriseKey}});
           assert.equal(result.status, 201);
         }
         const otherSet = await (await fetch(other.base + '/api/account-sets/' + accountSetId)).json();
@@ -191,6 +198,28 @@ test('同库工作台与生成的宿主读写实际指定账套', async t => {
           }), /finance_workbench_database_mismatch/);
           assert.equal(readFileSync(traceFile, 'utf8'), before);
         }
+        await t.test('仅修改已绑定宿主进程的端口，不能读出另一企业或关闭同号账期', async () => {
+          async function periodState(base) {
+            const response = await fetch(base + periodsPath);
+            assert.equal(response.status, 200);
+            return (await response.json()).filter(row => row.period === binding.scope.period).map(row => row.status);
+          }
+          const readBoth = () => Promise.all([periodState(web.base), periodState(other.base)]);
+          assert.deepEqual(await readBoth(), [['open'], ['open']]);
+          const requestsBefore = readFileSync(traceFile, 'utf8');
+          const replies = [];
+          await withHost(bound, {FINANCE_API_BASE:other.base}, async client => {
+            for (const tool of contextTools) replies.push(await call(client, tool, {accountSetId}));
+            replies.push(await call(client, 'period_set_status', {accountSetId, period:binding.scope.period, status:'closed'}));
+          });
+          assert.deepEqual(await readBoth(), [['open'], ['open']]);
+          assert.equal(readFileSync(traceFile, 'utf8'), requestsBefore);
+          for (const reply of replies) {
+            assert.equal(reply.isError, true, reply.text);
+            assert.equal(reply.structured.error, 'finance_workbench_endpoint_mismatch');
+            assert.equal(reply.structured.projection, undefined);
+          }
+        });
         t.diagnostic(JSON.stringify({accountSetId, enterprises:[selectedSet.enterprise.enterpriseKey, otherSet.enterprise.enterpriseKey],
           startPeriods:[selectedSet.start_period, otherSet.start_period], rejectedConfigurations:pairs.length}));
       } finally {
@@ -232,13 +261,16 @@ test('同库工作台与生成的宿主读写实际指定账套', async t => {
         await closed;
       }
     });
-    const bound = workspace('bound');
-    execFileSync(process.execPath, [join(bound.cwd, 'start-business-session.mjs'), '--account-set-id', String(accountSetId),
-      '--period', '2026-02', '--prepare-only'], {cwd:bound.cwd, env:{...process.env, ...clean}, windowsHide:true});
-    const binding = readJson(bound.config.env.FINANCE_BUSINESS_SESSION);
-    assert.equal(binding.databasePath, database);
-    assert.equal(binding.scope.accountSetId, accountSetId);
-    assert.equal(binding.scope.enterpriseKey, selectedSet.enterprise.enterpriseKey);
+    await t.test('宿主显式清空后端地址时返回原有未配置错误', async () => {
+      await withHost(bound, {FINANCE_API_BASE:''}, async client => {
+        for (const tool of contextTools) {
+          const reply = await call(client, tool, {accountSetId});
+          assert.equal(reply.isError, true, reply.text);
+          assert.equal(reply.structured.error, 'backend_not_configured');
+          assert.deepEqual(reply.requests, []);
+        }
+      });
+    });
     await t.test('已绑定宿主拒绝进程改指其他库', async () => {
       await assert.rejects(withHost(bound, {FINANCE_DATABASE_PATH:join(dir, 'other.db')}, () => {
         assert.fail('宿主不应在错库上启动');
@@ -267,7 +299,7 @@ test('同库工作台与生成的宿主读写实际指定账套', async t => {
       });
     });
     await web.close();
-    await t.test('同一宿主遇到未登记的监听服务拒绝查询和关账，停服后恢复离线读取', async () => {
+    await t.test('同一宿主遇到未登记的监听服务拒绝查询和关账，停服后恢复离线读取', async t => {
       await withHost(host, {}, async client => {
         const received = [];
         const endpoint = createServer((req, res) => {
@@ -286,6 +318,23 @@ test('同库工作台与生成的宿主读写实际指定账套', async t => {
             assert.equal(reply.structured.projection, undefined);
             assert.deepEqual(reply.requests, []);
           }
+          await t.test('工作区尚未建库时优先提示旧工作台和宿主从同一工作区重启', async () => {
+            const missingDirectory = join(dir, 'missing-with-old-web');
+            const missing = join(missingDirectory, 'workbench.db');
+            const incomplete = workspace('unbuilt-with-old-web', {dbPath:missing});
+            assert.equal(existsSync(missingDirectory), false);
+            await withHost(incomplete, {}, async client => {
+              for (const tool of contextTools) {
+                const reply = await call(client, tool, {accountSetId});
+                assert.equal(reply.isError, true, reply.text);
+                assert.equal(reply.structured.error, 'finance_workbench_restart_required');
+                assert.match(reply.structured.message, /工作台和宿主.*同一工作区.*重新启动/);
+                assert.equal(reply.structured.projection, undefined);
+                assert.deepEqual(reply.requests, []);
+              }
+            });
+            assert.equal(existsSync(missingDirectory), false);
+          });
           assert.deepEqual(received, []);
         } finally {
           const closed = once(endpoint, 'close');
@@ -294,6 +343,46 @@ test('同库工作台与生成的宿主读写实际指定账套', async t => {
           await closed;
         }
         assert.deepEqual(await selected(client, accountSetId, '2026-01', 1, 1), []);
+      });
+    });
+    await t.test('已绑定库被移走时，业务启动器、新 stdio 和在运行的宿主均识别旧工作台', async () => {
+      const moved = join(dir, '暂存的合成账库.db');
+      const requests = [];
+      const old = createServer((req,res) => {requests.push(req.url); res.writeHead(503).end();});
+      function launch(entry, freeArgs = []) {
+        const result = spawnSync(process.execPath, [entry, ...freeArgs], {cwd:bound.cwd,
+          env:{...process.env,...clean,...bound.config.env}, windowsHide:true, input:'', encoding:'utf8', timeout:10000});
+        assert.ifError(result.error);
+        assert.equal(result.status, 1, result.stderr);
+        return result.stderr;
+      }
+      const launcher = join(bound.cwd, 'start-business-session.mjs');
+      await withHost(bound, {}, async live => {
+        renameSync(database, moved);
+        try {
+          assert.match(launch(launcher, ['--check']), /finance_target_database_missing/);
+          old.listen(Number(new URL(web.base).port), '127.0.0.1');
+          await once(old, 'listening');
+          for (const failure of [launch(launcher, ['--check']), launch(launcher, ['--','--claude-cli',process.execPath]),
+            launch(bound.config.args[0])]) {
+            assert.match(failure, /finance_workbench_restart_required/);
+            assert.match(failure, /工作台和宿主.*同一工作区.*重新启动/);
+          }
+          for (const tool of [...contextTools,'period_set_status']) {
+            const args = tool === 'period_set_status' ? {accountSetId,period:binding.scope.period,status:'closed'} : {accountSetId};
+            const reply = await call(live,tool,args);
+            assert.equal(reply.isError,true,reply.text);
+            assert.equal(reply.structured.error,'finance_workbench_restart_required');
+            assert.match(reply.structured.message,/工作台和宿主.*同一工作区.*重新启动/);
+            assert.deepEqual(reply.requests,[]);
+          }
+          assert.deepEqual(requests,[]);
+          assert.equal(existsSync(database),false);
+        } finally {
+          if(old.listening)await new Promise(resolve => old.close(resolve));
+          renameSync(moved,database);
+        }
+        assert.deepEqual(await selected(live,accountSetId,'2026-01',1,1),[]);
       });
     });
     await t.test('工作台停服且未建账库时，查询失败并保留缺失的原路径', async () => {

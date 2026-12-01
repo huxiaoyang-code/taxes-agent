@@ -1,7 +1,7 @@
 // 已生成的工作区在此解析启动参数、选择宿主并接续账套绑定。
 import {join} from 'node:path';
 import {pathToFileURL,fileURLToPath} from 'node:url';
-import {HOST_VERSION,businessSessionLauncher,loadBusinessHost,loadBoundBusinessSession,prepareBoundBusinessSession} from './business-session-binding.mjs';
+import {HOST_VERSION,businessSessionLauncher,loadBusinessHost,loadBoundBusinessSession,prepareBoundBusinessSession,boundDatabaseError} from './business-session-binding.mjs';
 export {SESSION_VERSION,HOST_VERSION,BUSINESS_MEMORY_ROUTING,sessionPath,readHostJson,loadBusinessHost,
  assertSameScope,loadBoundBusinessSession,prepareBoundBusinessSession} from './business-session-binding.mjs';
 
@@ -30,6 +30,10 @@ export function parseBusinessArgs(args){
  return out;
 }
 export async function runBusinessSession(workspaceUrl,args){
+ try {return await startBusinessSession(workspaceUrl,args);}
+ catch(error){throw await boundDatabaseError(error,fileURLToPath(workspaceUrl));}
+}
+async function startBusinessSession(workspaceUrl,args){
  const options=parseBusinessArgs(args),workspace=fileURLToPath(workspaceUrl);
  if(options['--help']){console.log('node start-business-session.mjs [--account-set-id <实际账套ID> --period YYYY-MM] [--prepare-only | --check | -- <宿主启动参数>]\n--prepare-only 绑定账套并准备本机记忆目录；--check 只读核对已有绑定，显示 MEMORY.md 路径。一个工作区固定一家账套及本期，换企业或月份时使用新工作区。');return;}
  if(options['--check']){
@@ -54,7 +58,10 @@ export async function runBusinessSession(workspaceUrl,args){
 export async function runBusinessContext(workspaceUrl,args){
  const workspace=fileURLToPath(workspaceUrl);
  if(args.length===1&&args[0]==='--check'){
-  const {session,memoryPath}=loadBoundBusinessSession(workspace);console.log(JSON.stringify({status:'checked',scope:session.scope,memoryPath,readOnly:true,modelInvoked:false},null,2));return;
+  let bound;
+  try {bound=loadBoundBusinessSession(workspace);}
+  catch(error){throw await boundDatabaseError(error,workspace);}
+  console.log(JSON.stringify({status:'checked',scope:bound.session.scope,memoryPath:bound.memoryPath,readOnly:true,modelInvoked:false},null,2));return;
  }
  if(args.length===1&&['--claude-hook','--claude-guard'].includes(args[0])){
   const {runClaudeHook}=await import('../claude-code/business-memory-hook.mjs');await runClaudeHook(workspace,args[0]);return;

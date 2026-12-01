@@ -93,7 +93,12 @@ function registeredAddresses(endpoint, databasePath) {
       (address === '127.0.0.1' && receipt.address === '0.0.0.0'));
     if (!matching.length) continue;
     let file;
-    try { file = physicalFile(databasePath); } catch { throw mismatch(); }
+    try { file = physicalFile(databasePath); } catch (error) {
+      if (error.code === 'ENOENT' || error.code === 'ENOTDIR') {
+        throw Object.assign(new Error('finance_target_database_invalid'), {code:'finance_target_database_invalid'});
+      }
+      throw mismatch();
+    }
     if (receipt.file.length !== 2 || file[0] !== receipt.file[0] || file[1] !== receipt.file[1]) throw mismatch();
     for (const address of matching) verified.add(address);
   }
@@ -133,5 +138,5 @@ export async function checkWorkbenchBinding(apiBase, databasePath) {
 }
 
 export function assertWorkbenchDatabase(apiBase, db) {
-  return checkWorkbenchBinding(apiBase, mainFile(db));
+  assertWorkbenchFile(apiBase, mainFile(db));
 }

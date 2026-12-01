@@ -21,6 +21,7 @@ import { TOOL_BY_NAME, validateArgs, ToolCallError, MODEL_PLAIN_TOOL_NAMES, MODE
 import { assertWorkbenchFile, checkWorkbenchBinding, loadFinanceMcpService } from '../../../../06-workbench/server/finance-mcp-facade.mjs';
 import {listDirectTools,directTools} from './direct-tool-catalog.mjs';
 import {FINANCE_MCP_DISCOVERY} from '../../hosts/shared/task-routing.mjs';
+import {boundDatabaseError} from '../../hosts/shared/business-session-binding.mjs';
 import {DIRECT_TOOL_NAMES} from './direct-tools.mjs';
 import {skillMetadata} from './skill-metadata.mjs';
 import {directRecovery,directErrorCode,directSchemaDiagnostics,directInterpretationDiagnostics,voucherCorrectionDiagnostics,DIRECT_MATERIAL_DIAGNOSTIC_TOOLS} from './direct-recovery.mjs';
@@ -66,7 +67,7 @@ function sameHostPath(configured, actual) {
 
 // 启动配置与工作区同时选中内置执行才启用。旧工作区、自定义端点和鉴权沿用原调用。
 async function workspaceModelBackend(env) {
-  if (env.FINANCE_MODEL_BACKEND !== 'builtin' || !env.FINANCE_API_BASE || env.FINANCE_API_TOKEN) return 'http';
+  if (env.FINANCE_API_BASE === '') return 'http';
   if (!isAbsolute(env.FINANCE_BUSINESS_SESSION ?? '')) return 'http';
   const workspace = dirname(dirname(env.FINANCE_BUSINESS_SESSION));
   if (!existsSync(join(workspace, '.finance', 'host.json'))) return 'http';
@@ -74,14 +75,18 @@ async function workspaceModelBackend(env) {
   const config = loadBusinessHost(workspace, {builtinOnly:true});
   if (!config) return 'http';
   const {mcpEnv} = config;
-  if (mcpEnv.FINANCE_API_TOKEN || mcpEnv.FINANCE_API_BASE !== env.FINANCE_API_BASE ||
-      !sameHostPath(config.workspace, workspace) || !sameHostPath(mcpEnv.FINANCE_BUSINESS_SESSION, env.FINANCE_BUSINESS_SESSION)) return 'http';
-  if (!sameHostPath(config.databasePath, mcpEnv.FINANCE_DATABASE_PATH) ||
+  // 内置现场保存的地址是本次授权目标。进程覆盖它不能把业务或令牌转发到另一工作台。
+  if (mcpEnv.FINANCE_API_BASE !== env.FINANCE_API_BASE?.replace(/\/+$/, '')) return 'endpoint_conflict';
+  if (!sameHostPath(config.workspace, workspace) ||
+      !sameHostPath(mcpEnv.FINANCE_BUSINESS_SESSION, env.FINANCE_BUSINESS_SESSION) ||
+      !sameHostPath(config.databasePath, mcpEnv.FINANCE_DATABASE_PATH) ||
       !sameHostPath(mcpEnv.FINANCE_DATABASE_PATH, env.FINANCE_DATABASE_PATH)) return 'database_conflict';
+  if (env.FINANCE_MODEL_BACKEND !== 'builtin' || mcpEnv.FINANCE_API_TOKEN || env.FINANCE_API_TOKEN) return 'http';
   return 'builtin';
 }
 const selectedBackend = await workspaceModelBackend(process.env);
 const builtinModelBackend = selectedBackend === 'builtin';
+const checkSelectedWorkbench = () => checkWorkbenchBinding(process.env.FINANCE_API_BASE, process.env.FINANCE_DATABASE_PATH);
 if (builtinModelBackend && existsSync(process.env.FINANCE_DATABASE_PATH)) {
   assertWorkbenchFile(process.env.FINANCE_API_BASE, process.env.FINANCE_DATABASE_PATH);
 }
@@ -89,7 +94,9 @@ if (builtinModelBackend && existsSync(process.env.FINANCE_DATABASE_PATH)) {
 if(process.env.FINANCE_AUDIT_MODE==='bound_account'&&process.env.FINANCE_BUSINESS_SESSION&&existsSync(process.env.FINANCE_BUSINESS_SESSION)){
   const {loadBoundBusinessSession}=await import('../../hosts/shared/business-session.mjs');
   const workspace=dirname(dirname(process.env.FINANCE_BUSINESS_SESSION));
-  const bound=loadBoundBusinessSession(workspace,{previousInstallation:process.env.FINANCE_MODEL_BACKEND==='builtin' && !builtinModelBackend});
+  let bound;
+  try {bound=loadBoundBusinessSession(workspace,{previousInstallation:process.env.FINANCE_MODEL_BACKEND==='builtin' && !builtinModelBackend});}
+  catch(error){throw builtinModelBackend?await boundDatabaseError(error,workspace,checkSelectedWorkbench):error;}
   if(!sameHostPath(bound.path,process.env.FINANCE_BUSINESS_SESSION)||!sameHostPath(bound.session.databasePath,process.env.FINANCE_DATABASE_PATH))throw Error('host_business_binding_mismatch');
   process.env.FINANCE_AUDIT_DIR=bound.session.auditDir;
 }
@@ -207,7 +214,7 @@ function readPathTexts(args) {
   return texts;
 }
 
-function preflightTool(name,args={}) {
+async function preflightTool(name,args={}) {
   const spec = TOOL_BY_NAME.get(name);
   if (!spec) throw new ToolCallError("unknown_tool", "unknown_tool");
   if (!CALLABLE_TOOL_NAMES.has(name)) throw new ToolCallError('tool_not_available', 'tool_not_available');
@@ -225,21 +232,31 @@ function preflightTool(name,args={}) {
   if (spec.status === "unavailable") {
     throw new ToolCallError("not_implemented", "not_implemented", { tool: spec.name });
   }
+  if (selectedBackend === 'endpoint_conflict' && !name.startsWith('skills_')) {
+    throw new ToolCallError('finance_workbench_endpoint_mismatch', '宿主连接地址与工作区登记的工作台不一致。请用同一工作区的配置重新启动宿主和工作台。');
+  }
+  if (selectedBackend === 'database_conflict' && name !== 'finance_query_catalog' && !name.startsWith('skills_')) {
+    throw new ToolCallError('finance_workbench_database_mismatch', '宿主账库与工作区配置不一致，请用同一工作区启动。');
+  }
   const memoryScopeTools=new Set(['finance_memory_prepare','finance_company_context','finance_method_read','finance_case_search','finance_memory_propose','finance_method_run']);
   const allowHistoricalPeriod=!memoryScopeTools.has(name)&&!MODEL_WRITE_TOOL_NAMES.includes(name)&&(MODEL_PLAIN_TOOL_NAMES.includes(name)||spec.annotations?.readOnlyHint===true||(name==='finance_period_review'&&!args?.delivery));
-  try{assertBusinessSessionToolTarget(name,args,{allowHistoricalPeriod});}catch(error){throw new ToolCallError(/^finance_memory_[a-z0-9_]+$/.test(error?.code)?error.code:'finance_memory_session_invalid','finance_memory_session_invalid');}
+  try{assertBusinessSessionToolTarget(name,args,{allowHistoricalPeriod});}
+  catch(error){
+    if(builtinModelBackend && error.code==='finance_target_database_missing'){
+      const failure=await boundDatabaseError(error,dirname(dirname(process.env.FINANCE_BUSINESS_SESSION)),checkSelectedWorkbench);
+      if(failure!==error)throw new ToolCallError(failure.code,failure.message);
+    }
+    throw new ToolCallError(/^finance_memory_[a-z0-9_]+$/.test(error?.code)?error.code:'finance_memory_session_invalid','finance_memory_session_invalid');
+  }
   return spec;
 }
 async function callTool(name, args = {}, executionOptions={}) {
-  const spec=preflightTool(name,args);
+  const spec=await preflightTool(name,args);
   const contextTool = name === 'account_context' || name === 'finance_context_resolve';
   const financialTool = name !== 'finance_query_catalog' && !name.startsWith('skills_');
-  if (financialTool && selectedBackend === 'database_conflict') {
-    throw new ToolCallError('finance_workbench_database_mismatch', '宿主账库与工作区配置不一致，请用同一工作区启动。');
-  }
   // 长时间运行的宿主也需识别工作台在同一端口重启后改开了别的账库。
   if (builtinModelBackend && financialTool && !contextTool) {
-    try { executionOptions = {...executionOptions, workbenchOnline:await checkWorkbenchBinding(process.env.FINANCE_API_BASE, process.env.FINANCE_DATABASE_PATH)}; }
+    try { executionOptions = {...executionOptions, workbenchOnline:await checkSelectedWorkbench()}; }
     catch (error) {
       if (error.code === 'finance_workbench_restart_required') {
         throw new ToolCallError(error.code, '端口上正在运行的服务无法确认账库。请关闭旧工作台和宿主，用新版在同一工作区重新启动。');
@@ -336,8 +353,8 @@ async function callTool(name, args = {}, executionOptions={}) {
 // 方法内的原生调用与普通 tools/call 共用入口，不能因外层工具名改变而略过凭证留证/身份核查。
 async function executeRecordedTool(name,args={},onReference,executionOptions={}){
  let reference,observedTarget,observationStartedAt,calculationSessionBinding;
- const result=await withFinanceCall({tool:name,nativeVoucherGuard:['voucher_create','voucher_post'].includes(name),args,validate:()=>{
-  reference=currentFinanceCall();onReference?.(reference);preflightTool(name,args);
+ const result=await withFinanceCall({tool:name,nativeVoucherGuard:['voucher_create','voucher_post'].includes(name),args,validate:async()=>{
+  reference=currentFinanceCall();onReference?.(reference);await preflightTool(name,args);
   if(name==='finance_calculation_run')calculationSessionBinding=resolveBusinessSessionBinding();
   if(MODEL_PLAIN_TOOL_NAMES.includes(name)&&process.env.FINANCE_DATABASE_PATH&&Number.isSafeInteger(args.accountSetId)&&/^202[67]-\d{2}$/.test(args.period??'')){
    try{observationStartedAt=new Date().toISOString();observedTarget=resolveDirectFinanceTarget({accountSetId:args.accountSetId,period:args.period});}catch{/* 无法观察身份时不升级为已核范围。 */}

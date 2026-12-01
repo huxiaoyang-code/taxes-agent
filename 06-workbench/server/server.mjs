@@ -1,26 +1,13 @@
 import './workbench-launch-binding.mjs';
 import { registerWorkbenchEndpoint } from './workbench-endpoint-binding.mjs';
 import { randomUUID } from 'node:crypto';
-import { withRequestMetadata,operationErrorEvidence } from './local-audit-coordinator.mjs';
+import { once } from 'node:events';
 // server.mjs — 记账 + 报表 工作台 HTTP 服务（REST + Codex Agent 工具 + 静态网页）
 import { createServer } from "node:http";
 import { readFile, stat } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { extname, join, dirname, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import * as A from "./accounting.mjs";
-import { getImportBatch, importIncremental } from "./import-incremental.mjs";
-import { buildOfficeExport } from "./report-office-export.mjs";
-import { listTaxReportTemplates, assessTaxReportReadiness, buildTaxReportExport } from "./tax-report-format.mjs";
-import { listAccountingProfiles } from "./accounting-profiles.mjs";
-import { COA, STANDARDS } from "./coa.mjs";
-import { callAgentTool, callAgentModelTool, decodeFiles, ToolError, taxBrowserSessions, AUXILIARY_ACTION_TO_TOOL, prepareBankDraft } from "./agent-tools.mjs";
-import { readLocalReference, computeLocalReference } from "./finance-model-entry.mjs";
-import { db } from './db.mjs';
-import {needsBoundQuery} from './query-view-contract.mjs';
-import { isLoopbackAddress, checkLocalOrigin } from "./tax-local-boundary.mjs";
-
-import { BANK_ACTION_TO_TOOL, bankLocalDrafts, BankDraftError } from "./bank-local-drafts.mjs";
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PUBLIC = join(__dirname, "..", "public");
 const PORT = Number(process.env.PORT || 8787);
@@ -474,7 +461,7 @@ async function serveStatic(res, pathname) {
   }
 }
 
-const server = createServer(async (req, res) => {
+async function handleRequest(req, res) {
   let url;
   try { url = new URL(req.url, `http://${req.headers.host}`); }
   catch { return json(res, 400, { error: "bad_request", message: "请求地址不合法" }); }
@@ -512,23 +499,44 @@ const server = createServer(async (req, res) => {
       details: e.details || null,
     });
   }
-});
+}
 
-server.listen(PORT, HOST, () => {
+const server = createServer();
+const servicesReady = once(server, 'listening').then(async () => {
   try {
-    const release = registerWorkbenchEndpoint(server.address(), db);
-    server.once('close', release);
-    process.once('exit', release);
+    return await import('./workbench-http-services.mjs');
   } catch (error) {
-    console.error(error?.code || 'workbench_endpoint_registration_failed');
     server.close();
-    process.exit(1);
+    server.closeAllConnections();
+    throw error;
   }
-  // 实际监听端口：PORT=0 时由系统分配，日志必须报告实际端口，测试才能连到本进程。
-  const actualPort = server.address().port;
-  console.log(`记账+报表工作台:  http://127.0.0.1:${actualPort}/`);
-  console.log(`Agent 工具入口:   http://127.0.0.1:${actualPort}/agent/tools/<name>`);
 });
+// 端口从首次监听一直归本服务持有。初始化期间已抵达的请求等到账库就绪后照常处理。
+const duringStartup = (req, res) => servicesReady.then(() => handleRequest(req, res), () => res.destroy());
+server.on('request', duringStartup);
+server.listen(PORT, HOST);
+const {
+  A, db, withRequestMetadata, operationErrorEvidence, getImportBatch, importIncremental, buildOfficeExport,
+  listTaxReportTemplates, assessTaxReportReadiness, buildTaxReportExport, listAccountingProfiles, COA, STANDARDS,
+  callAgentTool, callAgentModelTool, decodeFiles, ToolError, taxBrowserSessions, AUXILIARY_ACTION_TO_TOOL, prepareBankDraft,
+  readLocalReference, computeLocalReference, needsBoundQuery, isLoopbackAddress, checkLocalOrigin,
+  BANK_ACTION_TO_TOOL, bankLocalDrafts, BankDraftError,
+} = await servicesReady;
+try {
+  const release = registerWorkbenchEndpoint(server.address(), db);
+  server.once('close', release);
+  process.once('exit', release);
+} catch (error) {
+  console.error(error?.code || 'workbench_endpoint_registration_failed');
+  server.close();
+  process.exit(1);
+}
+server.off('request', duringStartup);
+server.on('request', handleRequest);
+// 实际监听端口：PORT=0 时由系统分配，日志必须报告实际端口，测试才能连到本进程。
+const actualPort = server.address().port;
+console.log(`记账+报表工作台:  http://127.0.0.1:${actualPort}/`);
+console.log(`Agent 工具入口:   http://127.0.0.1:${actualPort}/agent/tools/<name>`);
 
 // 正常关闭时，只关闭本后端拥有的浏览器进程。
 // 操作系统强制终止无法保证清理，不能声称已经清理。

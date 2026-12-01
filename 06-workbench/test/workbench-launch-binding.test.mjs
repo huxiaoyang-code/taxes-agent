@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import { existsSync, linkSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -61,6 +61,37 @@ test('显式库冲突、目录链接和已有文件的硬链接在开库前拒�
   writeFileSync(databasePath, '合成文件');
   linkSync(databasePath, join(other, 'workbench.db'));
   assert.throws(() => prepareWorkbenchLaunch({}, workspace), { code: 'restore_target_binding_mismatch' });
+});
+
+test('现场端口已占用时不建目录、不创建账库，也不迁移已有账库', async t => {
+  const listener = createServer();
+  listener.listen(0, '127.0.0.1');
+  await once(listener, 'listening');
+  try {
+    const { root, databasePath, generate } = fixture(t, listener.address().port);
+    const workspace = generate('端口已占用', 'builtin');
+    const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(FINANCE_|WORKBENCH_|HOST$|PORT$|NODE_OPTIONS$)/i.test(key)));
+    Object.assign(env, {TEMP:root, TMP:root, TMPDIR:root});
+    function expectPortConflict() {
+      const result = spawnSync(process.execPath, [serverPath], {cwd:workspace, env, windowsHide:true, encoding:'utf8', timeout:20000});
+      assert.equal(result.status, 1, result.stderr);
+      assert.match(result.stderr, /EADDRINUSE/);
+      assert.doesNotMatch(result.stdout, /http:\/\//);
+    }
+    expectPortConflict();
+    const dataDir = dirname(databasePath);
+    assert.equal(existsSync(dataDir), false);
+    mkdirSync(dataDir);
+    const existing = new DatabaseSync(databasePath);
+    try { existing.exec('CREATE TABLE synthetic_marker(value TEXT); INSERT INTO synthetic_marker VALUES (\'untouched\')'); }
+    finally { existing.close(); }
+    const before = readFileSync(databasePath);
+    expectPortConflict();
+    assert.deepEqual(readdirSync(dataDir), ['workbench.db']);
+    assert.deepEqual(readFileSync(databasePath), before);
+  } finally {
+    await new Promise(resolve => listener.close(resolve));
+  }
 });
 
 test('真实工作台在冲突时不建库，单独启动可在现场端口打开指定账库', async t => {

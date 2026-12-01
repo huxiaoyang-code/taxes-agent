@@ -8,7 +8,9 @@
 
 MCP 通过工作台内部门面取得工具合同与业务分派。显式选择内置后端的宿主在本机执行 `finance_query_catalog`，复用工作台的目录投影并记录操作号。Web 继续从自己的 HTTP 入口提供服务。其余未迁移工具和自定义后端保留原通道。旧信封入口和业务记忆共用校验实现，写后刷新仍由成功的原生写入触发。[内部门面](../06-workbench/server/finance-mcp-facade.mjs) · [目录执行](../06-workbench/server/finance-builtin-query-catalog.mjs) · [后端适配器](../05-reconstruction/codex/mcp/finance-mcp/backend.mjs)
 
-内置工作区用同一份账库配置启动工作台与宿主。浏览器从原 HTTP 接口访问工作台，宿主的 `account_context`、`finance_context_resolve` 通过内部门面对指定 SQLite 文件发起只读事务。全局查询列出可选账套，指定查询按账套 ID 读取其期间。工作台启动时登记实际监听端口和打开的文件标识，宿主用它识别错配以及工作台重启后换库。[工作台启动](../06-workbench/server/workbench-launch-binding.mjs) · [文件身份核对](../06-workbench/server/workbench-endpoint-binding.mjs) · [账套上下文](../06-workbench/server/finance-builtin-context.mjs)
+内置工作区保存账库文件和工作台地址。工作台取得配置的监听端口后才打开账库，并登记实际打开的文件标识。浏览器从工作台的 HTTP 接口访问这份账库。宿主独立启动，按工作区配置核对地址和账库，发现进程地址指向另一工作台时直接拒绝业务调用。[工作台启动](../06-workbench/server/workbench-launch-binding.mjs) · [文件身份核对](../06-workbench/server/workbench-endpoint-binding.mjs)
+
+账套编号在一份 SQLite 文件内有效。宿主的 `account_context` 和 `finance_context_resolve` 通过内部门面在指定文件内开启只读事务。全局查询列出可选账套，指定查询按账套编号读取其期间。正式做账会话还核对数据库实例、企业键和账套编号。工作台离线时宿主仍可查询，工作台随后启动会打开同一份文件。[账套上下文](../06-workbench/server/finance-builtin-context.mjs) · [会话绑定](../05-reconstruction/codex/hosts/shared/business-session-binding.mjs)
 
 已绑定整期工作区用 `finance_period_review({delivery:{}})` 一次送审。服务从 SQLite 一致性快照读取已过账分录、库存和税费，重开 `outputs/` 并核授权原件。版本随账库、文件和规则变化。返工按角色与同类诊断归集，首屏有界，按版本、问题及偏移取证，重提自动复验。连续两次返工没有新依据且证据仍相同的项目转负责人。通过三项检查后在 `reviewed/<version>/` 原子发布可打开的本机复核包；账务签认由会计完成。
 

@@ -2,7 +2,7 @@
 
 在生成工作区时选择内置后端后，宿主查询目录经内部门面调用[本机目录执行](../06-workbench/server/finance-builtin-query-catalog.mjs)。[四宿主启动说明](../05-reconstruction/codex/hosts/START-HERE.md) · [目录路由回归](../06-workbench/test/finance-mcp-builtin-catalog.test.mjs)
 
-按工作区配置单独启动工作台由[启动绑定](../06-workbench/server/workbench-launch-binding.mjs)处理，监听端口与实际数据库文件的对应关系见[本机启动回执](../06-workbench/server/workbench-endpoint-binding.mjs)。两个宿主账套查询经内部门面调用[只读上下文](../06-workbench/server/finance-builtin-context.mjs)。[启动冲突回归](../06-workbench/test/workbench-launch-binding.test.mjs) · [工作台与宿主双向读回](../06-workbench/test/finance-mcp-builtin-context.test.mjs)
+[启动绑定](../06-workbench/server/workbench-launch-binding.mjs)读取工作区配置。[工作台入口](../06-workbench/server/server.mjs)取得端口后才加载[HTTP 业务依赖](../06-workbench/server/workbench-http-services.mjs)，并把打开的文件标识写入[本机启动回执](../06-workbench/server/workbench-endpoint-binding.mjs)。两个宿主账套查询经内部门面调用[只读上下文](../06-workbench/server/finance-builtin-context.mjs)。[启动冲突回归](../06-workbench/test/workbench-launch-binding.test.mjs) · [工作台与宿主双向读回](../06-workbench/test/finance-mcp-builtin-context.test.mjs)
 
 MCP 运行源码进入工作台的唯一导入目标是[内部门面](../06-workbench/server/finance-mcp-facade.mjs)。它提供[信封校验](../06-workbench/server/finance-model-envelope.mjs)，按需加载[目录合同](../06-workbench/server/finance-mcp-catalog.mjs)及[服务分派所用的绑定](../06-workbench/server/finance-mcp-service.mjs)。在 `06-workbench/tools/dependency-cycles` 安装开发依赖后，运行 `npm run check:mcp-boundary`，同时检查零环、MCP 深层导入和工作台服务对 MCP 的反向导入。[门禁实现](../06-workbench/tools/dependency-cycles/check.mjs)
 

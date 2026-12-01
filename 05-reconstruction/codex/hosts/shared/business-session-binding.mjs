@@ -39,6 +39,23 @@ export function loadBusinessHost(workspace,{builtinOnly=false,previousInstallati
  if(!samePath(config.mcpEnv.FINANCE_DATABASE_PATH,config.databasePath)||!samePath(config.mcpEnv.FINANCE_AUDIT_DIR,config.auditDir)||!samePath(config.mcpEnv.FINANCE_BUSINESS_SESSION,sessionPath(workspace)))fail('host_business_config_invalid');
  return config;
 }
+// 只在已有绑定因缺库失败后识别同一地址上的旧工作台，离线时保留原错误。
+export async function boundDatabaseError(error, workspace, checkBinding) {
+  if (error?.code !== 'finance_target_database_missing' || !existsSync(sessionPath(workspace))) return error;
+  if (!checkBinding) {
+    const config = loadBusinessHost(workspace, {builtinOnly:true});
+    if (!config || config.mcpEnv.FINANCE_API_TOKEN || process.env.FINANCE_API_TOKEN) return error;
+    const {checkWorkbenchBinding} = await import('../../../../06-workbench/server/workbench-endpoint-binding.mjs');
+    checkBinding = () => checkWorkbenchBinding(config.mcpEnv.FINANCE_API_BASE, config.databasePath);
+  }
+  try { await checkBinding(); }
+  catch (endpointError) {
+    if (endpointError.code === 'finance_workbench_restart_required') {
+      return Object.assign(new Error('finance_workbench_restart_required：请关闭旧工作台和宿主，用新版在同一工作区重新启动。'), {code:endpointError.code});
+    }
+  }
+  return error;
+}
 function memoryLocation({dbPath,scope}){
  if(!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(scope.databaseInstanceId??''))fail('host_business_instance_invalid');
  const root=join(dirname(dbPath),'.finance-memory'),ledger=join(root,basename(dbPath));

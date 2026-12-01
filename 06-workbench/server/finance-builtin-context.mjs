@@ -1,6 +1,6 @@
 // 宿主显式提供现有账库。仅在本次只读事务内取得作用域与待投影的账套资料。
 import { isAbsolute } from 'node:path';
-import { assertWorkbenchDatabase } from './workbench-endpoint-binding.mjs';
+import { assertWorkbenchDatabase, checkWorkbenchBinding } from './workbench-endpoint-binding.mjs';
 import { DatabaseSync } from 'node:sqlite';
 import { assertRestoreOpenPath, assertRestoreWritable } from './local-restore-control.mjs';
 import { accountSetProfileForControls } from './period-end-controls.mjs';
@@ -64,6 +64,8 @@ export function callBuiltinFinanceContext(name, args = {}, { expectedScope, apiB
     annotateFinanceCall({ nativeOperationId: currentRequestMetadata().operationId });
     if (JSON.stringify(args).length > 5_000_000) reject('body_too_large');
 
+    // 先识别须整套重启的旧工作台，即使本地账库尚未创建也给出相同的恢复指引。
+    if (apiBase !== undefined) await checkWorkbenchBinding(apiBase, process.env.FINANCE_DATABASE_PATH);
     const db = openContextDatabase();
     try {
       try {
@@ -74,7 +76,7 @@ export function callBuiltinFinanceContext(name, args = {}, { expectedScope, apiB
         if (error.code === 'finance_method_backend_identity_mismatch' || error.code === 'finance_target_instance_ambiguous') throw error;
         reject('finance_target_unavailable');
       }
-      if (apiBase !== undefined) await assertWorkbenchDatabase(apiBase, db);
+      if (apiBase !== undefined) assertWorkbenchDatabase(apiBase, db);
       let payload;
       try {
         ({ payload } = extractOperationMetadata(args, { actor: 'mcp' }));
