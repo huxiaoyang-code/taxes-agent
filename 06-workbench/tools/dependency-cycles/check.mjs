@@ -7,9 +7,11 @@ import {fileURLToPath} from 'node:url';
 import {parseArgs,isDeepStrictEqual} from 'node:util';
 import ts from 'typescript';
 
-const root = resolve(dirname(fileURLToPath(import.meta.url)),'../..');
+const root = resolve(dirname(fileURLToPath(import.meta.url)),'../../..');
 const excluded = /(?:^|\/)(?:test|tests|evals|fixtures|upstream)\//;
-const source = p => /\.[cm]?[jt]sx?$/.test(p) && !excluded.test(p) && !/-test\.mjs$/.test(p) && !p.startsWith('tools/dependency-cycles/');
+// 在历史提交和当前提交中使用相同的运行源码口径，检测器本身属于开发工具。
+const checkerPaths = new Set(['tools/dependency-cycles/check.mjs','06-workbench/tools/dependency-cycles/check.mjs']);
+const source = p => /\.[cm]?[jt]sx?$/.test(p) && !excluded.test(p) && !/-test\.mjs$/.test(p) && !checkerPaths.has(p);
 const git = (args,input) => execFileSync('git',args,{cwd:root,input,maxBuffer:128*1024*1024});
 function loadFiles(ref) {
   if (ref !== undefined) {

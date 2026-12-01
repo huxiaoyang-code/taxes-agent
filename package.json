@@ -1,6 +1,0 @@
-{
-  "private": true,
-  "scripts": {
-    "check:cycles": "node tools/dependency-cycles/check.mjs"
-  }
-}

@@ -90,12 +90,15 @@ Step 0 有 2 组静态循环，纳入动态导入共 6 组。依次拆开调用�
 | [business-memory](../06-workbench/server/business-memory.mjs) | 5 | 11 | 依据账套与版本准备、读取、审阅和执行方法。 |
 | [finance-skill-assets](../06-workbench/server/finance-skill-assets.mjs) | 4 | 0 | 中文 Skill 与受控旧资源名的随包声明。 |
 
-从仓库根运行以下命令。体检使用 TypeScript 5.9.3 的语法树解析运行源码，按文件对去重，再用 Tarjan 算法求强连通分量。默认命令只有在总环数为零时才返回成功。逐环命令另核对消失的成员组及所有剩余组的完整成员。
+全仓体检位于工作台的独立开发包，Windows 冷拷贝沿用原有的工作台命令集。体检使用 TypeScript 5.9.3 的语法树解析运行源码，按文件对去重，再用 Tarjan 算法求强连通分量。默认命令只有在总环数为零时才返回成功。逐环命令另核对消失的成员组及所有剩余组的完整成员。
 
 ```sh
-npm ci --prefix tools/dependency-cycles --ignore-scripts
+cd 06-workbench/tools/dependency-cycles
+npm ci --ignore-scripts
 npm run check:cycles
-node tools/dependency-cycles/check.mjs --before f95646a --after HEAD --removed 06-workbench/server/local-audit-storage.mjs
+npm run check:cycles -- --before f95646a --after HEAD --removed 06-workbench/server/local-audit-storage.mjs
 ```
+
+在 `06-workbench` 目录运行 `npm --prefix tools/dependency-cycles run check:cycles` 也会检查整个仓库。
 
 Step 0 共 262 个运行文件、734 条静态边和 827 条含字面量动态导入的边。第 6 环后共 280 个运行文件、776 条静态边、865 条含字面量动态导入的边。枚举四个宿主适配器后共有 869 条边。报告另列依赖操作者参数或外部 SDK 的运行时加载点。新增未能归类的加载点会使体检失败。

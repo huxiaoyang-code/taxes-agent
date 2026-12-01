@@ -10,7 +10,6 @@
   "scripts": {
     "start": "node server/server.mjs",
     "test": "node scripts/test-all.mjs",
-    "check:cycles": "node ../tools/dependency-cycles/check.mjs",
     "check:claude-direct": "node scripts/claude-direct-discovery.mjs",
     "test:smoke": "node test/smoke.test.mjs",
     "test:office-export": "node test/report-office-export.test.mjs",
