@@ -38,11 +38,13 @@ async function contracts(client) {
   const guides = {};
   for (const type of [...types,...specials]) {
     const reply = await call(client,'finance_record_contract',{recordType:type});
-    payload(reply);
+    // 专项契约沿用各自的原始文本格式；compareContracts 会逐字比较完整回包。
+    assert.equal(reply.result?.isError===true,false,type);
+    assert.equal(reply.result?.structuredContent?.recordType,type);
     guides[type] = reply;
   }
   const unknown = await call(client,'finance_record_contract',{recordType:'__synthetic_unknown__'});
-  payload(unknown,{error:true});
+  assert.equal(unknown.result?.isError,true);
   return {tools,catalog,guides,unknown};
 }
 
