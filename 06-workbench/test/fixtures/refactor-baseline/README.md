@@ -41,3 +41,12 @@ node test/helpers/period-review-history.mjs compare HEAD <第一条命令输出�
 node test/helpers/model-tools-parity.mjs record <上一环工作树> <上一环对账的step0目录>
 node test/helpers/model-tools-parity.mjs compare <本环工作树> <第一条命令输出的目录>
 ```
+
+年度税务迁移改变封条覆盖的源码。第一条命令从 Step 0 与上一环分别对账，核对旧月底稿、年度底稿遭拒的完整回包及新版签发后跨进程读回入账。第二条命令读取同一运行的两个提交归档，逐项核对 72 种原生记录、4 种专项契约、未知类型及工具目录。只有[已确认的 59 处路径](annual-tax-code-references.json)可以变化，每条记录的引用位置、行号和源码行也须相符。
+
+```sh
+node scripts/check-refactor-baseline.mjs --candidate HEAD --changed-seal-from 6edc335
+node test/helpers/check-annual-tax.mjs <第一条命令输出的step0目录>
+```
+
+专项材料的 25 个文件固定到改造前的 SHA-256 清单摘要。两版各签发 12 份月底稿、一份年度底稿，并重放缺少六月的请求。对账逐项覆盖完整 MCP 回包、经封条核验的底稿、税额调整、次年余额和 SQLite 终态。

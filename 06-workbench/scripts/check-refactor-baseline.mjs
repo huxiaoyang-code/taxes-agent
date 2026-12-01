@@ -16,7 +16,9 @@ const root = resolve(here,'../..');
 const workbench = join(root,'06-workbench');
 const helper = join(workbench,'test/helpers/refactor-baseline-case.mjs');
 const expected = readJson(join(workbench,'test/fixtures/refactor-baseline/expected.json'));
-const {values} = parseArgs({options:{candidate:{type:'string',default:'HEAD'},'same-seal-as':{type:'string'}}});
+const {values} = parseArgs({options:{candidate:{type:'string',default:'HEAD'},'same-seal-as':{type:'string'},'changed-seal-from':{type:'string'}}});
+const changedSeal = values['changed-seal-from'] !== undefined;
+assert.ok(!(changedSeal && values['same-seal-as'] !== undefined),'上一环只能指定一种封条预期');
 const git = args => execFileSync('git',args,{cwd:root,maxBuffer:128*1024*1024});
 function commit(ref) {
   const id = git(['rev-parse','--verify','--end-of-options',ref+'^{commit}']).toString().trim();
@@ -24,7 +26,8 @@ function commit(ref) {
   return id;
 }
 const base = commit(expected.baselineCommit), candidate = commit(values.candidate);
-const previous = values['same-seal-as'] === undefined ? null : commit(values['same-seal-as']);
+const previousRef = values['same-seal-as'] ?? values['changed-seal-from'];
+const previous = previousRef === undefined ? null : commit(previousRef);
 const parent = join(workbench,'.agent-runs');
 mkdirSync(parent,{recursive:true});
 const run = mkdtempSync(join(parent,'step0-'));
@@ -252,11 +255,14 @@ try {
   if (previous) {
     report.previous = previous;
     const prior = await exercise(extractRevision(previous,'source-previous'),'previous',fixture);
-    assert.equal(result.codeDigest,prior.codeDigest,'本环改变了预期沿用的底稿封条');
-    requireParity(prior,result,'previousToCandidate');
+    if (changedSeal) requireSealedParity(prior,result,'previousToCandidate');
+    else {
+      assert.equal(result.codeDigest,prior.codeDigest,'本环改变了预期沿用的底稿封条');
+      requireParity(prior,result,'previousToCandidate');
+    }
     const priorRead = await checkOld(prior.repo,'previous',prior,prior.codeDigest,fixture);
     const currentRead = await checkOld(repo,'previous-in-candidate',prior,result.codeDigest,fixture);
-    const delta = difference(priorRead,currentRead);
+    const delta = difference(changedSeal ? oldRejected : priorRead,currentRead);
     report.seals['previous-in-candidate'].responseDiff = delta;
     assert.equal(delta.count,0,'上一环的月底稿、年度底稿在本环读回有差异');
   }

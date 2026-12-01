@@ -56,6 +56,9 @@ flowchart LR
   VAT -->|"loadRecord / safeFile"| REVIEW
   REVIEW --> AMOUNTS["workpaper-amounts"]
   DIRECT --> AMOUNTS
+  ANNUAL["agency-tax-rules"] -. 年度逐月重放 .-> REPLAY["agency-business-rules"]
+  REPLAY --> TAX["agency-tax-calculations"]
+  ANNUAL -->|保留原有导出| TAX
   AGENT["agent-tools"] -. 模型投影 .-> MODEL["finance-model-entry"]
   MODEL --> RAW["agent-tools-raw"]
   AGENT --> RAW
@@ -69,12 +72,11 @@ flowchart LR
 
 ## 源码循环
 
-Step 0 有 2 组静态循环，纳入动态导入共 6 组。拆开调用取证、四宿主启动、期间复核以及模型与原生工具后，总数依次降至 5、4、3、2 组，目前其中 1 组含静态循环。下表列出尚存的强连通分量。
+Step 0 有 2 组静态循环，纳入动态导入共 6 组。依次拆开调用取证、四宿主启动、期间复核、模型与原生工具、年度税务后，总数降至 5、4、3、2、1 组。下表列出尚存的强连通分量。
 
 | 类型 | 闭环与代表符号 |
 | --- | --- |
 | 静态 7 文件 · 扩展后 10 文件 | `local-audit-storage` 与 `local-backup` 双向导入。另一支经 `local-write-lock`、`local-batch-storage` 回到审计。静态成员还含 `auxiliary-storage`、`bank-storage`、`business-memory-storage`。动态边并入 `db`、`import-storage`、`local-restore-batch`。 |
-| 延迟 · 2 文件 | `agency-business-rules` 引用 `agency-tax-rules`，`calculateAgencyAnnualAdjustments` 再动态读取 `replayAgencyFinancials`。 |
 
 ## 热点与维护范围
 
@@ -82,7 +84,7 @@ Step 0 有 2 组静态循环，纳入动态导入共 6 组。拆开调用取证�
 
 | 文件 | 入度 | 出度 | 主要职责 |
 | --- | ---: | ---: | --- |
-| [offline-material-adapters](../06-workbench/server/offline-material-adapters.mjs) | 35 | 4 | `fields`、`validateScope`、`normalizeMaterial` 跨领域复用。 |
+| [offline-material-adapters](../06-workbench/server/offline-material-adapters.mjs) | 36 | 4 | `fields`、`validateScope`、`normalizeMaterial` 跨领域复用。 |
 | [money](../06-workbench/server/money.mjs) | 27 | 0 | `parseMoney` 等金额基础合同。 |
 | [direct-finance](../06-workbench/server/direct-finance.mjs) | 2 | 25 | `callDirectFinanceTool` 汇集不同业务入口。 |
 | [local-audit-storage](../06-workbench/server/local-audit-storage.mjs) | 18 | 8 | `executePreparedOperation`、`withAuditSavepoint` 连接事务与恢复。 |
@@ -97,7 +99,7 @@ Step 0 有 2 组静态循环，纳入动态导入共 6 组。拆开调用取证�
 ```sh
 npm ci --prefix tools/dependency-cycles --ignore-scripts
 node tools/dependency-cycles/check.mjs
-node tools/dependency-cycles/check.mjs --before c21fb63 --after HEAD --removed 06-workbench/server/finance-model-entry.mjs
+node tools/dependency-cycles/check.mjs --before 6edc335 --after HEAD --removed 06-workbench/server/agency-tax-rules.mjs
 ```
 
-Step 0 共 262 个文件、734 条静态边和 827 条含字面量动态导入的边。第 4 环后为 266 个文件、739 条静态边及 832 条含字面量动态导入的边。枚举四个宿主适配器后共有 836 条边。报告另列依赖操作者参数或外部 SDK 的运行时加载点。新增未能归类的加载点会使体检失败。
+Step 0 共 262 个文件、734 条静态边和 827 条含字面量动态导入的边。第 5 环后为 267 个文件、742 条静态边及 835 条含字面量动态导入的边。枚举四个宿主适配器后共有 839 条边。报告另列依赖操作者参数或外部 SDK 的运行时加载点。新增未能归类的加载点会使体检失败。

@@ -39,7 +39,7 @@ function strictDecimalCents(value){
  if(typeof value!=='number'&&typeof value!=='string'||! /^-?\d+(\.\d{1,2})?$/.test(String(value))||typeof value==='number'&&!Number.isFinite(value))fail('finance_summary_binding_transform_invalid');
  let result;try{result=cents(String(value));if(typeof value==='number'&&(!Number.isSafeInteger(Number(result))||centsToNumber(result)!==value))fail('finance_summary_binding_transform_invalid');}catch{fail('finance_summary_binding_transform_invalid');}return result;
 }
-const codeFiles=['finance-summary.mjs','finance-summary-contracts.mjs','finance-summary-engine.mjs','agency-tax-rules.mjs','agency-rule-catalog.mjs','money.mjs','direct-finance-target.mjs','finance-call-chain.mjs'];
+const codeFiles=['finance-summary.mjs','finance-summary-contracts.mjs','finance-summary-engine.mjs','agency-tax-rules.mjs','agency-tax-calculations.mjs','agency-rule-catalog.mjs','money.mjs','direct-finance-target.mjs','finance-call-chain.mjs'];
 function codeSnapshot(){return codeFiles.map(name=>({kind:'code',...secureFile(fileURLToPath(new URL(`./${name}`,import.meta.url)))}));}
 const loadedCode=codeSnapshot();
 function assertScope(raw,scope){let found=false;for(const key of ['enterpriseKey','accountSetId','databaseInstanceId']){const actual=raw?.scope?.[key]??raw?.[key];if(actual!==undefined){found=true;if(actual!==scope[key])fail('finance_summary_source_scope_conflict');}}return found;}

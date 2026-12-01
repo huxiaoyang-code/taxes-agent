@@ -117,7 +117,7 @@
 ## 代账业务与中国财税规则
 
 - 规则说明与按需导航：[AGENCY-RULES.md](AGENCY-RULES.md)；统一登记/来源/修订/候选政策：[agency-rule-catalog.mjs](../06-workbench/server/agency-rule-catalog.mjs)，地区参数：[agency-regional-rules.mjs](../06-workbench/server/agency-regional-rules.mjs)。
-- 原件与底稿/实际规则匹配：[agency-business.mjs](../06-workbench/server/agency-business.mjs) 的 `loadAgencyMaterials`、`buildAgencyWorkpaper`、`matchAgencyRules`；会计/成本重放：[agency-business-rules.mjs](../06-workbench/server/agency-business-rules.mjs)，税费：[agency-tax-rules.mjs](../06-workbench/server/agency-tax-rules.mjs)、[agency-extended-tax-rules.mjs](../06-workbench/server/agency-extended-tax-rules.mjs)。
+- [agency-business.mjs](../06-workbench/server/agency-business.mjs) 的 `loadAgencyMaterials`、`buildAgencyWorkpaper`、`matchAgencyRules` 处理原件、底稿与规则匹配。[agency-tax-rules.mjs](../06-workbench/server/agency-tax-rules.mjs) 提供年度入口及原税费导出，由 [agency-business-rules.mjs](../06-workbench/server/agency-business-rules.mjs) 重放会计、成本和各月税额。税额算式见 [agency-tax-calculations.mjs](../06-workbench/server/agency-tax-calculations.mjs) 和 [agency-extended-tax-rules.mjs](../06-workbench/server/agency-extended-tax-rules.mjs)。
 - 目录/详情/匹配和本机政策维护 命令行入口（CLI）：[agency-business.mjs](../06-workbench/scripts/agency-business.mjs)；测试：[agency-business](../06-workbench/test/agency-business.test.mjs)。`finance-capability/1` 仍复用三项 agency 能力；候选登记不自动激活、不执行申报缴费。
 
 <a id="vat-history-q2"></a>
