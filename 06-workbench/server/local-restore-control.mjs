@@ -76,7 +76,7 @@ export function plainRestorePath(file,{absent=false,directory=false}={}){
  if(directory?!s.isDirectory():!s.isFile()||s.nlink!==1n)throw restoreError('restore_target_binding_mismatch');
  return {path,dev:String(s.dev),ino:String(s.ino)};
 }
-export function assertRestoreOpenPath(file){
+export function assertRestoreOpenPath(file,{busyTimeoutMs=0}={}){
  const path=resolve(file),dir=dirname(path);
  // 尚不存在的目标目录仍继承全部已有祖先。经其扫描或打开任何对象前，
  // 或允许调用者创建缺失子目录前，先验证最近的已有目录
@@ -95,6 +95,6 @@ export function assertRestoreOpenPath(file){
  }
  if(!fs.existsSync(path))return;
  plainRestorePath(path);
- const db=new DatabaseSync(path,{readOnly:true});
+ const db=new DatabaseSync(path,{readOnly:true,timeout:busyTimeoutMs});
  try{assertRestoreWritable(db);}finally{db.close();}
 }

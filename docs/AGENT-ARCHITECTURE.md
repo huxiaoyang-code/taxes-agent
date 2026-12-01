@@ -6,6 +6,8 @@
 
 ## 正常调用链
 
+内置工作区把配置中的账库路径与首次核实的数据库实例和物理文件绑定。若已有做账会话，还须核对会话中的企业、账套和实例。宿主或工作台先启动均可登记这份身份。以后打开工作区时沿用原库；新工作区显式运行 `--create-database` 才能创建文件。通过正式恢复流程得到的新库用新工作区接续。[工作区账库身份](../06-workbench/server/workspace-database-identity.mjs) · [启动命令](../05-reconstruction/codex/hosts/START-HERE.md)
+
 MCP 通过工作台内部门面取得工具合同与业务分派。显式选择内置后端的宿主在本机执行 `finance_query_catalog`，复用工作台的目录投影并记录操作号。Web 继续从自己的 HTTP 入口提供服务。其余未迁移工具和自定义后端保留原通道。旧信封入口和业务记忆共用校验实现，写后刷新仍由成功的原生写入触发。[内部门面](../06-workbench/server/finance-mcp-facade.mjs) · [目录执行](../06-workbench/server/finance-builtin-query-catalog.mjs) · [后端适配器](../05-reconstruction/codex/mcp/finance-mcp/backend.mjs)
 
 内置工作区保存账库文件和工作台地址。工作台取得配置的监听端口后才打开账库，并登记实际打开的文件标识。浏览器从工作台的 HTTP 接口访问这份账库。宿主独立启动，按工作区配置核对地址和账库，发现进程地址指向另一工作台时直接拒绝业务调用。[工作台启动](../06-workbench/server/workbench-launch-binding.mjs) · [文件身份核对](../06-workbench/server/workbench-endpoint-binding.mjs)

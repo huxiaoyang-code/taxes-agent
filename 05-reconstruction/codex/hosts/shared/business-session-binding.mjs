@@ -95,6 +95,7 @@ export async function prepareBoundBusinessSession(workspace,target){
  if(existsSync(path)){
   const bound=loadBoundBusinessSession(workspace);
   if(target&&(target.accountSetId!==bound.target.accountSetId||target.period!==bound.target.period))fail('host_business_binding_immutable');
+  await verifyBusinessWorkspace(bound.config,bound.session.scope);
   mkdirSync(bound.memoryDirectory,{recursive:true,mode:0o700});
   return bound;
  }
@@ -102,6 +103,7 @@ export async function prepareBoundBusinessSession(workspace,target){
  const config=loadBusinessHost(workspace);
  assertRestoreOpenPath(config.databasePath);
  const binding=resolveDirectFinanceTarget(target,config.databasePath),memory=memoryLocation(binding);
+ await verifyBusinessWorkspace(config,binding.scope);
  // 未绑定工作区已有调用或整理件时继续使用原址，避免交接引用在首次绑定时失效。
  const useAccountAudit=config.mcpEnv.FINANCE_AUDIT_MODE==='bound_account'&&!existsSync(config.auditDir);
  const session={version:SESSION_VERSION,host:config.host,workspace:realpathSync(workspace),databasePath:binding.dbPath,scope:binding.scope,
@@ -110,4 +112,10 @@ export async function prepareBoundBusinessSession(workspace,target){
  mkdirSync(memory.memoryDirectory,{recursive:true,mode:0o700});
  writeFileSync(path,JSON.stringify(session,null,2)+'\n',{encoding:'utf8',flag:'wx',mode:0o600});
  return {config,session,path,target,...memory};
+}
+
+export async function verifyBusinessWorkspace(config,scope,{remember=true}={}) {
+ if(config.mcpEnv.FINANCE_MODEL_BACKEND!=='builtin'||config.mcpEnv.FINANCE_API_TOKEN||process.env.FINANCE_API_TOKEN)return;
+ const {verifyWorkspaceDatabasePath}=await import('../../../../06-workbench/server/workspace-database-identity.mjs');
+ verifyWorkspaceDatabasePath(config.workspace,config.databasePath,{remember,expectedInstanceId:scope.databaseInstanceId});
 }

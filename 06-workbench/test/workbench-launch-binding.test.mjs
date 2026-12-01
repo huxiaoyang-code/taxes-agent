@@ -72,13 +72,13 @@ test('现场端口已占用时不建目录、不创建账库，也不迁移已�
     const workspace = generate('端口已占用', 'builtin');
     const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(FINANCE_|WORKBENCH_|HOST$|PORT$|NODE_OPTIONS$)/i.test(key)));
     Object.assign(env, {TEMP:root, TMP:root, TMPDIR:root});
-    function expectPortConflict() {
-      const result = spawnSync(process.execPath, [serverPath], {cwd:workspace, env, windowsHide:true, encoding:'utf8', timeout:20000});
+    function expectPortConflict(...args) {
+      const result = spawnSync(process.execPath, [serverPath, ...args], {cwd:workspace, env, windowsHide:true, encoding:'utf8', timeout:20000});
       assert.equal(result.status, 1, result.stderr);
       assert.match(result.stderr, /EADDRINUSE/);
       assert.doesNotMatch(result.stdout, /http:\/\//);
     }
-    expectPortConflict();
+    expectPortConflict('--create-database');
     const dataDir = dirname(databasePath);
     assert.equal(existsSync(dataDir), false);
     mkdirSync(dataDir);
@@ -119,13 +119,13 @@ test('真实工作台在冲突时不建库，单独启动可在现场端口打�
     const db = new DatabaseSync(databasePath, { readOnly: true });
     try { assert.equal(db.prepare('SELECT COUNT(*) AS n FROM account_sets').get().n, 0); }
     finally { db.close(); }
-  });
+  }, ['--create-database']);
 });
 
 // 按输出的两个入口核对同一地址，并实际打开页面及 API。
-async function withPrintedAddress(cwd, env, verify) {
+async function withPrintedAddress(cwd, env, verify, args = []) {
   const stopSignal = 'data:text/javascript,' + encodeURIComponent("process.once('message', () => process.emit('SIGTERM'))");
-  const child = spawn(process.execPath, ['--import', stopSignal, serverPath], {
+  const child = spawn(process.execPath, ['--import', stopSignal, serverPath, ...args], {
     cwd, env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
   });
   const closed = once(child, 'close');
@@ -144,9 +144,14 @@ async function withPrintedAddress(cwd, env, verify) {
     assert.ok(base, stdout);
     assert.equal(stdout.match(/^Agent 工具入口:\s+(\S+)/m)?.[1], base + '/agent/tools/<name>');
     assert.equal((await fetch(base + '/')).status, 200);
-    const response = await fetch(base + '/api/meta');
+    const meta = await fetch(base + '/api/meta');
+    assert.equal(meta.status, 200);
+    assert.ok((await meta.json()).coa);
+    const response = await fetch(base + '/agent/tools/account_context', {
+      method:'POST', headers:{'content-type':'application/json'}, body:'{}',
+    });
     assert.equal(response.status, 200);
-    assert.ok((await response.json()).coa);
+    assert.ok(Array.isArray((await response.json()).account_sets));
     await verify(base);
   } finally {
     if (child.connected) child.send('stop');
@@ -165,7 +170,7 @@ test('IPv6 工作区和手工启动都打印可打开的地址，随机端口取
   const workspace = generate('IPv6 工作区', 'builtin');
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(FINANCE_|WORKBENCH_|HOST$|PORT$|NODE_OPTIONS$)/i.test(key)));
   Object.assign(env, { TEMP: root, TMP: root, TMPDIR: root });
-  await withPrintedAddress(workspace, env, base => assert.equal(base, apiBase));
+  await withPrintedAddress(workspace, env, base => assert.equal(base, apiBase), ['--create-database']);
   await withPrintedAddress(root, { ...env, HOST:'::1', PORT:'0', WORKBENCH_DATA_DIR:join(root, '手工启动') }, base => {
     const url = new URL(base);
     assert.equal(url.hostname, '[::1]');

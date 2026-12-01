@@ -1,4 +1,4 @@
-import './workbench-launch-binding.mjs';
+import { prepareWorkbenchLaunch, loadWorkbenchDatabase } from './workbench-launch-binding.mjs';
 import { registerWorkbenchEndpoint } from './workbench-endpoint-binding.mjs';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
@@ -8,6 +8,7 @@ import { readFile, stat } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { extname, join, dirname, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+const workspaceLaunch = prepareWorkbenchLaunch();
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PUBLIC = join(__dirname, "..", "public");
 const PORT = Number(process.env.PORT || 8787);
@@ -504,7 +505,7 @@ async function handleRequest(req, res) {
 const server = createServer();
 const servicesReady = once(server, 'listening').then(async () => {
   try {
-    return await import('./workbench-http-services.mjs');
+    return await loadWorkbenchDatabase(workspaceLaunch, process.argv.slice(2), () => import('./workbench-http-services.mjs'));
   } catch (error) {
     server.close();
     server.closeAllConnections();

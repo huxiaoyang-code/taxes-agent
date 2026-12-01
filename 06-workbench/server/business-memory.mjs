@@ -4,6 +4,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync, lstatSync, realpathSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { resolve, relative, isAbsolute, join, dirname } from 'node:path';
 import { resolveDirectFinanceTarget } from './direct-finance-target.mjs';
+import { openExistingBusinessDatabase } from './workspace-database-identity.mjs';
 import { validateSchemaValue } from './schema-validation.mjs';
 import { annotateFinanceCall, currentFinanceCall, financeAuditDirectory, withFinanceCall } from './finance-call-chain.mjs';
 import { PROJECTION_NUMBER_LIMIT } from './finance-output-policy.mjs';
@@ -88,7 +89,7 @@ async function withMemory(args,options,write,action){
  if(write)assertWritableProcess(options);
  const opts={...configured(options),matchSources:args.sources??[],matchSourceCache:new Map(),matchSourceVersions:new Map()},binding=resolveBusinessMemoryTarget(args.target,opts),storage=await import('./business-memory-storage.mjs');
  opts.scope=binding.scope;
- const connection=new DatabaseSync(binding.dbPath,{readOnly:!write});
+ const connection=openExistingBusinessDatabase(binding,{readOnly:!write});
  try{
   storage.assertBusinessMemoryScope(connection,binding.scope);
   annotateFinanceCall({scope:binding.scope,configuredTarget:{databasePath:binding.dbPath,accountSetId:binding.scope.accountSetId,period:binding.scope.period,bindingOrigin:binding.bindingOrigin}});

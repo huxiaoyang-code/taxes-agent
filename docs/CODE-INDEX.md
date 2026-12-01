@@ -1,5 +1,9 @@
 # 代码索引
 
+[工作区账库身份](../06-workbench/server/workspace-database-identity.mjs)从原业务会话和首次登记的 `.finance/database-binding/identity.json` 核对实际 SQLite 连接。Web 和宿主并发首次采用同一库时，工作区只发布一份身份记录。[首次新建与接续说明](../05-reconstruction/codex/hosts/START-HERE.md)
+
+在 `06-workbench` 运行 `node --test test/workbench-launch-binding.test.mjs test/workspace-database-lifecycle.test.mjs test/finance-host-offline-correction-restart.test.mjs`，可从实际 Web、宿主和 SQLite 核对新建、缺库、错库、并发首次查询及离线入账后的重启。[生命周期回归](../06-workbench/test/workspace-database-lifecycle.test.mjs)
+
 在生成工作区时选择内置后端后，宿主查询目录经内部门面调用[本机目录执行](../06-workbench/server/finance-builtin-query-catalog.mjs)。[四宿主启动说明](../05-reconstruction/codex/hosts/START-HERE.md) · [目录路由回归](../06-workbench/test/finance-mcp-builtin-catalog.test.mjs)
 
 [启动绑定](../06-workbench/server/workbench-launch-binding.mjs)读取工作区配置。[工作台入口](../06-workbench/server/server.mjs)取得端口后才加载[HTTP 业务依赖](../06-workbench/server/workbench-http-services.mjs)，并把打开的文件标识写入[本机启动回执](../06-workbench/server/workbench-endpoint-binding.mjs)。两个宿主账套查询经内部门面调用[只读上下文](../06-workbench/server/finance-builtin-context.mjs)。[启动冲突回归](../06-workbench/test/workbench-launch-binding.test.mjs) · [工作台与宿主双向读回](../06-workbench/test/finance-mcp-builtin-context.test.mjs)

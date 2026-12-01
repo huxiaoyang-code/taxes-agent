@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { mkdirSync } from "node:fs";
 import { ensureImportSchema } from "./import-storage.mjs";
 import { assertOpenedDatabaseClaimsMatch } from "./database-open-guard.mjs";
+import { currentWorkbenchDatabase, workspaceForDatabaseWorker, openExistingWorkspaceDatabase } from './workbench-database-handle.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 // 隔离年度 worker 使用显式的进程级只读模式；
@@ -15,11 +16,15 @@ if (!['readwrite', 'readonly'].includes(DATABASE_MODE)) throw Object.assign(new 
 const READ_ONLY = DATABASE_MODE === 'readonly';
 if (READ_ONLY && (!process.env.WORKBENCH_DATA_DIR || !isAbsolute(process.env.WORKBENCH_DATA_DIR))) throw Object.assign(new Error('readonly_data_dir_required'), { code: 'readonly_data_dir_required' });
 const DATA_DIR = process.env.WORKBENCH_DATA_DIR || join(__dirname, "..", "data");
-assertRestoreOpenPath(join(DATA_DIR,'workbench.db'));
-if (!READ_ONLY) mkdirSync(DATA_DIR, { recursive: true });
-
 const DB_FILE = join(DATA_DIR, "workbench.db");
-export const db = READ_ONLY ? new DatabaseSync(DB_FILE, { readOnly: true }) : new DatabaseSync(DB_FILE);
+let workspaceDb = currentWorkbenchDatabase(DB_FILE);
+if (!workspaceDb) {
+  const workspace = workspaceForDatabaseWorker(DB_FILE);
+  if (workspace) workspaceDb = await openExistingWorkspaceDatabase(workspace, DB_FILE, READ_ONLY);
+}
+assertRestoreOpenPath(DB_FILE);
+if (!workspaceDb && !READ_ONLY) mkdirSync(DATA_DIR, { recursive: true });
+export const db = workspaceDb ?? (READ_ONLY ? new DatabaseSync(DB_FILE, { readOnly: true }) : new DatabaseSync(DB_FILE));
 
 // 初始化钩子（**必须**在任何核心 DDL、`journal_mode = WAL` 与导入结构迁移写之前）：
 // 若本进程刚用独占创建回执创建了这个 workbench.db（页 1 种子由创建 fd 写入），则必须证明

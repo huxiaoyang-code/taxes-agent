@@ -203,7 +203,7 @@ export function assertInitializable(dataDir) {
  * 只有在其能确认完整已初始化批量结构时才允许按已有库路径继续（由调用方判断）。
  * 返回的 token 不携带任何可变授权字段（内部事实见 database-open-guard.mjs）。
  */
-export function claimFreshDataDir(dataDir, { pid = process.pid } = {}) {
+export function claimFreshDataDir(dataDir, { pid = process.pid, allowUnrelatedFiles = false } = {}) {
   if (typeof dataDir !== "string" || !String(dataDir).trim()) FAIL("data_dir_required");
   const resolved = resolve(dataDir);
   if (resolved === parse(resolved).root) FAIL("data_dir_invalid", {}, "--data-dir 不能是文件系统根目录");
@@ -217,7 +217,9 @@ export function claimFreshDataDir(dataDir, { pid = process.pid } = {}) {
     if (existsSync(join(resolved, "workbench.db"))) {
       FAIL("fresh_target_not_fresh", { dataDir: basename(resolved) }, "目标已有 workbench.db：不接受新建占用");
     }
-    if (entries.length) {
+    // 工作台可把新库放在有资料的目录内；保留的数据库、恢复标记及 SQLite 副文件不能沿用。
+    const reserved = name => /^(?:workbench\.db(?:$|-)|\.local-batch-create$|\.local-backup-incomplete$|\.restore-incomplete$|\.partial-|restore(?:-activation)?\.json$)/i.test(name);
+    if (allowUnrelatedFiles ? entries.some(reserved) : entries.length) {
       FAIL("data_dir_not_empty", { dataDir: basename(resolved), entryCount: entries.length },
         "显式新目标必须为空目录（拒绝在他人目录中创建库）");
     }

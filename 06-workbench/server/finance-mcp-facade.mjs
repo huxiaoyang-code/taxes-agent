@@ -7,6 +7,7 @@ export {
 } from './finance-model-envelope.mjs';
 export { PAGE_LIMIT, matchesRequestedQuery } from './query-view-contract.mjs';
 export { assertWorkbenchFile, checkWorkbenchBinding } from './workbench-endpoint-binding.mjs';
+export { readWorkspaceDatabaseBinding, verifyWorkspaceDatabasePath } from './workspace-database-identity.mjs';
 
 // 旧信封入口也经本门面加载。按需取得目录和恢复合同，保持独立校验的冷启动行为。
 export function loadFinanceMcpCatalog() {

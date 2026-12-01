@@ -1,6 +1,7 @@
 // 宿主显式提供现有账库。仅在本次只读事务内取得作用域与待投影的账套资料。
 import { isAbsolute } from 'node:path';
 import { assertWorkbenchDatabase, checkWorkbenchBinding } from './workbench-endpoint-binding.mjs';
+import { verifyWorkspaceDatabase } from './workspace-database-identity.mjs';
 import { DatabaseSync } from 'node:sqlite';
 import { assertRestoreOpenPath, assertRestoreWritable } from './local-restore-control.mjs';
 import { accountSetProfileForControls } from './period-end-controls.mjs';
@@ -14,14 +15,17 @@ function reject(code) {
   throw Object.assign(new Error(code), { code });
 }
 
-function openContextDatabase() {
+function openContextDatabase(workspace) {
   const path = process.env.FINANCE_DATABASE_PATH;
   if (!path || !isAbsolute(path)) reject('finance_target_database_required');
   try {
-    assertRestoreOpenPath(path);
-    return new DatabaseSync(path, { readOnly: true });
-  } catch {
+    // 两个宿主首次读取同一 WAL 时，另一只读连接可能正在恢复共享内存索引。
+    const busyTimeoutMs = workspace ? 1000 : 0;
+    assertRestoreOpenPath(path, {busyTimeoutMs});
+    return new DatabaseSync(path, {readOnly:true, timeout:busyTimeoutMs});
+  } catch (error) {
     // 此入口不向模型回传路径及操作系统错误。
+    if (workspace && [5,6].includes(error.errcode & 255)) reject('finance_target_unavailable');
     reject('finance_target_database_invalid');
   }
 }
@@ -57,7 +61,7 @@ function readContext(db, { accountSetId }) {
   return { account_sets: [set], periods };
 }
 
-export function callBuiltinFinanceContext(name, args = {}, { expectedScope, apiBase } = {}) {
+export function callBuiltinFinanceContext(name, args = {}, { expectedScope, apiBase, workspace } = {}) {
   if (name !== 'account_context' && name !== 'finance_context_resolve') reject('model_tool_unknown');
   const operationId = Object.getOwnPropertyDescriptor(args, 'operationId')?.value;
   return withRequestMetadata({ actor: 'mcp', operationId, explicit: operationId !== undefined }, async () => {
@@ -66,7 +70,7 @@ export function callBuiltinFinanceContext(name, args = {}, { expectedScope, apiB
 
     // 先识别须整套重启的旧工作台，即使本地账库尚未创建也给出相同的恢复指引。
     if (apiBase !== undefined) await checkWorkbenchBinding(apiBase, process.env.FINANCE_DATABASE_PATH);
-    const db = openContextDatabase();
+    const db = openContextDatabase(workspace);
     try {
       try {
         db.exec('BEGIN');
@@ -77,6 +81,7 @@ export function callBuiltinFinanceContext(name, args = {}, { expectedScope, apiB
         reject('finance_target_unavailable');
       }
       if (apiBase !== undefined) assertWorkbenchDatabase(apiBase, db);
+      if (workspace) verifyWorkspaceDatabase(workspace, process.env.FINANCE_DATABASE_PATH, db);
       let payload;
       try {
         ({ payload } = extractOperationMetadata(args, { actor: 'mcp' }));

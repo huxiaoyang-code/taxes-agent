@@ -1,7 +1,7 @@
 // 已生成的工作区在此解析启动参数、选择宿主并接续账套绑定。
 import {join} from 'node:path';
 import {pathToFileURL,fileURLToPath} from 'node:url';
-import {HOST_VERSION,businessSessionLauncher,loadBusinessHost,loadBoundBusinessSession,prepareBoundBusinessSession,boundDatabaseError} from './business-session-binding.mjs';
+import {HOST_VERSION,businessSessionLauncher,loadBusinessHost,loadBoundBusinessSession,prepareBoundBusinessSession,boundDatabaseError,verifyBusinessWorkspace} from './business-session-binding.mjs';
 export {SESSION_VERSION,HOST_VERSION,BUSINESS_MEMORY_ROUTING,sessionPath,readHostJson,loadBusinessHost,
  assertSameScope,loadBoundBusinessSession,prepareBoundBusinessSession} from './business-session-binding.mjs';
 
@@ -39,6 +39,7 @@ async function startBusinessSession(workspaceUrl,args){
  if(options['--check']){
   const bound=loadBoundBusinessSession(workspace);
   if(options.target&&(options.target.accountSetId!==bound.target.accountSetId||options.target.period!==bound.target.period))fail('host_business_binding_mismatch');
+  await verifyBusinessWorkspace(bound.config,bound.session.scope,{remember:false});
   console.log(JSON.stringify({status:'checked',scope:bound.session.scope,auditDir:bound.session.auditDir,memoryPath:bound.memoryPath,modelInvoked:false,readOnly:true},null,2));return;
  }
  const hostName=loadBusinessHost(workspace).host;
@@ -61,6 +62,7 @@ export async function runBusinessContext(workspaceUrl,args){
   let bound;
   try {bound=loadBoundBusinessSession(workspace);}
   catch(error){throw await boundDatabaseError(error,workspace);}
+  await verifyBusinessWorkspace(bound.config,bound.session.scope,{remember:false});
   console.log(JSON.stringify({status:'checked',scope:bound.session.scope,memoryPath:bound.memoryPath,readOnly:true,modelInvoked:false},null,2));return;
  }
  if(args.length===1&&['--claude-hook','--claude-guard'].includes(args[0])){

@@ -5,6 +5,7 @@ import { lstatSync, readFileSync, readdirSync, realpathSync } from 'node:fs';
 import { dirname, extname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { resolveDirectFinanceTarget } from './direct-finance-target.mjs';
+import { openExistingBusinessDatabase } from './workspace-database-identity.mjs';
 import { assertRestoreOpenPath, assertRestoreWritable } from './local-restore-control.mjs';
 import { persistedVoucherFingerprint, listSourceBindingsForAccountSet } from './import-storage.mjs';
 import { parseMoney, formatCents } from './money.mjs';
@@ -351,7 +352,7 @@ export async function prepareBusinessMemory({target},options={}) {
  if (options.readOnly || process.env.WORKBENCH_DATABASE_MODE === 'readonly') fail('finance_memory_readonly');
  const binding=resolveDirectFinanceTarget(target,options.dbPath ?? process.env.FINANCE_DATABASE_PATH);
  assertRestoreOpenPath(binding.dbPath);
- const db=new DatabaseSync(binding.dbPath), configuration=configured(options,binding);
+ const configuration=configured(options,binding), db=openExistingBusinessDatabase(binding);
  try {
   db.exec('PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000'); assertBusinessMemoryScope(db,binding.scope); assertRestoreWritable(db);
   await ensureBusinessMemorySchema(db,{dbPath:binding.dbPath,outDir:options.backupDir ?? join(dirname(binding.dbPath),'business-memory-install-'+randomUUID())});
