@@ -11,7 +11,7 @@
  *   - unavailable ：本地未实现，调用必须返回 isError，绝不伪装成功。
  */
 import { TAX_TOOLS } from "./tax-tools.mjs";
-import {PAGE_LIMIT} from '../../../../06-workbench/server/query-view-contract.mjs';
+import { PAGE_LIMIT, loadFinanceMcpCatalog } from '../../../../06-workbench/server/finance-mcp-facade.mjs';
 const queryPage = {
   limit:{type:'integer',minimum:1,maximum:PAGE_LIMIT,description:'每页条数，默认 10。'},
   offset:{type:'integer',minimum:0,description:'使用回执的 nextOffset。'},
@@ -22,8 +22,7 @@ const accountFilters = {
   codePrefix:{type:'string',minLength:1,maxLength:120,description:'按科目编码前缀筛选。'},
 };
 import { DIRECT_TOOLS } from './direct-tools.mjs';
-import { BUSINESS_EVIDENCE_SCHEMA } from '../../../../06-workbench/server/business-evidence.mjs';
-import { hasDomainManagedSources } from '../../../../06-workbench/server/finance-call-chain.mjs';
+const { BUSINESS_EVIDENCE_SCHEMA, hasDomainManagedSources } = await loadFinanceMcpCatalog();
 export class ToolCallError extends Error {
   constructor(code, message, details = null) {
     super(message || code);

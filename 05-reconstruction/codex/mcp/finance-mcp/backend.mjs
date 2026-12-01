@@ -18,8 +18,8 @@ import {
   transportFailure,
 } from "./finance-model-transport.mjs";
 import { MODEL_PLAIN_TOOL_NAMES, MODEL_WRITE_TOOL_NAMES } from "./tools.mjs";
-import {matchesRequestedQuery} from "../../../../06-workbench/server/query-view-contract.mjs";
-import { annotateFinanceCall } from '../../../../06-workbench/server/finance-call-chain.mjs';
+import { matchesRequestedQuery, loadFinanceMcpCatalog } from '../../../../06-workbench/server/finance-mcp-facade.mjs';
+const { annotateFinanceCall } = await loadFinanceMcpCatalog();
 
 const API_BASE = String(process.env.FINANCE_API_BASE ?? "http://127.0.0.1:8787").replace(/\/+$/, "");
 const API_TOKEN = process.env.FINANCE_API_TOKEN || "";

@@ -1,15 +1,11 @@
-import { MATERIAL_PROPERTIES, MATERIAL_CHOICE, FINANCE_RULES_INPUT_SCHEMA } from '../../../../06-workbench/server/direct-finance-contracts.mjs';
-import { FINANCE_SUMMARY_INPUT_SCHEMA } from '../../../../06-workbench/server/finance-summary-contracts.mjs';
-import { CALCULATION_SCHEMA } from '../../../../06-workbench/server/finance-calculation.mjs';
-import { PREBOOK_TOOL_SCHEMA } from '../../../../06-workbench/server/finance-prebook-contracts.mjs';
-import { FINANCE_PERIOD_REVIEW_SCHEMA } from '../../../../06-workbench/server/finance-period-review-contracts.mjs';
-import { BUSINESS_MEMORY_SCHEMAS } from '../../../../06-workbench/server/business-memory-contracts.mjs';
-import { BUSINESS_BASELINE_SCHEMAS } from '../../../../06-workbench/server/business-baseline-contracts.mjs';
+import { loadFinanceMcpCatalog } from '../../../../06-workbench/server/finance-mcp-facade.mjs';
+const {
+  MATERIAL_PROPERTIES, MATERIAL_CHOICE, FINANCE_RULES_INPUT_SCHEMA, FINANCE_SUMMARY_INPUT_SCHEMA,
+  CALCULATION_SCHEMA, PREBOOK_TOOL_SCHEMA, FINANCE_PERIOD_REVIEW_SCHEMA, BUSINESS_MEMORY_SCHEMAS,
+  BUSINESS_BASELINE_SCHEMAS, VAT_HANDOFF_SCHEMA, VAT_PLANNING_SCHEMA, VOUCHER_CORRECTION_SCHEMA,
+} = await loadFinanceMcpCatalog();
 const str={type:'string',minLength:1};
 const spec=(name,description,properties={},required=[],extra={})=>({name,description,status:'available',origin:'local',inputSchema:{type:'object',additionalProperties:false,properties,required,...extra},annotations:{readOnlyHint:true,destructiveHint:false,openWorldHint:false,idempotentHint:true}});
-import {VAT_HANDOFF_SCHEMA} from '../../../../06-workbench/server/vat-period-handoff-contract.mjs';
-import {VAT_PLANNING_SCHEMA} from '../../../../06-workbench/server/vat-planning-contracts.mjs';
-import {VOUCHER_CORRECTION_SCHEMA} from '../../../../06-workbench/server/voucher-correction-contract.mjs';
 export const DIRECT_TOOLS=[
  {...spec('voucher_correct','已委托的当前账期内更正本 Agent 已过账的普通凭证。先按原凭证所记业务核对原件，日期含义不同先解释，确认同一业务事实记错后再 apply。inspect 读回旧凭证指纹，apply 提交原件证明和改正分录，一次留痕完成。通过读回指纹和分录核实结果。'),inputSchema:VOUCHER_CORRECTION_SCHEMA,
    annotations:{readOnlyHint:false,destructiveHint:true,openWorldHint:false,idempotentHint:true}},
