@@ -43,9 +43,14 @@ async function contracts(client) {
     assert.equal(reply.result?.structuredContent?.recordType,type);
     guides[type] = reply;
   }
-  const unknown = await call(client,'finance_record_contract',{recordType:'__synthetic_unknown__'});
-  assert.equal(unknown.result?.isError,true);
-  return {tools,catalog,guides,unknown};
+  const errors = {};
+  for (const [type,code] of [['synthetic_unknown','finance_record_type_unknown'],['__synthetic_unknown__','finance_input_invalid']]) {
+    const reply = await call(client,'finance_record_contract',{recordType:type});
+    assert.equal(reply.result?.isError,true,type);
+    assert.equal(reply.result.structuredContent.error,code,type);
+    errors[type] = reply;
+  }
+  return {tools,catalog,guides,errors};
 }
 
 async function fiscalYear(repo,client) {
@@ -85,7 +90,7 @@ async function exercise(label) {
 
 function compareContracts(before,after) {
   const old = before.contract, current = after.contract;
-  for (const key of ['tools','catalog','unknown']) assert.deepEqual(current[key],old[key],key);
+  for (const key of ['tools','catalog','errors']) assert.deepEqual(current[key],old[key],key);
   assert.deepEqual(Object.keys(current.guides),Object.keys(old.guides));
   const oldLines = readFileSync(join(before.repo,'06-workbench',approved.from),'utf8').split(/\r?\n/);
   const newLines = readFileSync(join(after.repo,'06-workbench',approved.to),'utf8').split(/\r?\n/);
@@ -124,6 +129,7 @@ try {
     adjustment:'55.00',carryBalances:7,missingJune:'agency_annual_period_gap'});
   report.nativeTypes = approved.totalRecordTypes;
   report.specials = specials;
+  report.contractErrors = Object.fromEntries(Object.entries(after.contract.errors).map(([type,reply])=>[type,reply.result.structuredContent.error]));
   report.differences = {paths:report.changed.length,lines:0,otherContractFields:0,annualAndMissingMonth:0,sqlite:0};
   report.artifacts = Object.fromEntries(['previous','candidate'].map(label=>[label,Object.fromEntries(
     ['contracts.json','year.json','sqlite-final.json'].map(name=>[name,sha(readFileSync(join(run,label,name)))]))]));
