@@ -950,6 +950,14 @@ await test("F7 同步写边界取消：导入已提交保留，后续阶段 canc
   } finally { db.close(); }
 });
 
+await test("F8 按账套和月份整套回退，历史原件和已入账凭证保持一致", () => {
+  const result = spawnSync(process.execPath, [join(WB, "test", "local-batch-report-versions.test.mjs")], {
+    cwd: WB, encoding: "utf8",
+  });
+  if (result.error) throw result.error;
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+});
+
 await test("G1 原始资料被改 / 缺失 / 快照 hash 被改：retry 稳定拒绝，不套旧 batchId 覆盖", () => {
   const dataDir = join(ROOT, "g1-data");
   const outDir = join(ROOT, "g1-out");

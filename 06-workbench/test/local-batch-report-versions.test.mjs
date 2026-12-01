@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -202,6 +202,18 @@ test('整套报表按账套和月份回退，已入账凭证与历史原件保�
       } finally { writeFileSync(damaged.path, original); }
       assertFiles(current(root, a, january), secondJob, later);
     }
+    const output = join(root, 'reports'), saved = join(root, 'saved-reports');
+    renameSync(output, saved);
+    try {
+      assert.equal(rollback(root, a, january, secondJob, 2).error.code, 'report_set_archive_invalid');
+      writeFileSync(output, '合成测试文件', { flag: 'wx' });
+      assert.equal(cli(root, 'reports-current', scopeArgs(a, january), 2).error.code, 'report_set_archive_invalid');
+      assert.equal(rollback(root, a, january, secondJob, 2).error.code, 'report_set_archive_invalid');
+    } finally {
+      rmSync(output, { force: true });
+      renameSync(saved, output);
+    }
+    assertFiles(current(root, a, january), secondJob, later);
   });
 
   await t.test('撤回一版、幂等重放、首版撤至未发布，其他范围及业务账独立', () => {
