@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
+import {execFileSync} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
 import {once} from 'node:events';
-import {existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync} from 'node:fs';
+import {copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync} from 'node:fs';
 import {createServer} from 'node:http';
 import {tmpdir} from 'node:os';
-import {join} from 'node:path';
+import {dirname, join} from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
 import test from 'node:test';
 import {createContext, writeBundle} from '../../05-reconstruction/codex/hosts/shared/config.mjs';
@@ -36,9 +37,9 @@ test('内置目录由工作区和启动配置共同选择，自定义端点仍�
     for (const key of Object.keys(process.env)) {
       if (/^(FINANCE_|WORKBENCH_|STEP0_|NODE_OPTIONS$)/i.test(key)) env[key] = '';
     }
-    const generate = (name, modelBackend, storedToken) => {
+    const generate = (name, modelBackend, storedToken, options = {}) => {
       const context = createContext({nodePath:process.execPath, apiBase, modelBackend, databasePath,
-        outputDir:join(dir, name), auditDir:join(dir, name, 'audit')});
+        outputDir:join(dir, name), auditDir:join(dir, name, 'audit'), ...options});
       if (storedToken) context.mcpEnv.FINANCE_API_TOKEN = storedToken;
       writeBundle(context, buildConfig(context));
       return context;
@@ -107,6 +108,65 @@ test('内置目录由工作区和启动配置共同选择，自定义端点仍�
       await check(builtin, {FINANCE_DATABASE_PATH:join(data, 'other.db')}, 'absent');
       await check(builtin, {FINANCE_BUSINESS_SESSION:join(builtin.outputDir, '.finance', 'other.json')}, 'absent');
       assert.equal(existsSync(databasePath), false);
+    });
+
+    const ledgerDir = join(dir, 'BoundData');
+    mkdirSync(ledgerDir);
+    const boundDatabase = join(ledgerDir, 'workbench.db');
+    const seedScript = join(builtin.repoRoot, '06-workbench/test/helpers/refactor-baseline-case.mjs');
+    const seedEnv = {...process.env, ...env, WORKBENCH_DATA_DIR:ledgerDir, FINANCE_DATABASE_PATH:boundDatabase, STEP0_FIXTURE_STAGE:'seed'};
+    const {accountSetId} = JSON.parse(execFileSync(process.execPath, [seedScript, '--seed', builtin.repoRoot], {env:seedEnv}));
+    function bind(workspace) {
+      const entry = join(workspace.outputDir, 'start-business-session.mjs');
+      const {scope} = JSON.parse(execFileSync(process.execPath, [entry, '--account-set-id', String(accountSetId),
+        '--period', '2026-01', '--prepare-only'], {cwd:workspace.outputDir, env:{...process.env, ...env, ...workspace.mcpEnv}}));
+      assert.equal(scope.accountSetId, accountSetId);
+    }
+
+    await t.test('迁移安装后，旧工作区在绑定前后均由原 HTTP 处理目录', async () => {
+      // 从旧安装位置实际运行生成的绑定入口，再用当前安装的 MCP 接续同一工作区。
+      const previousRoot = join(dir, 'previous-install');
+      for (const file of ['05-reconstruction/codex/hosts/shared/business-session.mjs',
+        '05-reconstruction/codex/hosts/shared/business-session-binding.mjs',
+        '06-workbench/server/direct-finance-target.mjs', '06-workbench/server/local-restore-control.mjs']) {
+        const destination = join(previousRoot, file);
+        mkdirSync(dirname(destination), {recursive:true});
+        copyFileSync(join(builtin.repoRoot, file), destination);
+      }
+      const old = createContext({nodePath:process.execPath, apiBase, databasePath:boundDatabase, outputDir:join(dir, 'upgrade')});
+      old.repoRoot = previousRoot;
+      writeBundle(old, buildConfig(old));
+      const processOnly = {FINANCE_MODEL_BACKEND:'builtin'};
+      await check(old, processOnly, 'absent');
+      bind(old);
+      await check(old, processOnly, 'absent');
+      await check(old, {...processOnly, FINANCE_API_TOKEN:acceptedToken}, 'accepted');
+      const count = requests.length;
+      const metadataPath = join(old.outputDir, '.finance/host.json');
+      const metadata = JSON.parse(readFileSync(metadataPath));
+      metadata.repoRoot = join(dir, 'other-install');
+      writeFileSync(metadataPath, JSON.stringify(metadata));
+      await assert.rejects(call(old, processOnly), /host_business_config_invalid|host_business_binding_mismatch/);
+      assert.equal(requests.length, count);
+    });
+
+    await t.test('已绑定账库父目录的大小写不影响原端点鉴权', {skip:process.platform !== 'win32'}, async t => {
+      const alias = join(dir, 'bOUNDdATA', 'workbench.db');
+      if (!existsSync(alias) || realpathSync.native(alias) !== realpathSync.native(boundDatabase)) {
+        t.skip('临时目录的两种拼写指向不同路径');
+        return;
+      }
+      const bound = generate('bound-protected', 'builtin', acceptedToken, {databasePath:boundDatabase, auditDir:undefined});
+      bind(bound);
+      for (const [processToken, credential] of [['', 'absent'], [rejectedToken, 'rejected'], [acceptedToken, 'accepted']]) {
+        await check(bound, {FINANCE_API_TOKEN:processToken, FINANCE_DATABASE_PATH:alias}, credential);
+      }
+      const count = requests.length;
+      const otherDatabase = join(dir, 'CopiedLedger', 'workbench.db');
+      mkdirSync(dirname(otherDatabase));
+      copyFileSync(boundDatabase, otherDatabase);
+      await assert.rejects(call(bound, {FINANCE_DATABASE_PATH:otherDatabase}), /host_business_binding_mismatch/);
+      assert.equal(requests.length, count);
     });
 
     await t.test('Windows 已有目录的大小写别名在账库创建前后均可用', {skip:process.platform !== 'win32'}, async () => {

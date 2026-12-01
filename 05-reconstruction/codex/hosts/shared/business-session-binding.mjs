@@ -1,7 +1,7 @@
 // 宿主使用已核实的账套定位本机记忆文件，文件内容由宿主原生读写。
 import {existsSync,lstatSync,realpathSync,readFileSync,writeFileSync,mkdirSync} from 'node:fs';
 import {isAbsolute,resolve,dirname,basename,join} from 'node:path';
-import {fileURLToPath} from 'node:url';
+import {fileURLToPath,pathToFileURL} from 'node:url';
 import {resolveDirectFinanceTarget} from '../../../../06-workbench/server/direct-finance-target.mjs';
 import {assertRestoreOpenPath} from '../../../../06-workbench/server/local-restore-control.mjs';
 
@@ -12,14 +12,29 @@ const REPO_ROOT=resolve(dirname(fileURLToPath(import.meta.url)),'../../../..');
 const fail=code=>{throw Object.assign(new Error(code),{code});};
 const samePath=(a,b)=>typeof a==='string'&&typeof b==='string'&&resolve(a).toLowerCase()===resolve(b).toLowerCase();
 export const sessionPath=workspace=>join(resolve(workspace),'.finance/business-session.json');
-export function readHostJson(path){
+export function businessSessionLauncher(repoRoot,entry){
+ const runtime=pathToFileURL(join(repoRoot,'05-reconstruction/codex/hosts/shared/business-session.mjs')).href;
+ return `#!/usr/bin/env node\nimport {${entry}} from ${JSON.stringify(runtime)};\nawait ${entry}(new URL('.',import.meta.url),process.argv.slice(2));\n`;
+}
+function readHostFile(path,readError='host_business_file_invalid'){
  let st;try{st=lstatSync(path);}catch{fail('host_business_file_missing');}
  if(!st.isFile()||st.isSymbolicLink()||st.nlink!==1||st.size>1024*1024)fail('host_business_file_invalid');
- try{return JSON.parse(readFileSync(path,'utf8'));}catch{fail('host_business_json_invalid');}
+ try{return readFileSync(path,'utf8');}catch{fail(readError);}
 }
-export function loadBusinessHost(workspace){
+export function readHostJson(path){
+ const contents=readHostFile(path,'host_business_json_invalid');
+ try{return JSON.parse(contents);}catch{fail('host_business_json_invalid');}
+}
+function matchesHostInstallation(config,workspace,previousInstallation){
+ if(samePath(config.repoRoot,REPO_ROOT))return true;
+ if(!previousInstallation||config.mcpEnv?.FINANCE_MODEL_BACKEND!==undefined||typeof config.repoRoot!=='string'||!isAbsolute(config.repoRoot))return false;
+ // 迁移安装目录后，只核对旧工作区保存的启动文件文本。真实账套和审计目录仍由当前程序验证。
+ return readHostFile(join(workspace,'start-business-session.mjs'))===businessSessionLauncher(config.repoRoot,'runBusinessSession');
+}
+export function loadBusinessHost(workspace,{builtinOnly=false,previousInstallation=false}={}){
  const config=readHostJson(join(resolve(workspace),'.finance/host.json'));
- if(config.version!==HOST_VERSION||!['pi','claude-code','dsh','zcode'].includes(config.host)||!samePath(config.repoRoot,REPO_ROOT)||!samePath(realpathSync(config.workspace),realpathSync(workspace))||config.mcpEnv?.FINANCE_MCP_PROFILE!=='direct')fail('host_business_config_invalid');
+ if(builtinOnly && config?.mcpEnv?.FINANCE_MODEL_BACKEND!=='builtin')return null;
+ if(config?.version!==HOST_VERSION||!['pi','claude-code','dsh','zcode'].includes(config.host)||!matchesHostInstallation(config,workspace,previousInstallation)||!samePath(realpathSync(config.workspace),realpathSync(workspace))||config.mcpEnv?.FINANCE_MCP_PROFILE!=='direct')fail('host_business_config_invalid');
  for(const path of [config.nodePath,config.databasePath,config.auditDir])if(typeof path!=='string'||!isAbsolute(path)||/[\0\r\n]/.test(path))fail('host_business_config_invalid');
  if(!samePath(config.mcpEnv.FINANCE_DATABASE_PATH,config.databasePath)||!samePath(config.mcpEnv.FINANCE_AUDIT_DIR,config.auditDir)||!samePath(config.mcpEnv.FINANCE_BUSINESS_SESSION,sessionPath(workspace)))fail('host_business_config_invalid');
  return config;
@@ -44,8 +59,8 @@ export function assertSameScope(expected,actual){
 function accountAuditDirectory(binding){
  return join(dirname(binding.dbPath),'.finance-call-records',basename(binding.dbPath),binding.scope.databaseInstanceId,String(binding.scope.accountSetId));
 }
-export function loadBoundBusinessSession(workspace){
- const config=loadBusinessHost(workspace),path=sessionPath(workspace);
+export function loadBoundBusinessSession(workspace,{previousInstallation=false}={}){
+ const config=loadBusinessHost(workspace,{previousInstallation}),path=sessionPath(workspace);
  if(!existsSync(path))fail('host_business_binding_required');
  const session=readHostJson(path);
  if(session.version!==SESSION_VERSION||session.host!==config.host||!samePath(session.workspace,realpathSync(workspace))||!samePath(session.databasePath,config.databasePath)||(session.sourceRoot??null)!==(config.mcpEnv.FINANCE_SOURCE_ROOT??null))fail('host_business_binding_mismatch');

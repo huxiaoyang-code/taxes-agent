@@ -42,7 +42,7 @@ if ((process.env.FINANCE_MCP_PROFILE ?? 'direct') !== 'direct') {
 }
 // Windows 可按目录启用大小写敏感。名称仅大小写不同时，核实文件或最近已存在的父目录。
 function sameHostPath(configured, actual) {
-  if (!isAbsolute(configured) || !isAbsolute(actual)) return false;
+  if (typeof configured !== 'string' || typeof actual !== 'string' || !isAbsolute(configured) || !isAbsolute(actual)) return false;
   let left = resolve(configured), right = resolve(actual);
   if (left === right) return true;
   if (process.platform !== 'win32' || left.toLowerCase() !== right.toLowerCase()) return false;
@@ -71,8 +71,10 @@ async function workspaceUsesBuiltinBackend(env) {
   const workspace = dirname(dirname(env.FINANCE_BUSINESS_SESSION));
   if (!existsSync(join(workspace, '.finance', 'host.json'))) return false;
   const {loadBusinessHost} = await import('../../hosts/shared/business-session-binding.mjs');
-  const config = loadBusinessHost(workspace), {mcpEnv} = config;
-  return mcpEnv.FINANCE_MODEL_BACKEND === 'builtin' && !mcpEnv.FINANCE_API_TOKEN
+  const config = loadBusinessHost(workspace, {builtinOnly:true});
+  if (!config) return false;
+  const {mcpEnv} = config;
+  return !mcpEnv.FINANCE_API_TOKEN
     && mcpEnv.FINANCE_API_BASE === env.FINANCE_API_BASE
     && sameHostPath(config.workspace, workspace)
     && sameHostPath(mcpEnv.FINANCE_BUSINESS_SESSION, env.FINANCE_BUSINESS_SESSION)
@@ -84,9 +86,8 @@ const builtinModelBackend = await workspaceUsesBuiltinBackend(process.env);
 if(process.env.FINANCE_AUDIT_MODE==='bound_account'&&process.env.FINANCE_BUSINESS_SESSION&&existsSync(process.env.FINANCE_BUSINESS_SESSION)){
   const {loadBoundBusinessSession}=await import('../../hosts/shared/business-session.mjs');
   const workspace=dirname(dirname(process.env.FINANCE_BUSINESS_SESSION));
-  const bound=loadBoundBusinessSession(workspace);
-  const matchesBindingPath = builtinModelBackend ? sameHostPath : (a, b) => resolve(a) === resolve(b);
-  if(!matchesBindingPath(bound.path,process.env.FINANCE_BUSINESS_SESSION)||!matchesBindingPath(bound.session.databasePath,process.env.FINANCE_DATABASE_PATH))throw Error('host_business_binding_mismatch');
+  const bound=loadBoundBusinessSession(workspace,{previousInstallation:process.env.FINANCE_MODEL_BACKEND==='builtin' && !builtinModelBackend});
+  if(!sameHostPath(bound.path,process.env.FINANCE_BUSINESS_SESSION)||!sameHostPath(bound.session.databasePath,process.env.FINANCE_DATABASE_PATH))throw Error('host_business_binding_mismatch');
   process.env.FINANCE_AUDIT_DIR=bound.session.auditDir;
 }
 const reviewOnly=process.env.FINANCE_DIRECT_ROLE==='delivery_reviewer';

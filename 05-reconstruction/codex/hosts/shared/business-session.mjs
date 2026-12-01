@@ -1,18 +1,17 @@
 // 已生成的工作区在此解析启动参数、选择宿主并接续账套绑定。
 import {join} from 'node:path';
 import {pathToFileURL,fileURLToPath} from 'node:url';
-import {HOST_VERSION,loadBusinessHost,loadBoundBusinessSession,prepareBoundBusinessSession} from './business-session-binding.mjs';
+import {HOST_VERSION,businessSessionLauncher,loadBusinessHost,loadBoundBusinessSession,prepareBoundBusinessSession} from './business-session-binding.mjs';
 export {SESSION_VERSION,HOST_VERSION,BUSINESS_MEMORY_ROUTING,sessionPath,readHostJson,loadBusinessHost,
  assertSameScope,loadBoundBusinessSession,prepareBoundBusinessSession} from './business-session-binding.mjs';
 
 const fail=code=>{throw Object.assign(new Error(code),{code});};
 export function businessSessionFiles(context){
- const runtime=pathToFileURL(join(context.repoRoot,'05-reconstruction/codex/hosts/shared/business-session.mjs')).href;
  const config={version:HOST_VERSION,host:context.host,workspace:context.outputDir,repoRoot:context.repoRoot,nodePath:context.nodePath,databasePath:context.databasePath,auditDir:context.auditDir,mcpEnv:context.mcpEnv};
  return [
   {path:'.finance/host.json',content:JSON.stringify(config,null,2)+'\n'},
-  {path:'start-business-session.mjs',content:`#!/usr/bin/env node\nimport {runBusinessSession} from ${JSON.stringify(runtime)};\nawait runBusinessSession(new URL('.',import.meta.url),process.argv.slice(2));\n`},
-  {path:'business-memory-context.mjs',content:`#!/usr/bin/env node\nimport {runBusinessContext} from ${JSON.stringify(runtime)};\nawait runBusinessContext(new URL('.',import.meta.url),process.argv.slice(2));\n`},
+  {path:'start-business-session.mjs',content:businessSessionLauncher(context.repoRoot,'runBusinessSession')},
+  {path:'business-memory-context.mjs',content:businessSessionLauncher(context.repoRoot,'runBusinessContext')},
  ];
 }
 export function parseBusinessArgs(args){
