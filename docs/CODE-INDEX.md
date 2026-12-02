@@ -6,6 +6,8 @@
 
 `node --test test/finance-mcp-import-owner.test.mjs test/workspace-database-lifecycle.test.mjs` 通过真实宿主和工作台验证建账、旧账导入与增量导入，覆盖企业归属、预检、冷启动和重复提交。[建账归属](../06-workbench/test/finance-mcp-import-owner.test.mjs) · [账库生命周期](../06-workbench/test/workspace-database-lifecycle.test.mjs)
 
+增量导入重试时，内置宿主核对原调用打开的账库，导入模块按原操作号与批次核验成功回执。专项测试分别核对原操作号、同批次的新操作号及 SQLite 中实际写入的记录。[原调用核验](../06-workbench/server/finance-builtin-import-receipt.mjs) · [增量导入重试专项](../06-workbench/test/finance-builtin-import-receipt.test.mjs)
+
 `finance-mcp-context-errors.test.mjs` 从真实宿主入口验证原始编号写法、请求长度、模型参数预算、令牌和绑定企业。模型在原始参数通过检查后使用宿主的绑定范围，工作台通过启动回执声明可核验的查询范围。[请求边界回归](../06-workbench/test/finance-mcp-context-errors.test.mjs) · [模型入口](../06-workbench/server/finance-model-entry.mjs) · [工作台启动回执](../06-workbench/server/workbench-endpoint-binding.mjs)
 
 [旧工作区和令牌导入回归](../06-workbench/test/finance-mcp-bound-import-http.test.mjs)从真实 stdio 发起建账重放与增量追加，读回同一企业的已入账凭证和审批操作号，检查同实例账库副本、他企批次及旧工作台的拒绝。
@@ -212,6 +214,8 @@ Windows 完整源码包的第 4 版清单包含四宿主生成器、direct MCP�
 合成数据和独立预期保留在 [test/fixtures](../06-workbench/test/fixtures/)；测试辅助入口在 [test/helpers](../06-workbench/test/helpers/)。验证报告写实际运行结果与未验证范围，不以索引中的链接推断测试通过。
 
 ### 季度中文复核包
+
+季度 CLI 拿到建账成功回执后，通过账套接续模块核实账套所属企业并启动绑定的 MCP 子进程。专项测试从同一终端调用建账、查账与跨月操作，并重开工作区验证绑定。[账套接续](../06-workbench/scripts/quarter-ledger-session.mjs) · [季度终端专项](../06-workbench/test/quarter-ledger-session.test.mjs)
 
 - `06-workbench/server/business-evidence.mjs`：调用前原件结构及可信参数语义捕获、原值转换核对、汇总既有绑定自动复用；限制目录、链接、格式和读取总量。
 - `06-workbench/server/quarter-review-worker.mjs`：独立只读进程，以一致事务导出真实月度账表和结转前重建口径。

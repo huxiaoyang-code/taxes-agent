@@ -12,6 +12,8 @@
 
 已显式创建的账库可以在工作台关闭时首次建账。正式追加期初前先绑定企业与账套；新宿主在进入增量导入事务前登记实际打开的账库文件。预检、正式提交、同一批次的重试沿用原导入流程，返回的账套号由真实入库结果确定。[建账与导入范围](../06-workbench/server/finance-builtin-imports.mjs) · [首次建账与冷启动重试](../06-workbench/test/workspace-database-lifecycle.test.mjs)
 
+内置宿主重启后，用原操作号和原资料重试增量导入时，服务从同一账库核对已提交的审计回执、导入批次和入账记录。还原的结果与原回执摘要一致时，返回首次写入的笔数。换操作号重试同一批资料时，返回此次新增 0 笔。证据不足时回执标明需要核对。[增量导入](../06-workbench/server/import-incremental.mjs) · [批次回执核验](../06-workbench/server/import-batch-receipt.mjs)
+
 内置工作区把配置中的账库路径与首次核实的数据库实例和物理文件绑定。若已有做账会话，还须核对会话中的企业、账套和实例。宿主或工作台先启动均可登记这份身份。以后打开工作区时沿用原库；新工作区显式运行 `--create-database` 才能创建文件。通过正式恢复流程得到的新库用新工作区接续。[工作区账库身份](../06-workbench/server/workspace-database-identity.mjs) · [启动命令](../05-reconstruction/codex/hosts/START-HERE.md)
 
 MCP 通过工作台内部门面取得工具合同与业务分派。显式选择内置后端的宿主在本机执行 `finance_query_catalog`，复用工作台的目录投影并记录操作号。Web 继续从自己的 HTTP 入口提供服务。其余未迁移工具和自定义后端保留原通道。旧信封入口和业务记忆共用校验实现，写后刷新仍由成功的原生写入触发。[内部门面](../06-workbench/server/finance-mcp-facade.mjs) · [目录执行](../06-workbench/server/finance-builtin-query-catalog.mjs) · [后端适配器](../05-reconstruction/codex/mcp/finance-mcp/backend.mjs)
@@ -179,6 +181,8 @@ Claude Code 的[启动器](../05-reconstruction/codex/hosts/claude-code/launcher
 九个业务 Skill、共享参考、官方插件清单、MCP 配置、许可和来源记录统一维护于 `plugins/finance`。MCP direct 及四宿主生成器均读取此目录。`skills_list` 的文件和标签来自仓库内已登记的技能根。direct 的 MCP 握手随 `instructions` 发送与四宿主相同的整期入口。独立连接该服务的 Codex 客户端也能收到这条路由。Claude 使用本仓库本地 marketplace 原位加载插件，`TAXES_AGENT_ROOT` 明确指向同一 clone 提供后端。
 
 四宿主与季度 CLI 的技能资源固定为所选产品源码里的 `plugins/finance`。`FINANCE_SKILLS_DIR` 只接受该内置绝对路径。已生成的 direct 工作区继续使用原参数与账套绑定。
+
+季度 CLI 从建账或导入成功回执取账套号，在该工作区的实际账库中核对企业和开账月。核实后，同一终端自动接上绑定该账套的 MCP 进程，可以继续处理 2026 年一至三月的账务。重开终端时沿用已核实的选择。[季度终端](../06-workbench/scripts/quarter-host.mjs) · [账套接续](../06-workbench/scripts/quarter-ledger-session.mjs)
 
 旧编排的任务状态、回执与批次恢复使用[独立维护仓库](https://github.com/huxiaoyang-code/taxes-agent-legacy-harness)里的历史入口。当前产品仅启动 direct，`FINANCE_MCP_PROFILE=harness` 或 `legacy` 会明确拒绝。已有旧批次的执行入口会在认领阶段之前拒绝，原状态和证据可留在受控本机位置供旧版复核。
 
