@@ -5,6 +5,7 @@ import { readFileSync, lstatSync, realpathSync, existsSync, mkdirSync, writeFile
 import { resolve, relative, isAbsolute, join, dirname } from 'node:path';
 import { resolveDirectFinanceTarget } from './direct-finance-target.mjs';
 import { openExistingBusinessDatabase } from './workspace-database-identity.mjs';
+import { plainRestorePath, restorePathKey } from './local-restore-control.mjs';
 import { validateSchemaValue } from './schema-validation.mjs';
 import { annotateFinanceCall, currentFinanceCall, financeAuditDirectory, withFinanceCall } from './finance-call-chain.mjs';
 import { PROJECTION_NUMBER_LIMIT } from './finance-output-policy.mjs';
@@ -33,12 +34,25 @@ function safeBytes(path,max=8*1024*1024){
 function configured(options={}){return {...options,dbPath:options.dbPath??process.env.FINANCE_DATABASE_PATH,auditDir:options.auditDir??currentFinanceCall()?.auditDir??financeAuditDirectory(),sourceRoot:options.sourceRoot??process.env.FINANCE_SOURCE_ROOT};}
 function assertWritableProcess(options={}){if(options.readOnly||process.env.WORKBENCH_DATABASE_MODE==='readonly')fail('finance_memory_readonly');}
 function validate(name,args){if(validateSchemaValue(BUSINESS_MEMORY_SCHEMAS[name],args).length)fail('finance_memory_input_invalid');}
+function sameSessionDatabase(recordedPath, dbPath) {
+ if (typeof recordedPath !== 'string') return false;
+ const recorded = resolve(recordedPath);
+ if (recorded === dbPath) return true;
+ if (!isAbsolute(recordedPath) || restorePathKey(recorded) !== restorePathKey(dbPath)) return false;
+ // Windows 目录可单独启用大小写敏感，拼写相近时仍须核实两个无链接文件的身份。
+ try {
+  const expected = plainRestorePath(recorded);
+  const actual = plainRestorePath(dbPath);
+  return expected.ino !== '0' && expected.dev === actual.dev && expected.ino === actual.ino;
+ } catch { return false; }
+}
 export function resolveBusinessMemoryTarget(target,options={}){
  const opts=configured(options),binding=resolveDirectFinanceTarget(target,opts.dbPath),sessionPath=opts.sessionPath??process.env.FINANCE_BUSINESS_SESSION;
  // 生成器可先生成未绑定工作区；一旦存在绑定，记忆不能在同一上下文中切企业或期间。
  if(sessionPath&&existsSync(sessionPath)){
   let session;try{session=JSON.parse(safeBytes(sessionPath,64*1024));}catch{fail('finance_memory_session_invalid');}
-  if(session.version!=='finance-business-session/1'||typeof session.databasePath!=='string'||resolve(session.databasePath)!==binding.dbPath||['databaseInstanceId','enterpriseKey','accountSetId','period'].some(k=>session.scope?.[k]!==binding.scope[k]))fail('finance_memory_session_conflict');
+  if (session.version !== 'finance-business-session/1' || !sameSessionDatabase(session.databasePath, binding.dbPath) ||
+      ['databaseInstanceId','enterpriseKey','accountSetId','period'].some(k => session.scope?.[k] !== binding.scope[k])) fail('finance_memory_session_conflict');
  }
  return binding;
 }

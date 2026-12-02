@@ -9,6 +9,7 @@ export { listAccountingProfiles } from './accounting-profiles.mjs';
 export { COA, STANDARDS } from './coa.mjs';
 export { callAgentTool, callAgentModelTool, decodeFiles, ToolError, taxBrowserSessions, AUXILIARY_ACTION_TO_TOOL, prepareBankDraft } from './agent-tools.mjs';
 export { readLocalReference, computeLocalReference } from './finance-model-entry.mjs';
+export { matchesBoundModelAccount } from './finance-model-adapter.mjs';
 export { needsBoundQuery } from './query-view-contract.mjs';
 export { isLoopbackAddress, checkLocalOrigin } from './tax-local-boundary.mjs';
 export { BANK_ACTION_TO_TOOL, bankLocalDrafts, BankDraftError } from './bank-local-drafts.mjs';

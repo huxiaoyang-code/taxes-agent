@@ -113,6 +113,14 @@ function normalizeAccountSetIdValue(raw) {
   return id;
 }
 
+function accountSetIdFromAliases(camel, snake) {
+  const present = value => value !== undefined && value !== null && value !== '';
+  const first = present(camel) ? normalizeAccountSetIdValue(camel) : undefined;
+  const second = present(snake) ? normalizeAccountSetIdValue(snake) : undefined;
+  if (first !== undefined && second !== undefined && first !== second) throw policyError('account_set_id_conflict');
+  return first ?? second;
+}
+
 function snapshotArguments(args, { strictAccountScope = false } = {}) {
   let nodes = 0;
   let bytes = 0;
@@ -178,19 +186,10 @@ function snapshotArguments(args, { strictAccountScope = false } = {}) {
   const camel = prop(snapshot, "accountSetId");
   const snake = prop(snapshot, "account_set_id");
   if (strictAccountScope && ["accountSetId", "account_set_id"].some(k => own(snapshot,k) && (prop(snapshot,k) === null || prop(snapshot,k) === ""))) throw policyError("account_set_id_invalid");
-  const camelPresent = camel !== undefined && camel !== null && camel !== "";
-  const snakePresent = snake !== undefined && snake !== null && snake !== "";
+  const accountSetId = accountSetIdFromAliases(camel, snake);
   delete snapshot.account_set_id;
-  if (!camelPresent && !snakePresent) {
-    delete snapshot.accountSetId;
-  } else if (camelPresent && snakePresent) {
-    const a = normalizeAccountSetIdValue(camel);
-    const b = normalizeAccountSetIdValue(snake);
-    if (a !== b) throw policyError("account_set_id_conflict");
-    snapshot.accountSetId = a;
-  } else {
-    snapshot.accountSetId = normalizeAccountSetIdValue(camelPresent ? camel : snake);
-  }
+  if (accountSetId === undefined) delete snapshot.accountSetId;
+  else snapshot.accountSetId = accountSetId;
   return snapshot;
 }
 
@@ -812,6 +811,10 @@ function buildAccountSetPage(sets, page, rowFor = accountDirectoryRow) {
 
 // 单账套宿主已通过信封校验的账套结果，按同一分页合同展示目录。
 export function boundAccountDirectory(scoped, args) {
+  if (!scoped.ok) {
+    const {accountSetId, ...failure} = scoped;
+    return {...failure, scope:"global"};
+  }
   const page = buildAccountSetPage([scoped.projection], readPage(args), row => row);
   return {...scoped, scope:"global", accountSetId:null, ...page};
 }
@@ -1188,18 +1191,19 @@ export async function callModelTool(name, args, options) {
   return createFinanceModelAdapter(options).callModelTool(name, args);
 }
 
-// 宿主预检复用模型入口的编号解析和错误信封；此时只检查两个字段，不读取账库。
+// 与领域读取前的参数快照使用同一编号解析。失败时模型适配器不能进入原生账务查询。
 export function resolveContextAccountSelection(name, args) {
-  const { operation, category } = PLAIN_MODEL_TOOLS[name];
+  const {operation, category} = PLAIN_MODEL_TOOLS[name];
   try {
-    const { accountSetId } = snapshotArguments({
-      accountSetId: prop(args, 'accountSetId'),
-      account_set_id: prop(args, 'account_set_id'),
-    });
-    return { accountSetId };
+    return {accountSetId:accountSetIdFromAliases(prop(args,'accountSetId'), prop(args,'account_set_id'))};
   } catch (error) {
-    return { failure: failureFromError(error, { tool: name, operation, category }) };
+    return {failure:failureFromError(error, {tool:name, operation, category})};
   }
+}
+
+export function matchesBoundModelAccount(name, args, accountSetId) {
+  if (prop(args,'accountSetId') === accountSetId) return true;
+  return MODEL_TOOL_INVENTORY.context.includes(name) && Boolean(resolveContextAccountSelection(name, args).failure);
 }
 
 export default createFinanceModelAdapter;

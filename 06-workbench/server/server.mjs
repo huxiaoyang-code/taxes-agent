@@ -401,7 +401,7 @@ async function api(req, res, url, m) {
       try{
         const instance=decodeURIComponent(req.headers['x-workbench-expected-database-instance']),enterprise=decodeURIComponent(req.headers['x-workbench-expected-enterprise-key']),id=Number(req.headers['x-workbench-expected-account-set']);
         const active=db.prepare('SELECT instance_id FROM audit_database_instances WHERE is_active=1').all(),binding=db.prepare('SELECT enterprise_key FROM import_enterprise_account_sets WHERE account_set_id=?').get(id);
-        matched=Number.isSafeInteger(id)&&id>0&&body.accountSetId===id&&active.length===1&&active[0].instance_id===instance&&binding?.enterprise_key===enterprise;
+        matched=Number.isSafeInteger(id)&&id>0&&active.length===1&&active[0].instance_id===instance&&binding?.enterprise_key===enterprise&&matchesBoundModelAccount(name,body,id);
       }catch{/* 不回显请求头或真实企业身份。 */}
       if(!matched)return json(res,409,{error:'finance_method_backend_identity_mismatch'});
     }
@@ -520,7 +520,7 @@ const {
   A, db, withRequestMetadata, operationErrorEvidence, getImportBatch, importIncremental, buildOfficeExport,
   listTaxReportTemplates, assessTaxReportReadiness, buildTaxReportExport, listAccountingProfiles, COA, STANDARDS,
   callAgentTool, callAgentModelTool, decodeFiles, ToolError, taxBrowserSessions, AUXILIARY_ACTION_TO_TOOL, prepareBankDraft,
-  readLocalReference, computeLocalReference, needsBoundQuery, isLoopbackAddress, checkLocalOrigin,
+  readLocalReference, computeLocalReference, needsBoundQuery, matchesBoundModelAccount, isLoopbackAddress, checkLocalOrigin,
   BANK_ACTION_TO_TOOL, bankLocalDrafts, BankDraftError,
 } = await servicesReady;
 try {

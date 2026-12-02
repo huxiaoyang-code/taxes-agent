@@ -316,7 +316,6 @@ function usesWorkspaceDatabase(name, args) {
 
 async function callTool(name, args = {}, executionOptions={}) {
   const {spec, selection}=await preflightTool(name,args);
-  if (selection?.failure) return selection.failure;
   const contextTool = selection !== undefined;
   const accountQuery = accountQueries.has(name);
   const builtinRead = builtinModelBackend && (contextTool || isBuiltinLedgerQuery(name));
@@ -377,7 +376,7 @@ async function callTool(name, args = {}, executionOptions={}) {
   }
   // ---- legacy_book_import：本机路径读盘 + 默认预检 ----
   const payload = { ...args };
-  const boundDirectory = contextTool && selection.accountSetId === undefined;
+  const boundDirectory = contextTool && !selection.failure && selection.accountSetId === undefined;
   if (accountQuery) {
     // 所有账务查询均使用进程启动时的身份，包括旧配置和带令牌的 HTTP 路径。
     if (executionOptions.expectedScope && ['accountSetId','enterpriseKey','databaseInstanceId'].some(
@@ -385,7 +384,8 @@ async function callTool(name, args = {}, executionOptions={}) {
       throw new ToolCallError('finance_memory_session_conflict','调用与当前绑定账套不一致。');
     }
     const originalLength = JSON.stringify(payload).length;
-    payload.accountSetId = startupSession.scope.accountSetId;
+    // 无效的两个编号原样进入所选通道，保留鉴权、正文上限及模型输入检查的先后次序。
+    if (!selection?.failure) payload.accountSetId = startupSession.scope.accountSetId;
     executionOptions = {...executionOptions, expectedScope:startupSession.scope, requestLength:originalLength, queryDatabasePath:startupSession.databasePath};
   }
   if (name === 'finance_query' && args.nodeId === 'voucher.detail' && payload.period === undefined) payload.period = startupSession.scope.period;
@@ -420,7 +420,8 @@ async function callTool(name, args = {}, executionOptions={}) {
     result = await callBuiltinRead(name, payload, {...executionOptions, workspace:workspaceHost.workspace});
   }
   else result = await callBackend(name, payload, CATALOG, executionOptions);
-  if (accountQuery && result?.ok) {
+  if (selection?.failure && result?.ok) return selection.failure;
+  if (accountQuery && (result?.ok || boundDirectory && result.scope === 'account_set')) {
     if (result.accountSetId !== startupSession.scope.accountSetId) throw new ToolCallError('model_scope_mismatch','结果不属于当前绑定账套。');
     if (boundDirectory) return boundAccountDirectory(result, args);
   }

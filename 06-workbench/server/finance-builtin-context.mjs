@@ -7,7 +7,7 @@ import { assertRestoreOpenPath, assertRestoreWritable } from './local-restore-co
 import { accountSetProfileForControls } from './period-end-controls.mjs';
 import { getAccountSetEnterprise } from './import-storage.mjs';
 import { annotateFinanceCall } from './finance-call-context.mjs';
-import { callModelTool, MODEL_ADAPTER_VERSION } from './finance-model-adapter.mjs';
+import { callModelTool, matchesBoundModelAccount, MODEL_ADAPTER_VERSION } from './finance-model-adapter.mjs';
 import { safeErrorProjection } from './finance-output-policy.mjs';
 import { currentRequestMetadata, extractOperationMetadata, withRequestMetadata } from './local-audit-coordinator.mjs';
 
@@ -30,14 +30,14 @@ function openContextDatabase(workspace) {
   }
 }
 
-function checkContextScope(db, args, expectedScope) {
+function checkContextScope(db, args, expectedScope, name) {
   const active = db.prepare('SELECT instance_id FROM audit_database_instances WHERE is_active=1').all();
   if (active.length !== 1 || typeof active[0].instance_id !== 'string' || !active[0].instance_id) {
     reject('finance_target_instance_ambiguous');
   }
   if (!expectedScope) return;
   const { accountSetId, enterpriseKey, databaseInstanceId } = expectedScope;
-  if (!Number.isSafeInteger(accountSetId) || accountSetId <= 0 || args.accountSetId !== accountSetId ||
+  if (!Number.isSafeInteger(accountSetId) || accountSetId <= 0 || !matchesBoundModelAccount(name, args, accountSetId) ||
       !enterpriseKey || typeof enterpriseKey !== 'string' || active[0].instance_id !== databaseInstanceId) {
     reject('finance_method_backend_identity_mismatch');
   }
@@ -49,13 +49,13 @@ function checkContextScope(db, args, expectedScope) {
 }
 
 // 调用方在同一只读快照上检查库、企业与账套，然后执行领域查询。结束即释放连接。
-export async function withBuiltinReadDatabase(args, {expectedScope, apiBase, workspace}, read) {
+export async function withBuiltinReadDatabase(args, {expectedScope, apiBase, workspace, name}, read) {
   const db = openContextDatabase(workspace);
   try {
     try {
       db.exec('BEGIN');
       assertRestoreWritable(db);
-      checkContextScope(db, args, expectedScope);
+      checkContextScope(db, args, expectedScope, name);
     } catch (error) {
       if (error.code === 'finance_method_backend_identity_mismatch' || error.code === 'finance_target_instance_ambiguous') throw error;
       reject('finance_target_unavailable');
@@ -90,7 +90,7 @@ export function callBuiltinFinanceContext(name, args = {}, { expectedScope, apiB
 
     // 先识别须整套重启的旧工作台，即使本地账库尚未创建也给出相同的恢复指引。
     if (apiBase !== undefined) await checkWorkbenchBinding(apiBase, process.env.FINANCE_DATABASE_PATH);
-    return withBuiltinReadDatabase(args, {expectedScope, apiBase, workspace}, async db => {
+    return withBuiltinReadDatabase(args, {expectedScope, apiBase, workspace, name}, async db => {
       let payload;
       try {
         ({ payload } = extractOperationMetadata(args, { actor: 'mcp' }));
