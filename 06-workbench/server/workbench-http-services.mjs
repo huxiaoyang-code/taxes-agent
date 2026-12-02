@@ -2,11 +2,14 @@
 import { db } from './db.mjs';
 import { callAgentTool } from './agent-tools.mjs';
 import { callModelTool } from './finance-model-entry.mjs';
-import { executeBoundModelRead } from './finance-builtin-context.mjs';
+import { assertModelDatabaseScope, executeBoundModelRead } from './finance-builtin-context.mjs';
+import { assertBuiltinImportScope, withBuiltinImportScope } from './finance-builtin-imports.mjs';
+import { withRequestCommitFence } from './local-commit-fence.mjs';
 import { getImportBatch } from './import-incremental.mjs';
 import { withAuditSavepoint } from './local-audit-storage.mjs';
 export * as A from './accounting.mjs';
 export { db };
+export { databaseFileAtOpen } from './db.mjs';
 export { withRequestMetadata, operationErrorEvidence } from './local-audit-coordinator.mjs';
 export { getImportBatch };
 export { importIncremental } from './import-incremental.mjs';
@@ -18,6 +21,7 @@ export { callAgentTool };
 export { callAgentModelTool, decodeFiles, ToolError, taxBrowserSessions, AUXILIARY_ACTION_TO_TOOL, prepareBankDraft } from './agent-tools.mjs';
 export { readLocalReference, computeLocalReference } from './finance-model-entry.mjs';
 export { isBoundModelRead } from './finance-model-adapter.mjs';
+export { canRunBuiltinImport } from './finance-builtin-imports.mjs';
 export { needsBoundQuery } from './query-view-contract.mjs';
 export { isLoopbackAddress, checkLocalOrigin } from './tax-local-boundary.mjs';
 export { BANK_ACTION_TO_TOOL, bankLocalDrafts, BankDraftError } from './bank-local-drafts.mjs';
@@ -32,4 +36,20 @@ export function callBoundAgentModelTool(name, body, scope) {
     return executeBoundModelRead(db, tool, args, scope, callAgentTool);
   }
   return callModelTool(name, body, {queryScope:scope, executeRaw});
+}
+
+export function callBoundAgentImport(name, body, scope) {
+  async function withImportScope(tool, args, run) {
+    function verify() {
+      assertModelDatabaseScope(db, scope);
+      assertBuiltinImportScope(db, tool, args, scope);
+    }
+    try {
+      return await withBuiltinImportScope(db, tool, args, scope, () => withRequestCommitFence(db, verify, run));
+    } catch (error) {
+      if (error.code !== 'finance_memory_session_conflict') throw error;
+      throw Object.assign(new Error('model_scope_mismatch'), {code:'model_scope_mismatch'});
+    }
+  }
+  return callModelTool(name, body, {executeRaw:callAgentTool, withImportScope});
 }

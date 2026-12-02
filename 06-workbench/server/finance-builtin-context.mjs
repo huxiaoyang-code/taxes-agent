@@ -30,7 +30,7 @@ function openContextDatabase(workspace) {
   }
 }
 
-function checkContextScope(db, expectedScope) {
+export function assertModelDatabaseScope(db, expectedScope) {
   const active = db.prepare('SELECT instance_id FROM audit_database_instances WHERE is_active=1').all();
   if (active.length !== 1 || typeof active[0].instance_id !== 'string' || !active[0].instance_id) {
     reject('finance_target_instance_ambiguous');
@@ -54,7 +54,7 @@ export async function withBuiltinReadDatabase({expectedScope, apiBase, workspace
     try {
       db.exec('BEGIN');
       assertRestoreWritable(db);
-      checkContextScope(db, expectedScope);
+      assertModelDatabaseScope(db, expectedScope);
     } catch (error) {
       if (error.code === 'finance_method_backend_identity_mismatch' || error.code === 'finance_target_instance_ambiguous') throw error;
       reject('finance_target_unavailable');

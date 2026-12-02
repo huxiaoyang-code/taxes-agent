@@ -846,6 +846,7 @@ export function createFinanceModelAdapter(options = {}) {
   if (!isPlainArgs(options)) throw new TypeError("finance-model-adapter: options 必须是对象");
   const executeRaw = prop(options, "executeRaw");
   const queryScope = prop(options, "queryScope");
+  const withImportScope = prop(options, "withImportScope");
   if (typeof executeRaw !== "function") throw new TypeError("finance-model-adapter: 必须注入 executeRaw(name, args)");
   const policy = prop(options, "policy") instanceof FinanceOutputPolicy
     ? prop(options, "policy")
@@ -1177,6 +1178,7 @@ export function createFinanceModelAdapter(options = {}) {
       if (spec.category === "query") return await runAccountSetQuery(name, spec, snapshot);
       if (spec.category === "batch_query") return await runBatchQuery(spec, snapshot);
       if (spec.category === "write") return await runAccountSetWrite(name, spec, snapshot);
+      if (withImportScope) return await withImportScope(name, snapshot, () => runCreateTool(name, spec, snapshot));
       return await runCreateTool(name, spec, snapshot);
     } catch (error) {
       // 兜底：任何意料之外的异常都只出固定错误码，绝不把 message / details / stack 带回模型。

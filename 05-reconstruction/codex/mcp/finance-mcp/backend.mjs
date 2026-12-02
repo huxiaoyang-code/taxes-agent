@@ -153,11 +153,11 @@ export async function callBackend(name, args, catalog, options={}) {
 
   let previousQueryBackend = false;
   const boundBatch = options.boundModelRead && name === 'book_import_batch';
-  if (options.queryDatabasePath) {
+  if (options.boundDatabasePath) {
     // 地址用于送达请求。先核对监听进程实际打开的文件，收件工作台再核库实例、企业和账套。
     let online;
     try {
-      const binding = await checkWorkbenchBinding(API_BASE, options.queryDatabasePath, {readQuerySupport:true});
+      const binding = await checkWorkbenchBinding(API_BASE, options.boundDatabasePath, {readQuerySupport:true});
       online = binding.online;
       previousQueryBackend = options.boundModelRead && !binding.boundModelQueries;
     }
@@ -184,7 +184,9 @@ export async function callBackend(name, args, catalog, options={}) {
           'X-Workbench-Expected-Database-Instance':encodeURIComponent(options.expectedScope.databaseInstanceId),
           'X-Workbench-Expected-Enterprise-Key':encodeURIComponent(options.expectedScope.enterpriseKey),
           // 旧工作台只比对数字账套，不能验证批次的企业。带条件的范围头让它在原鉴权后拒绝该读取。
-          'X-Workbench-Expected-Account-Set':(boundBatch ? 'batch/' : '') + options.expectedScope.accountSetId,
+          'X-Workbench-Expected-Account-Set':options.importFileId
+            ? `import/${options.expectedScope.accountSetId}/${options.importFileId}`
+            : (boundBatch ? 'batch/' : '') + options.expectedScope.accountSetId,
           ...(options.boundModelRead ? {'X-Workbench-Bound-Query-Period':options.expectedScope.period} : {}),
         }:{}),
         ...(args?.operationId?{"X-Workbench-Operation-Id":args.operationId}:{}),
@@ -224,10 +226,14 @@ export async function callBackend(name, args, catalog, options={}) {
 
   if (modelMode) {
     if (!res.ok) {
-      if (previousQueryBackend && res.status === 409 && (boundBatch || args.accountSetId !== options.expectedScope.accountSetId)) {
+      if (res.status === 409 && (options.importFileId ||
+          (previousQueryBackend && (boundBatch || args.accountSetId !== options.expectedScope.accountSetId)))) {
         let reason;
         try { reason = JSON.parse(text).error; } catch { /* 自定义端点仍依原运输错误返回。 */ }
-        if (reason === 'finance_method_backend_identity_mismatch') throw queryRestartRequired();
+        if (reason === 'finance_method_backend_identity_mismatch') {
+          if (options.importFileId) throw new BackendError('finance_workbench_restart_required','工作台无法核实此次导入的账库和企业，请用新版从同一工作区重启。');
+          throw queryRestartRequired();
+        }
       }
       throw modelFailure("backend_http_error", forWrite);
     }

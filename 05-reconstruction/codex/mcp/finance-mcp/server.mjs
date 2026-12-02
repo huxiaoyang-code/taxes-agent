@@ -125,7 +125,7 @@ const startupDatabaseFile = startupSession && queryDatabaseFile(startupSession.d
 const contextQueries = new Set(MODEL_TOOL_INVENTORY.context);
 const accountQueries = new Set([...contextQueries, ...MODEL_TOOL_INVENTORY.projected]);
 
-async function assertQueryDatabase(name, args) {
+async function assertStartupDatabase(name, args) {
   if (!startupSession) {
     if (builtinModelBackend && !existsSync(workspaceHost.databasePath)) {
       const missing = Object.assign(new Error('finance_target_database_missing'),{code:'finance_target_database_missing'});
@@ -307,10 +307,11 @@ async function preflightTool(name,args={}) {
   if (builtinModelBackend && isBuiltinAccountWrite(name) && !startupSession) {
     throw new ToolCallError('finance_memory_session_required','请先绑定企业账套，再启动宿主写账。');
   }
-  if (accountQueries.has(name) || (startupSession && (isBuiltinAccountWrite(name) || (builtinModelBackend && canRunBuiltinImport(name))))) {
-    await assertQueryDatabase(name,args);
+  const boundImport = Boolean(startupSession && canRunBuiltinImport(name));
+  if (accountQueries.has(name) || (startupSession && isBuiltinAccountWrite(name)) || boundImport) {
+    await assertStartupDatabase(name,args);
   }
-  return {spec, selection};
+  return {spec, selection, boundImport};
 }
 // 资料工具可以在首次建账前使用；会读取或向计算脚本提供实际账库的入口须核对同一现场。
 function usesWorkspaceDatabase(name, args) {
@@ -324,7 +325,8 @@ function usesWorkspaceDatabase(name, args) {
 }
 
 async function callTool(name, args = {}, executionOptions={}) {
-  const {spec, selection}=await preflightTool(name,args);
+  const {spec, selection, boundImport}=await preflightTool(name,args);
+  const boundHttpImport = boundImport && !builtinModelBackend;
   const contextTool = selection !== undefined;
   const accountQuery = accountQueries.has(name);
   const boundModelRead = contextTool || isBuiltinLedgerQuery(name);
@@ -397,14 +399,16 @@ async function callTool(name, args = {}, executionOptions={}) {
     }
     // 已迁查询的账套与缺省期间在模型参数快照通过后使用。原始正文继续参与鉴权和两级预算。
     if (!boundModelRead) payload.accountSetId = startupSession.scope.accountSetId;
-    executionOptions = {...executionOptions, expectedScope:startupSession.scope, boundModelRead, queryDatabasePath:startupSession.databasePath};
+    executionOptions = {...executionOptions, expectedScope:startupSession.scope, boundModelRead, boundDatabasePath:startupSession.databasePath};
   }
-  if (boundAccountWrite) {
+  if (boundAccountWrite || boundImport) {
     if (executionOptions.expectedScope && ['databaseInstanceId','enterpriseKey','accountSetId','period'].some(
         key => executionOptions.expectedScope[key] !== startupSession.scope[key])) {
       throw new ToolCallError('finance_memory_session_conflict', '调用与当前绑定账套不一致。');
     }
-    executionOptions = {...executionOptions, expectedScope:startupSession.scope, queryDatabasePath:startupSession.databasePath};
+    // 导入正文是否有编号决定建账或追加，文件身份只随宿主的条件头送达。
+    executionOptions = {...executionOptions, expectedScope:startupSession.scope, boundDatabasePath:startupSession.databasePath,
+      ...(boundHttpImport && {importFileId:`${startupDatabaseFile.dev}/${startupDatabaseFile.ino}`})};
   }
   if (name === "legacy_book_import" || name === "book_import_incremental") {
     if (args.paths && typeof args.paths === "object") {
@@ -421,7 +425,7 @@ async function callTool(name, args = {}, executionOptions={}) {
 
   // 普通财务工具 → 固定模型通道（返回已校验信封）；税务 / 目录 → 既有原始通道。
   const boundHttpCall = useWorkspaceIdentity && executionOptions.workbenchOnline && existsSync(workspaceHost.mcpEnv.FINANCE_BUSINESS_SESSION);
-  if (!accountQuery && !builtinWrite && (process.env.FINANCE_CORRECTION_SOURCE_DIGEST || boundHttpCall)
+  if (!accountQuery && !builtinWrite && !boundHttpImport && (process.env.FINANCE_CORRECTION_SOURCE_DIGEST || boundHttpCall)
       && MODEL_PLAIN_TOOL_NAMES.includes(name) && payload.accountSetId !== undefined) {
     const binding = resolveBusinessSessionBinding();
     if (!binding || Number(payload.accountSetId) !== binding.scope.accountSetId) {

@@ -396,18 +396,23 @@ async function api(req, res, url, m) {
       return json(res, 400, { error: "request_body_invalid" });
     }
     const queryPeriod = req.headers['x-workbench-bound-query-period'];
-    let queryScope;
+    let queryScope, importScope;
     if(queryPeriod !== undefined || needsBoundQuery(name,body) || ['x-workbench-expected-database-instance','x-workbench-expected-enterprise-key','x-workbench-expected-account-set'].some(key=>req.headers[key]!==undefined)){
       // 方法来自某个真实账库版本；HTTP地址和相同整数账套ID不足以证明当前后端身份。
       let matched=false;
       try{
         const instance=decodeURIComponent(req.headers['x-workbench-expected-database-instance']),enterprise=decodeURIComponent(req.headers['x-workbench-expected-enterprise-key']);
         const header = req.headers['x-workbench-expected-account-set'];
-        const id = Number(queryPeriod !== undefined && name === 'book_import_batch' && header?.startsWith('batch/')
+        const importTarget = canRunBuiltinImport(name) && typeof header === 'string' && header.startsWith('import/');
+        const id = importTarget ? Number(header.split('/')[1]) : Number(queryPeriod !== undefined && name === 'book_import_batch' && header?.startsWith('batch/')
           ? header.slice('batch/'.length) : header);
         const active=db.prepare('SELECT instance_id FROM audit_database_instances WHERE is_active=1').all(),binding=db.prepare('SELECT enterprise_key FROM import_enterprise_account_sets WHERE account_set_id=?').get(id);
         matched=Number.isSafeInteger(id)&&id>0&&active.length===1&&active[0].instance_id===instance&&binding?.enterprise_key===enterprise;
-        if (matched && queryPeriod !== undefined) {
+        if (matched && importTarget) {
+          // 旧版只接受数值账套头，会在原鉴权通过后拒绝。此处核对接收进程打开的文件，避免错投到同实例副本。
+          matched = queryPeriod === undefined && header === `import/${id}/${openedFileId}`;
+          if (matched) importScope = {accountSetId:id, enterpriseKey:enterprise, databaseInstanceId:instance};
+        } else if (matched && queryPeriod !== undefined) {
           matched = isBoundModelRead(name) && typeof queryPeriod === 'string' && /^\d{4}-(0[1-9]|1[0-2])$/.test(queryPeriod);
           if (matched) queryScope = {accountSetId:id, enterpriseKey:enterprise, databaseInstanceId:instance, period:queryPeriod};
         } else if (matched) {
@@ -417,6 +422,7 @@ async function api(req, res, url, m) {
       if(!matched)return json(res,409,{error:'finance_method_backend_identity_mismatch'});
     }
     try {
+      if (importScope) return json(res, 200, await callBoundAgentImport(name, body, importScope));
       if (queryScope) {
         res.setHeader('X-Workbench-Bound-Query','1');
         return json(res, 200, await callBoundAgentModelTool(name, body, queryScope));
@@ -532,12 +538,13 @@ const duringStartup = (req, res) => servicesReady.then(() => handleRequest(req, 
 server.on('request', duringStartup);
 server.listen(PORT, HOST);
 const {
-  A, db, withRequestMetadata, operationErrorEvidence, getImportBatch, importIncremental, buildOfficeExport,
+  A, db, databaseFileAtOpen, withRequestMetadata, operationErrorEvidence, getImportBatch, importIncremental, buildOfficeExport,
   listTaxReportTemplates, assessTaxReportReadiness, buildTaxReportExport, listAccountingProfiles, COA, STANDARDS,
   callAgentTool, callAgentModelTool, decodeFiles, ToolError, taxBrowserSessions, AUXILIARY_ACTION_TO_TOOL, prepareBankDraft,
-  readLocalReference, computeLocalReference, needsBoundQuery, isBoundModelRead, callBoundAgentModelTool, isLoopbackAddress, checkLocalOrigin,
+  readLocalReference, computeLocalReference, needsBoundQuery, isBoundModelRead, callBoundAgentModelTool, canRunBuiltinImport, callBoundAgentImport, isLoopbackAddress, checkLocalOrigin,
   BANK_ACTION_TO_TOOL, bankLocalDrafts, BankDraftError,
 } = await servicesReady;
+const openedFileId = `${databaseFileAtOpen.dev}/${databaseFileAtOpen.ino}`;
 try {
   const release = registerWorkbenchEndpoint(server.address(), db, {boundModelQueries:true});
   server.once('close', release);
