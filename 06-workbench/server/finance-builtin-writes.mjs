@@ -46,10 +46,20 @@ export async function callBuiltinFinanceWrite(name, args, {workspace, databasePa
       const actual = verifyWorkspaceDatabase(workspace, databasePath, db, {remember:false, expectedScope:expectedScope ?? null});
       if (file.dev !== actual.dev || file.ino !== actual.ino) throw mismatch();
       assertBuiltinImportScope(db, name, args, expectedScope);
+      return actual;
     };
     verify();
+    // 只有内置宿主能用已打开的原库核对重启前的导入回执；入口参数不携带这项能力。
+    const importOptions = name === 'book_import_incremental' && args.dryRun === false ? {
+      executeRaw: async (tool, input) => {
+        const {withBuiltinImportReceipt} = await import('./finance-builtin-import-receipt.mjs');
+        const {callAgentTool} = await import('./agent-tools-raw.mjs');
+        return withBuiltinImportReceipt(db, {workspace, operationId:currentRequestMetadata().operationId, input, verify},
+          execution => callAgentTool(tool, input, execution));
+      },
+    } : undefined;
     // 保留原生校验、写锁、审计、重放和受限投影；发起宿主持有投影签发的原文引用。
     return withBuiltinImportScope(db, name, args, expectedScope, () =>
-      withRequestCommitFence(db, verify, () => callModelTool(name, args)));
+      withRequestCommitFence(db, verify, () => callModelTool(name, args, importOptions)));
   });
 }

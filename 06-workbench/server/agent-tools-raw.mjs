@@ -493,7 +493,7 @@ const HANDLERS = dict({
   },
 
   // ---- 增量导入（LOCAL-01）：稳定来源 / 企业身份 + 批次幂等 + 来源凭证去重 / 冲突 ----
-  book_import_incremental: (args) => {
+  book_import_incremental: (args, execution) => {
     const payload = args.payload
       || (args.texts ? A.parseImportTexts(args.texts, args.meta || {}) : null)
       || (args.files ? A.parseImportTexts(decodeFiles(args.files, args.encoding), args.meta || {}) : null);
@@ -507,7 +507,7 @@ const HANDLERS = dict({
       accountSetId: args.accountSetId ?? args.account_set_id,
       confirmNewBinding: args.confirmNewBinding === true || args.confirm_new_binding === true,
       auxiliaryAppendix: args.auxiliaryAppendix,
-    });
+    }, execution);
     return incrementalOutcome(result);
   },
 
@@ -694,14 +694,14 @@ export const AGENT_TOOL_NAMES = [
 ].sort();
 
 /** 执行一次 /agent/tools/<name> 调用。未知工具抛 ToolError('unknown_tool')。 */
-async function callAgentToolBody(name, args = {}) {
+async function callAgentToolBody(name, args = {}, execution) {
   if (!name) throw new ToolError("tool_required", "缺少工具名");
   if (own(NOT_IMPLEMENTED, name)) {
     return { not_implemented: true, tool: name, hint: NOT_IMPLEMENTED[name] };
   }
   const handler = own(HANDLERS, name) ? HANDLERS[name] : undefined;
   if (typeof handler !== "function") throw new ToolError("unknown_tool", `未知工具：${name}`);
-  return handler(args && typeof args === "object" ? args : {});
+  return handler(args && typeof args === "object" ? args : {}, execution);
 }
 
-export async function callAgentTool(name,args={}) {const extracted=extractOperationMetadata(args,{actor:'agent'});return withRequestMetadata(extracted.metadata,()=>callAgentToolBody(name,extracted.payload));}
+export async function callAgentTool(name,args={},execution) {const extracted=extractOperationMetadata(args,{actor:'agent'});return withRequestMetadata(extracted.metadata,()=>callAgentToolBody(name,extracted.payload,execution));}

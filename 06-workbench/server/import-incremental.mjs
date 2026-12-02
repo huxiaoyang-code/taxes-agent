@@ -44,6 +44,7 @@ import { assertAuxiliaryConnection, auxTransaction } from "./auxiliary-storage.m
 import * as A from "./accounting.mjs";
 import { canonicalEnterpriseKey, normalizeEnterpriseIdentity, requireSameEnterpriseIdentity } from "./enterprise-identity.mjs";
 import { resolveNewAccountingProfile } from "./accounting-profiles.mjs";
+import { committedImportBatch, originalImportAccounts } from "./import-batch-receipt.mjs";
 import {
   getAccountSetEnterprise, getBatch, getEnterpriseAccountSet, getSourceBinding, getVoucherSource,
   insertBatchVoucher, insertEnterpriseAccountSet, insertSourceBinding, insertVoucherSource,
@@ -154,6 +155,27 @@ function baseResult(request) {
 }
 
 const conflict = (code, message, extra = {}) => ({ code, message, ...extra });
+
+function noteExistingAccountName(notes, account, existingName) {
+  if (existingName !== undefined && account.name && existingName !== account.name) {
+    notes.push(`科目 ${account.code} 名称与账套既有科目不同：保留既有名称（不重命名）`);
+  }
+}
+
+function appliedImportResult(request, outcome, {validation, notes, planned, fingerprint, durability}) {
+  return {
+    ...baseResult(request),
+    accountSetId: outcome.accountSetId,
+    status: durability === "pending_outer_commit" ? "staged" : STATUS.APPLIED,
+    ...(outcome.auxiliary ? {durability, auxiliary:outcome.auxiliary} : {}),
+    ok: true, validation, notes, planned, created: outcome,
+    batch: {
+      id: request.batchId, status: "completed", mode: request.mode,
+      accountSetId: outcome.accountSetId, contentFingerprint: fingerprint,
+    },
+    sourceTrace: outcome.sourceTrace,
+  };
+}
 
 function rejected(request, errors, extra = {}) {
   return {
@@ -287,7 +309,7 @@ function importIncrementalBody(options = {}) {
   catch (error) { if (options?.auxiliaryAppendix !== undefined) throw auxiliaryImportError(error); throw error; }
 }
 const ADMITTED=Symbol('import-admitted');
-function runIncrementalImport(options = {}, {admissionOnly=false,staticOnly=false}={}) {
+function runIncrementalImport(options = {}, {admissionOnly=false,staticOnly=false,rebuildReceipt,originalProjection}={}) {
   const args = options ?? {};
   assertAuxiliaryConnection(db);
   const appendix = parseAuxiliaryAppendix(args.auxiliaryAppendix);
@@ -559,6 +581,7 @@ function runIncrementalImport(options = {}, {admissionOnly=false,staticOnly=fals
   // ---------- 5. 科目兼容性 ----------
   // create / append / create 重放统一以目标实际 profile 的科目表为基准（targetContext.accounts：
   // append / 重放为账套真实科目，新建为所选新 profile 的科目表）。
+  const bookNotesLength = notes.length;
   const existingAccounts = new Map(
     (targetContext?.accounts ?? []).map((a) => [String(a.code), a]),
   );
@@ -581,9 +604,7 @@ function runIncrementalImport(options = {}, {admissionOnly=false,staticOnly=fals
         accountCode: code, field: "direction", existing: current.direction, incoming: a.direction,
       }));
     }
-    if (a.name && a.name !== current.name) {
-      notes.push(`科目 ${code} 名称与账套既有科目不同：保留既有名称（不重命名）`);
-    }
+    noteExistingAccountName(notes, a, current.name);
   }
 
   // ---------- 6. 逐张来源凭证：稳定 ID / 指纹 / 去重 / 状态核验 / 冲突 ----------
@@ -861,7 +882,7 @@ function runIncrementalImport(options = {}, {admissionOnly=false,staticOnly=fals
     return conflicted(request, allConflicts, { validation, notes, accountSetId: mode === MODE_APPEND ? targetAccountSetId : null });
   }
 
-  const planned = {
+  const makePlan = (bindingToCreate, accountsToAdd, vouchers) => ({
     accountSetCreated: mode === MODE_CREATE,
     accountSetId: mode === MODE_APPEND ? targetAccountSetId : null,
     bindingAction: mode === MODE_CREATE ? "create" : bindingToCreate ? "append_confirm" : "existing",
@@ -876,14 +897,15 @@ function runIncrementalImport(options = {}, {admissionOnly=false,staticOnly=fals
       number: v.action === "create" ? plannedNumber(v) : (typeof v.voucher.number === "number" ? v.voucher.number : null),
       autoNumbered: v.action === "create" && typeof v.voucher.number !== "number",
     })),
-  };
+  });
+  const planned = makePlan(bindingToCreate, accountsToAdd, vouchers);
 
   const appendixContext = (accountSetId, createdVoucherIds = new Set()) => ({
     accountSetId, source: source.value, batchId, coreFingerprint: fingerprint,
     payload, normalized, vouchers, createdVoucherIds,
   });
   const appendixSetId = mode === MODE_APPEND ? targetAccountSetId : batchRecord?.status === "completed" ? batchRecord.account_set_id : null;
-  if (appendix) processAuxiliaryAppendix(db, appendix, appendixContext(appendixSetId));
+  const appendixPreview = appendix && processAuxiliaryAppendix(db, appendix, appendixContext(appendixSetId));
 
   // ---------- 10. 幂等回放：已完成批次的重试不写入任何东西 ----------
   if (replayIntent) {
@@ -925,6 +947,46 @@ function runIncrementalImport(options = {}, {admissionOnly=false,staticOnly=fals
       },
       sourceTrace: trace,
     };
+    if (rebuildReceipt) {
+      const proof = committedImportBatch(db, rebuildReceipt, batchRecord, sourceBinding, rawBatchId);
+      if (!proof || (appendix && appendixPreview.status !== 'replayed') ||
+          !verifyImportBatchSources(batchId, {accountSetId:batchRecord.account_set_id, enterpriseKey,
+            sourceSystem:source.value.system, expectedSources:vouchers.map(item => ({
+              sourceVoucherId:item.sourceVoucherId, contentFingerprint:item.fingerprint, period:item.voucher.period,
+            }))}).ok) return null;
+      const saved = proof.stored;
+      const original = originalImportAccounts(targetContext.accounts, normalized.accounts, saved.accountsAdded);
+      if (!original || saved.openingBalancesApplied !== normalized.opening_balances.length) return null;
+      const auxiliary = appendix && {...appendixPreview, status:originalProjection.auxiliary?.status, durability:originalProjection.auxiliary?.durability};
+      if (auxiliary && (!['applied','replayed'].includes(auxiliary.status) || auxiliary.durability !== 'committed')) return null;
+      if (rebuildReceipt.state === 'no_change') {
+        return {...replayResult, dryRun:false,
+          ...(auxiliary ? {auxiliary, durability:auxiliary.durability} : {})};
+      }
+      const initialValidation = A.normalizeImportPayload(payload, {profileId:targetContext.profileId, accounts:original.existing});
+      if (!initialValidation.ok) return null;
+      const originalNotes = notes.slice(0, bookNotesLength);
+      const originalNames = new Map(original.existing.map(row => [row.code, row.name]));
+      for (const account of normalized.accounts) noteExistingAccountName(originalNotes, account, originalNames.get(account.code));
+      const history = new Map(saved.sourceTrace.map(row => [row.sourceVoucherId, row]));
+      const originalVouchers = vouchers.map(item => {
+        const row = history.get(item.sourceVoucherId);
+        const number = db.prepare('SELECT number FROM vouchers WHERE id=? AND account_set_id=?').get(row.voucherId, saved.accountSetId).number;
+        return {...item, action:row.action === 'created' ? 'create' : 'dedupe', assignedNumber:number};
+      });
+      const outcome = {
+        accountSetId:saved.accountSetId, accountSetCreated:saved.accountSetCreated,
+        accountsAdded:saved.accountsAdded, openingBalancesApplied:saved.openingBalancesApplied,
+        vouchersCreated:saved.vouchersCreated, vouchersDeduplicated:saved.vouchersDeduplicated,
+        sourceTrace:saved.sourceTrace.map(({period, ...row}) => row),
+        ...(auxiliary ? {auxiliary} : {}),
+      };
+      return appliedImportResult({...request, dryRun:false}, outcome, {
+        validation:{...validation, warnings:initialValidation.warnings}, notes:originalNotes,
+        planned:makePlan(proof.bindingToCreate, original.toAdd, originalVouchers), fingerprint,
+        durability:auxiliary?.durability,
+      });
+    }
     if(admissionOnly)return {marker:ADMITTED,mode,targetAccountSetId};
     if (appendix) {
       if (request.dryRun) return { ...replayResult, auxiliary: processAuxiliaryAppendix(db, appendix, appendixContext(batchRecord.account_set_id)) };
@@ -1196,25 +1258,7 @@ function runIncrementalImport(options = {}, {admissionOnly=false,staticOnly=fals
     throw e;
   }
 
-  return {
-    ...baseResult(request),
-    accountSetId: outcome.accountSetId,
-    status: durability === "pending_outer_commit" ? "staged" : STATUS.APPLIED,
-    ...(appendix ? { durability, auxiliary: outcome.auxiliary } : {}),
-    ok: true,
-    validation,
-    notes,
-    planned,
-    created: outcome,
-    batch: {
-      id: batchId,
-      status: "completed",
-      mode,
-      accountSetId: outcome.accountSetId,
-      contentFingerprint: fingerprint,
-    },
-    sourceTrace: outcome.sourceTrace,
-  };
+  return appliedImportResult(request, outcome, {validation, notes, planned, fingerprint, durability});
 }
 
 function safeJson(text) {
@@ -1423,7 +1467,7 @@ function incrementalAdmissionTarget(args) {
  const mode=(typeof args.mode==='string'?args.mode.trim():'')||(target?MODE_APPEND:MODE_CREATE);
  return {mode,target};
 }
-export function importIncremental(options={}) {
+export function importIncremental(options={}, {verifyImportReplay}={}) {
  if(options&&typeof options==='object'&&!nodeTypes.isProxy(options)&&!Array.isArray(options)&&[Object.prototype,null].includes(Object.getPrototypeOf(options))){const appendix=Object.getOwnPropertyDescriptor(options,'auxiliaryAppendix');if(appendix&&Object.hasOwn(appendix,'value')&&appendix.value!==undefined)parseAuxiliaryAppendix(appendix.value);}
  auditResultSnapshot(options);
  if(options.dryRun!==false)return importIncrementalBody(options);
@@ -1441,6 +1485,15 @@ export function importIncremental(options={}) {
  const scope=prior?.scope??(mode==='append'?{kind:'account_set',value:targetAccountSetId}:{kind:'database',value:null});
  return {operation:{action:prior?.action??(mode==='append'?'import.append':'import.create'),scope,request:options,
  refs:v=>[...(v?.created?.accountSetId?[{type:'account_set',id:v.created.accountSetId}]:[]),...(typeof options.batchId==='string'?[{type:'import_batch_key',keyDigest:auditCanonicalDigest([options.batchId])}]:[])],
- targets:v=>v?.created?.accountSetId?{accountSetId:v.created.accountSetId}:{}},execute:()=>importIncrementalBody(options)};
+  targets:v=>v?.created?.accountSetId?{accountSetId:v.created.accountSetId}:{},
+  rebuild:verifyImportReplay && (receipt => withAuditSavepoint(db, () => {
+    const originalProjection = verifyImportReplay(receipt);
+    if (!originalProjection) return null;
+    // 始终只走预检。返回值必须与原审计摘要逐值一致，缺少依据由协调器给出待核回执。
+    let result;
+    try { result = runIncrementalImport({...options, dryRun:true}, {rebuildReceipt:receipt, originalProjection}); }
+    catch { return null; }
+    return verifyImportReplay(receipt) ? result : null;
+  }))},execute:()=>importIncrementalBody(options)};
  });
 }
