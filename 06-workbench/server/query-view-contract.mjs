@@ -3,6 +3,7 @@ export const PAGE_LIMIT = 20;
 const builtinLedgerQueries = new Set([
   'finance_query', 'ledger_query', 'account_list', 'opening_balance_get', 'period_list',
   'voucher_check', 'asset_list', 'period_end_check', 'book_import_batch',
+  'auxiliary_entities', 'auxiliary_entries', 'auxiliary_ledger', 'auxiliary_party',
 ]);
 export const isBuiltinLedgerQuery = name => builtinLedgerQueries.has(name);
 const yearMonth = /^\d{4}-(0[1-9]|1[0-2])$/;
