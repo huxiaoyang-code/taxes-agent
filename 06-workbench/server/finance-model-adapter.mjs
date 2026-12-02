@@ -39,7 +39,7 @@ import {
 } from "./finance-output-policy.mjs";
 
 import { bankCallArgs } from "./bank-local-drafts.mjs";
-import {queryRecovery, validQueryView} from './query-view-contract.mjs';
+import {isBuiltinLedgerQuery, queryRecovery, validQueryView} from './query-view-contract.mjs';
 export const MODEL_ADAPTER_VERSION = "finance-model-adapter/v1";
 /** 全局上下文（account_context）分页上限：必须显式有界，避免一次吐出全部账套。 */
 export const MAX_CONTEXT_PAGE_SIZE = 32;
@@ -845,6 +845,7 @@ function buildScopedContextProjection(entry, periods) {
 export function createFinanceModelAdapter(options = {}) {
   if (!isPlainArgs(options)) throw new TypeError("finance-model-adapter: options 必须是对象");
   const executeRaw = prop(options, "executeRaw");
+  const queryScope = prop(options, "queryScope");
   if (typeof executeRaw !== "function") throw new TypeError("finance-model-adapter: 必须注入 executeRaw(name, args)");
   const policy = prop(options, "policy") instanceof FinanceOutputPolicy
     ? prop(options, "policy")
@@ -1153,6 +1154,16 @@ export function createFinanceModelAdapter(options = {}) {
     try {
       // 在任何 await / Promise 之前固定参数：预验与 executeRaw 看到同一份规范化值。
       snapshot = snapshotArguments(args, { strictAccountScope: name.startsWith("auxiliary_") || name.startsWith("bank_") });
+      if (queryScope) {
+        if (!isBoundModelRead(name) || !Number.isSafeInteger(queryScope.accountSetId) || queryScope.accountSetId <= 0 ||
+            (snapshot.accountSetId !== undefined && snapshot.accountSetId !== queryScope.accountSetId)) {
+          throw policyError("model_scope_mismatch");
+        }
+        snapshot.accountSetId = queryScope.accountSetId;
+        if (name === 'finance_query' && snapshot.nodeId === 'voucher.detail' && snapshot.period === undefined) {
+          snapshot.period = queryScope.period;
+        }
+      }
     } catch (error) {
       return failureFromError(error, { tool: name, operation: spec.operation, category: spec.category });
     }
@@ -1201,9 +1212,8 @@ export function resolveContextAccountSelection(name, args) {
   }
 }
 
-export function matchesBoundModelAccount(name, args, accountSetId) {
-  if (prop(args,'accountSetId') === accountSetId) return true;
-  return MODEL_TOOL_INVENTORY.context.includes(name) && Boolean(resolveContextAccountSelection(name, args).failure);
+export function isBoundModelRead(name) {
+  return MODEL_TOOL_INVENTORY.context.includes(name) || isBuiltinLedgerQuery(name);
 }
 
 export default createFinanceModelAdapter;

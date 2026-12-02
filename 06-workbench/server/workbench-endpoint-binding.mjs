@@ -49,7 +49,7 @@ function liveReceipt(path, filename) {
   return true;
 }
 
-export function registerWorkbenchEndpoint(address, db) {
+export function registerWorkbenchEndpoint(address, db, {boundModelQueries = false} = {}) {
   const file = physicalFile(mainFile(db));
   const {root, portDir} = portDirectory(address.port);
   checkDirectory(root, true);
@@ -64,7 +64,7 @@ export function registerWorkbenchEndpoint(address, db) {
   }
   const path = join(portDir, process.pid + '-' + randomBytes(16).toString('hex') + '.json');
   const pending = path + '.tmp';
-  writeFileSync(pending, JSON.stringify({address:address.address, file}), {flag:'wx', mode:0o600});
+  writeFileSync(pending, JSON.stringify({address:address.address, file, ...(boundModelQueries && {boundModelQueries:true})}), {flag:'wx', mode:0o600});
   try { renameSync(pending, path); }
   catch (error) { unlinkSync(pending); throw error; }
   return () => { try { unlinkSync(path); } catch (error) { if (error.code !== 'ENOENT') throw error; } };
@@ -79,7 +79,7 @@ function loopbackAddresses(endpoint) {
 
 function registeredAddresses(endpoint, databasePath) {
   const addresses = loopbackAddresses(endpoint);
-  const verified = new Set();
+  const verified = new Map();
   const {root, portDir} = portDirectory(endpoint.port || 80);
   if (!checkDirectory(root, false) || !checkDirectory(portDir, false)) return verified;
   for (const name of readdirSync(portDir)) {
@@ -100,7 +100,7 @@ function registeredAddresses(endpoint, databasePath) {
       throw mismatch();
     }
     if (receipt.file.length !== 2 || file[0] !== receipt.file[0] || file[1] !== receipt.file[1]) throw mismatch();
-    for (const address of matching) verified.add(address);
+    for (const address of matching) verified.set(address, verified.get(address) !== false && receipt.boundModelQueries === true);
   }
   return verified;
 }
@@ -124,17 +124,19 @@ function hasListener(host, port) {
 
 // 无回执时只检查回环端口是否在监听，不发送 HTTP、凭据或业务数据。
 // 离线期间旧工作台也可能启动，因此不能把“没有监听”缓存到下次调用。
-export async function checkWorkbenchBinding(apiBase, databasePath) {
+export async function checkWorkbenchBinding(apiBase, databasePath, {readQuerySupport = false} = {}) {
   const endpoint = new URL(apiBase);
   const verified = registeredAddresses(endpoint, databasePath);
   for (const address of loopbackAddresses(endpoint)) {
     if (verified.has(address)) continue;
     if (await hasListener(address, Number(endpoint.port || 80))) {
-      if (!registeredAddresses(endpoint, databasePath).has(address)) throw restartRequired();
-      verified.add(address);
+      const registered = registeredAddresses(endpoint, databasePath);
+      if (!registered.has(address)) throw restartRequired();
+      verified.set(address, registered.get(address));
     }
   }
-  return verified.size > 0;
+  const online = verified.size > 0;
+  return readQuerySupport ? {online, boundModelQueries:online && [...verified.values()].every(Boolean)} : online;
 }
 
 export function assertWorkbenchDatabase(apiBase, db) {

@@ -69,9 +69,16 @@ function modelFailure(code, forWrite) {
   return new ModelTransportError(transportFailure(code, { forWrite }));
 }
 
-function checkedModelResult(name, args, parsed, forWrite) {
+function queryRestartRequired() {
+  return new BackendError('finance_workbench_restart_required','当前工作台无法核实这项查询的绑定范围。请关闭工作台和宿主，用新版从同一工作区重新启动。');
+}
+
+function checkedModelResult(name, args, parsed, forWrite, queryScope) {
   if (!parsed.ok) throw modelFailure(parsed.failure.error.code, forWrite);
-  if (!matchesRequestedQuery(name, args, parsed.envelope)) throw modelFailure('envelope_projection_invalid', forWrite);
+  // 旧端点也可能回应。凭证核对使用宿主绑定的缺省期间验回包，同时保留实际发送的正文。
+  const requested = queryScope && name === 'finance_query' && args.nodeId === 'voucher.detail' && args.period === undefined
+    ? {...args, period:queryScope.period} : args;
+  if (!matchesRequestedQuery(name, requested, parsed.envelope)) throw modelFailure('envelope_projection_invalid', forWrite);
   return parsed.envelope;
 }
 
@@ -103,7 +110,7 @@ export async function callBuiltinRead(name, args, options) {
     }
     throw modelFailure('backend_http_error', false);
   }
-  return checkedModelResult(name, args, validateModelEnvelope(result), false);
+  return checkedModelResult(name, args, validateModelEnvelope(result), false, options.expectedScope);
 }
 
 /**
@@ -125,10 +132,16 @@ export async function callBackend(name, args, catalog, options={}) {
     );
   }
 
+  let previousQueryBackend = false;
+  const boundBatch = options.boundModelRead && name === 'book_import_batch';
   if (options.queryDatabasePath) {
     // 地址用于送达请求。先核对监听进程实际打开的文件，收件工作台再核库实例、企业和账套。
     let online;
-    try { online = await checkWorkbenchBinding(API_BASE, options.queryDatabasePath); }
+    try {
+      const binding = await checkWorkbenchBinding(API_BASE, options.queryDatabasePath, {readQuerySupport:true});
+      online = binding.online;
+      previousQueryBackend = options.boundModelRead && !binding.boundModelQueries;
+    }
     catch (error) {
       // 兼容通道沿用工作台拒绝身份时的固定错误信封，错库请求在发送前截止。
       if (error.code === 'finance_workbench_database_mismatch') throw modelFailure('backend_http_error', forWrite);
@@ -151,7 +164,9 @@ export async function callBackend(name, args, catalog, options={}) {
         ...(modelMode&&options.expectedScope?{
           'X-Workbench-Expected-Database-Instance':encodeURIComponent(options.expectedScope.databaseInstanceId),
           'X-Workbench-Expected-Enterprise-Key':encodeURIComponent(options.expectedScope.enterpriseKey),
-          'X-Workbench-Expected-Account-Set':String(options.expectedScope.accountSetId),
+          // 旧工作台只比对数字账套，不能验证批次的企业。带条件的范围头让它在原鉴权后拒绝该读取。
+          'X-Workbench-Expected-Account-Set':(boundBatch ? 'batch/' : '') + options.expectedScope.accountSetId,
+          ...(options.boundModelRead ? {'X-Workbench-Bound-Query-Period':options.expectedScope.period} : {}),
         }:{}),
         ...(args?.operationId?{"X-Workbench-Operation-Id":args.operationId}:{}),
         ...(API_TOKEN ? { authorization: `Bearer ${API_TOKEN}` } : {}),
@@ -189,8 +204,24 @@ export async function callBackend(name, args, catalog, options={}) {
   }
 
   if (modelMode) {
-    if (!res.ok) throw modelFailure("backend_http_error", forWrite);
-    return checkedModelResult(name, args, parseModelEnvelope(text), forWrite);
+    if (!res.ok) {
+      if (previousQueryBackend && res.status === 409 && (boundBatch || args.accountSetId !== options.expectedScope.accountSetId)) {
+        let reason;
+        try { reason = JSON.parse(text).error; } catch { /* 自定义端点仍依原运输错误返回。 */ }
+        if (reason === 'finance_method_backend_identity_mismatch') throw queryRestartRequired();
+      }
+      throw modelFailure("backend_http_error", forWrite);
+    }
+    const parsed = parseModelEnvelope(text);
+    if (options.boundModelRead && parsed.ok && res.headers?.get?.('X-Workbench-Bound-Query') !== '1') {
+      const result = parsed.envelope;
+      if (boundBatch && result.ok) throw queryRestartRequired();
+      if (previousQueryBackend && name === 'finance_query' && args.nodeId === 'voucher.detail' && args.period === undefined &&
+          (result.ok ? result.projection.period !== options.expectedScope.period : result.error.code === 'period_required')) {
+        throw queryRestartRequired();
+      }
+    }
+    return checkedModelResult(name, args, parsed, forWrite, options.boundModelRead && options.expectedScope);
   }
 
   let data = null;

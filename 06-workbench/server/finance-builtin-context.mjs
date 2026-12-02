@@ -7,7 +7,7 @@ import { assertRestoreOpenPath, assertRestoreWritable } from './local-restore-co
 import { accountSetProfileForControls } from './period-end-controls.mjs';
 import { getAccountSetEnterprise } from './import-storage.mjs';
 import { annotateFinanceCall } from './finance-call-context.mjs';
-import { callModelTool, matchesBoundModelAccount, MODEL_ADAPTER_VERSION } from './finance-model-adapter.mjs';
+import { callModelTool, MODEL_TOOL_INVENTORY, MODEL_ADAPTER_VERSION } from './finance-model-adapter.mjs';
 import { safeErrorProjection } from './finance-output-policy.mjs';
 import { currentRequestMetadata, extractOperationMetadata, withRequestMetadata } from './local-audit-coordinator.mjs';
 
@@ -30,14 +30,13 @@ function openContextDatabase(workspace) {
   }
 }
 
-function checkContextScope(db, args, expectedScope, name) {
+function checkContextScope(db, expectedScope) {
   const active = db.prepare('SELECT instance_id FROM audit_database_instances WHERE is_active=1').all();
   if (active.length !== 1 || typeof active[0].instance_id !== 'string' || !active[0].instance_id) {
     reject('finance_target_instance_ambiguous');
   }
-  if (!expectedScope) return;
-  const { accountSetId, enterpriseKey, databaseInstanceId } = expectedScope;
-  if (!Number.isSafeInteger(accountSetId) || accountSetId <= 0 || !matchesBoundModelAccount(name, args, accountSetId) ||
+  const { accountSetId, enterpriseKey, databaseInstanceId } = expectedScope ?? {};
+  if (!Number.isSafeInteger(accountSetId) || accountSetId <= 0 ||
       !enterpriseKey || typeof enterpriseKey !== 'string' || active[0].instance_id !== databaseInstanceId) {
     reject('finance_method_backend_identity_mismatch');
   }
@@ -49,13 +48,13 @@ function checkContextScope(db, args, expectedScope, name) {
 }
 
 // 调用方在同一只读快照上检查库、企业与账套，然后执行领域查询。结束即释放连接。
-export async function withBuiltinReadDatabase(args, {expectedScope, apiBase, workspace, name}, read) {
+export async function withBuiltinReadDatabase({expectedScope, apiBase, workspace}, read) {
   const db = openContextDatabase(workspace);
   try {
     try {
       db.exec('BEGIN');
       assertRestoreWritable(db);
-      checkContextScope(db, args, expectedScope, name);
+      checkContextScope(db, expectedScope);
     } catch (error) {
       if (error.code === 'finance_method_backend_identity_mismatch' || error.code === 'finance_target_instance_ambiguous') throw error;
       reject('finance_target_unavailable');
@@ -68,29 +67,34 @@ export async function withBuiltinReadDatabase(args, {expectedScope, apiBase, wor
   }
 }
 
-function readContext(db, { accountSetId }) {
-  if (!accountSetId) {
-    // 全局分页只取模型适配器使用的列；排序与工作台的账套列表相同。
-    const sets = db.prepare('SELECT id, name, start_period, taxpayer_type, accounting_standard FROM account_sets ORDER BY id DESC').all();
-    return { account_sets: sets, periods: [] };
+// 接收通过模型快照的参数。目录只查本账套，批次先查归属，其他查询沿用原生接口。
+export function executeBoundModelRead(db, name, args, scope, executeRaw) {
+  const {accountSetId} = scope;
+  if (args.accountSetId !== accountSetId) reject('model_scope_mismatch');
+  if (MODEL_TOOL_INVENTORY.context.includes(name)) {
+    const {set} = accountSetProfileForControls(db, accountSetId);
+    getAccountSetEnterprise(db, accountSetId);
+    const periods = db.prepare('SELECT period, status FROM periods WHERE account_set_id=? ORDER BY period').all(accountSetId);
+    return {account_sets:[set], periods};
   }
-  // 指定账套沿用工作台的持久准则和企业读取，未绑定的旧账套允许核对；损坏准则按原错误投影。
-  const { set } = accountSetProfileForControls(db, accountSetId);
-  getAccountSetEnterprise(db, accountSetId);
-  const periods = db.prepare('SELECT period, status FROM periods WHERE account_set_id=? ORDER BY period').all(accountSetId);
-  return { account_sets: [set], periods };
+  if (name === 'book_import_batch') {
+    const batchId = (args.batchId ?? args.batch_id).trim();
+    const owner = db.prepare('SELECT account_set_id, enterprise_key FROM import_batches WHERE batch_id=?').get(batchId);
+    if (owner && (owner.account_set_id !== accountSetId || owner.enterprise_key !== scope.enterpriseKey)) reject('model_scope_mismatch');
+  }
+  return executeRaw(name, args);
 }
 
-export function callBuiltinFinanceContext(name, args = {}, { expectedScope, apiBase, workspace, requestLength } = {}) {
+export function callBuiltinFinanceContext(name, args = {}, { expectedScope, apiBase, workspace } = {}) {
   if (name !== 'account_context' && name !== 'finance_context_resolve') reject('model_tool_unknown');
   const operationId = Object.getOwnPropertyDescriptor(args, 'operationId')?.value;
   return withRequestMetadata({ actor: 'mcp', operationId, explicit: operationId !== undefined }, async () => {
     annotateFinanceCall({ nativeOperationId: currentRequestMetadata().operationId });
-    if ((requestLength ?? JSON.stringify(args).length) > 5_000_000) reject('body_too_large');
+    if (JSON.stringify(args).length > 5_000_000) reject('body_too_large');
 
     // 先识别须整套重启的旧工作台，即使本地账库尚未创建也给出相同的恢复指引。
     if (apiBase !== undefined) await checkWorkbenchBinding(apiBase, process.env.FINANCE_DATABASE_PATH);
-    return withBuiltinReadDatabase(args, {expectedScope, apiBase, workspace, name}, async db => {
+    return withBuiltinReadDatabase({expectedScope, apiBase, workspace}, async db => {
       let payload;
       try {
         ({ payload } = extractOperationMetadata(args, { actor: 'mcp' }));
@@ -98,7 +102,8 @@ export function callBuiltinFinanceContext(name, args = {}, { expectedScope, apiB
         return { ...safeErrorProjection(error, { operation: name }),
           adapter: MODEL_ADAPTER_VERSION, channel: 'model', rawValuesIncluded: false };
       }
-      return await callModelTool(name, payload, { executeRaw: (_name, normalized) => readContext(db, normalized) });
+      return await callModelTool(name, payload, {queryScope:expectedScope,
+        executeRaw:(tool, normalized) => executeBoundModelRead(db, tool, normalized, expectedScope)});
     });
   });
 }

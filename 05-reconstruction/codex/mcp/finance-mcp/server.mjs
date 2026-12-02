@@ -318,7 +318,8 @@ async function callTool(name, args = {}, executionOptions={}) {
   const {spec, selection}=await preflightTool(name,args);
   const contextTool = selection !== undefined;
   const accountQuery = accountQueries.has(name);
-  const builtinRead = builtinModelBackend && (contextTool || isBuiltinLedgerQuery(name));
+  const boundModelRead = contextTool || isBuiltinLedgerQuery(name);
+  const builtinRead = builtinModelBackend && boundModelRead;
   const financialTool = name !== 'finance_query_catalog' && !name.startsWith('skills_');
   // 长时间运行的宿主也需识别工作台在同一端口重启后改开了别的账库。
   if (useWorkspaceIdentity && financialTool && !accountQuery &&
@@ -383,12 +384,10 @@ async function callTool(name, args = {}, executionOptions={}) {
         key => executionOptions.expectedScope[key] !== startupSession.scope[key])) {
       throw new ToolCallError('finance_memory_session_conflict','调用与当前绑定账套不一致。');
     }
-    const originalLength = JSON.stringify(payload).length;
-    // 无效的两个编号原样进入所选通道，保留鉴权、正文上限及模型输入检查的先后次序。
-    if (!selection?.failure) payload.accountSetId = startupSession.scope.accountSetId;
-    executionOptions = {...executionOptions, expectedScope:startupSession.scope, requestLength:originalLength, queryDatabasePath:startupSession.databasePath};
+    // 已迁查询的账套与缺省期间在模型参数快照通过后使用。原始正文继续参与鉴权和两级预算。
+    if (!boundModelRead) payload.accountSetId = startupSession.scope.accountSetId;
+    executionOptions = {...executionOptions, expectedScope:startupSession.scope, boundModelRead, queryDatabasePath:startupSession.databasePath};
   }
-  if (name === 'finance_query' && args.nodeId === 'voucher.detail' && payload.period === undefined) payload.period = startupSession.scope.period;
   if (name === "legacy_book_import" || name === "book_import_incremental") {
     if (args.paths && typeof args.paths === "object") {
       try {

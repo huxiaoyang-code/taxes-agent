@@ -29,13 +29,13 @@ function readInWorker(name, args, options, operationId) {
   });
 }
 
-export async function callBuiltinFinanceQuery(name, args, {expectedScope, apiBase, workspace, requestLength}) {
+export async function callBuiltinFinanceQuery(name, args, {expectedScope, apiBase, workspace}) {
   if (!isBuiltinLedgerQuery(name)) throw failure('model_tool_unknown');
   const operationId = Object.getOwnPropertyDescriptor(args, 'operationId')?.value;
   return withRequestMetadata({actor:'mcp', operationId, explicit:operationId !== undefined}, async () => {
     const nativeId = currentRequestMetadata().operationId;
     annotateFinanceCall({nativeOperationId:nativeId});
-    if ((requestLength ?? JSON.stringify(args).length) > 5_000_000) throw failure('body_too_large');
+    if (JSON.stringify(args).length > 5_000_000) throw failure('body_too_large');
     const databasePath = process.env.FINANCE_DATABASE_PATH;
     if (apiBase !== undefined) await checkWorkbenchBinding(apiBase, databasePath);
     if (!databasePath || !isAbsolute(databasePath)) throw failure('finance_target_database_required');
@@ -59,10 +59,10 @@ export async function callBuiltinFinanceQuery(name, args, {expectedScope, apiBas
     catch (error) {
       result = {...safeErrorProjection(error, {operation:name}), adapter:MODEL_ADAPTER_VERSION, channel:'model', rawValuesIncluded:false};
     }
-    if (!result) result = await callModelTool(name, payload, {executeRaw, policy:financeModelEntry.policy});
+    if (!result) result = await callModelTool(name, payload, {executeRaw, queryScope:expectedScope, policy:financeModelEntry.policy});
     if (databaseError) throw databaseError;
     // 投影可能在执行 SQL 前就拒绝参数。与原入口一致，仍先核实目标账库，再给出该业务错误。
-    if (!opened) await withBuiltinReadDatabase(args, options, () => {});
+    if (!opened) await withBuiltinReadDatabase(options, () => {});
     return result;
   });
 }

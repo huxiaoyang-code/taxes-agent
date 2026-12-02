@@ -107,8 +107,12 @@ export function createFinanceModelEntry(options = {}) {
   const adapter = createFinanceModelAdapter({ executeRaw, policy });
 
   /** 普通财务工具的固定模型入口：永远返回信封，不抛原始异常。 */
-  async function callModelTool(name, args = {}) {
-    try {const extracted=extractOperationMetadata(args,{actor:'mcp'});return await withRequestMetadata(extracted.metadata,()=>adapter.callModelTool(name,extracted.payload));}
+  async function callModelTool(name, args = {}, boundRead) {
+    try {
+      const extracted = extractOperationMetadata(args,{actor:'mcp'});
+      const selected = boundRead ? createFinanceModelAdapter({...boundRead,policy}) : adapter;
+      return await withRequestMetadata(extracted.metadata,()=>selected.callModelTool(name,extracted.payload));
+    }
     catch(error) {const spec=typeof name==='string'&&Object.hasOwn(adapter.registry,name)?adapter.registry[name]:null;const write=spec?.category==='write'||spec?.category==='create';return {...safeErrorProjection(error,spec?.operation?{operation:spec.operation}:{}),adapter:adapter.version,channel:'model',rawValuesIncluded:false,...(write?{tool:name,operationCategory:spec.category,scope:spec.scope,applied:false,needsLocalReview:true,appliedReason:'rejected_before_execution',projection:{},projectionDropped:0,localRef:null,refPersistence:'none',refUnavailable:'not_executed'}:{})};}
   }
 

@@ -395,17 +395,32 @@ async function api(req, res, url, m) {
     if (body === null || typeof body !== "object" || Array.isArray(body)) {
       return json(res, 400, { error: "request_body_invalid" });
     }
-    if(needsBoundQuery(name,body) || ['x-workbench-expected-database-instance','x-workbench-expected-enterprise-key','x-workbench-expected-account-set'].some(key=>req.headers[key]!==undefined)){
+    const queryPeriod = req.headers['x-workbench-bound-query-period'];
+    let queryScope;
+    if(queryPeriod !== undefined || needsBoundQuery(name,body) || ['x-workbench-expected-database-instance','x-workbench-expected-enterprise-key','x-workbench-expected-account-set'].some(key=>req.headers[key]!==undefined)){
       // 方法来自某个真实账库版本；HTTP地址和相同整数账套ID不足以证明当前后端身份。
       let matched=false;
       try{
-        const instance=decodeURIComponent(req.headers['x-workbench-expected-database-instance']),enterprise=decodeURIComponent(req.headers['x-workbench-expected-enterprise-key']),id=Number(req.headers['x-workbench-expected-account-set']);
+        const instance=decodeURIComponent(req.headers['x-workbench-expected-database-instance']),enterprise=decodeURIComponent(req.headers['x-workbench-expected-enterprise-key']);
+        const header = req.headers['x-workbench-expected-account-set'];
+        const id = Number(queryPeriod !== undefined && name === 'book_import_batch' && header?.startsWith('batch/')
+          ? header.slice('batch/'.length) : header);
         const active=db.prepare('SELECT instance_id FROM audit_database_instances WHERE is_active=1').all(),binding=db.prepare('SELECT enterprise_key FROM import_enterprise_account_sets WHERE account_set_id=?').get(id);
-        matched=Number.isSafeInteger(id)&&id>0&&active.length===1&&active[0].instance_id===instance&&binding?.enterprise_key===enterprise&&matchesBoundModelAccount(name,body,id);
+        matched=Number.isSafeInteger(id)&&id>0&&active.length===1&&active[0].instance_id===instance&&binding?.enterprise_key===enterprise;
+        if (matched && queryPeriod !== undefined) {
+          matched = isBoundModelRead(name) && typeof queryPeriod === 'string' && /^\d{4}-(0[1-9]|1[0-2])$/.test(queryPeriod);
+          if (matched) queryScope = {accountSetId:id, enterpriseKey:enterprise, databaseInstanceId:instance, period:queryPeriod};
+        } else if (matched) {
+          matched = body.accountSetId === id;
+        }
       }catch{/* 不回显请求头或真实企业身份。 */}
       if(!matched)return json(res,409,{error:'finance_method_backend_identity_mismatch'});
     }
     try {
+      if (queryScope) {
+        res.setHeader('X-Workbench-Bound-Query','1');
+        return json(res, 200, await callBoundAgentModelTool(name, body, queryScope));
+      }
       if(name.startsWith('bank_')&&body?.draftRef){try{res.setHeader('X-Workbench-Operation-Id',bankLocalDrafts.operationIdFor(body.accountSetId,body.draftRef,name));}catch(error){if(!(error instanceof BankDraftError))throw error;}}
       return json(res, 200, await callAgentModelTool(name, body));
     } catch {
@@ -520,11 +535,11 @@ const {
   A, db, withRequestMetadata, operationErrorEvidence, getImportBatch, importIncremental, buildOfficeExport,
   listTaxReportTemplates, assessTaxReportReadiness, buildTaxReportExport, listAccountingProfiles, COA, STANDARDS,
   callAgentTool, callAgentModelTool, decodeFiles, ToolError, taxBrowserSessions, AUXILIARY_ACTION_TO_TOOL, prepareBankDraft,
-  readLocalReference, computeLocalReference, needsBoundQuery, matchesBoundModelAccount, isLoopbackAddress, checkLocalOrigin,
+  readLocalReference, computeLocalReference, needsBoundQuery, isBoundModelRead, callBoundAgentModelTool, isLoopbackAddress, checkLocalOrigin,
   BANK_ACTION_TO_TOOL, bankLocalDrafts, BankDraftError,
 } = await servicesReady;
 try {
-  const release = registerWorkbenchEndpoint(server.address(), db);
+  const release = registerWorkbenchEndpoint(server.address(), db, {boundModelQueries:true});
   server.once('close', release);
   process.once('exit', release);
 } catch (error) {
