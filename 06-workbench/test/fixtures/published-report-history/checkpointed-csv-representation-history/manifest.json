@@ -1,0 +1,240 @@
+{
+  "product": "youshu-workbench",
+  "format": "youshu-workbench-local-backup",
+  "formatVersion": 1,
+  "appVersion": "0.4.0",
+  "createdAt": "2026-11-30T13:11:20.364Z",
+  "source": {
+    "file": "workbench.db",
+    "bytes": 389120,
+    "schemaVersion": 5,
+    "journalMode": "wal"
+  },
+  "snapshot": {
+    "file": "workbench.db.snapshot",
+    "bytes": 389120,
+    "sha256": "827af32008410f55c01492223a532ede2d958608c3461bf3faa9afcbc8309bf0",
+    "pageSize": 4096,
+    "journalMode": "delete"
+  },
+  "structure": {
+    "schemaVersion": 5,
+    "userVersion": 0,
+    "sqliteVersion": "3.51.3",
+    "migrations": [
+      1,
+      2,
+      3,
+      4,
+      5
+    ],
+    "tables": [
+      "account_sets",
+      "accounts",
+      "asset_cards",
+      "asset_depreciation_runs",
+      "audit_components",
+      "audit_database_instances",
+      "audit_events",
+      "audit_operations",
+      "import_batch_vouchers",
+      "import_batches",
+      "import_enterprise_account_sets",
+      "import_source_bindings",
+      "import_voucher_sources",
+      "local_batch_artifacts",
+      "local_batch_component",
+      "local_batch_database_instances",
+      "local_batch_input_bindings",
+      "local_batch_inputs",
+      "local_batch_items",
+      "local_batch_job_bindings",
+      "local_batch_jobs",
+      "local_batch_lock_epochs",
+      "local_batch_locks",
+      "local_batch_snapshots",
+      "local_batch_stages",
+      "opening_balances",
+      "periods",
+      "schema_backups",
+      "schema_migrations",
+      "sqlite_sequence",
+      "voucher_correction_claims",
+      "voucher_entries",
+      "vouchers"
+    ]
+  },
+  "components": [
+    {
+      "name": "business-audit",
+      "version": 2,
+      "tables": [
+        "audit_components",
+        "audit_database_instances",
+        "audit_events",
+        "audit_operations"
+      ],
+      "structureDigest": "3b387e30b0553f85ea693de6a9f520f78961d8d5c173558cef37faf9ad192bb0",
+      "contentDigest": "9dc732096c70001541b39074b360539d643950e6e746d58c0af8a0eb81389c74",
+      "rows": 10
+    },
+    {
+      "name": "local-batch",
+      "version": 3,
+      "tables": [
+        "local_batch_component",
+        "local_batch_jobs",
+        "local_batch_items",
+        "local_batch_stages",
+        "local_batch_locks",
+        "local_batch_artifacts",
+        "local_batch_snapshots",
+        "local_batch_inputs",
+        "local_batch_database_instances",
+        "local_batch_job_bindings",
+        "local_batch_input_bindings",
+        "local_batch_lock_epochs"
+      ],
+      "structureDigest": "1bcc4999bed9c46248d008ea1c3c6f9acf7375ad94d87013912ca737e1a64ee2",
+      "contentDigest": "25399fc881f53c6da296aa0d4b2870990527f97462de46b9af381bf3edaf7dc1",
+      "rows": 13
+    }
+  ],
+  "content": {
+    "digest": "72e965f715281b28a8d6772c21aa3367cc9bfd79acd99ed7cc20c6a4934e628f",
+    "tables": {
+      "account_sets": {
+        "rows": 2,
+        "digest": "f29516b476f80db0293cd50bbf730f1bdea5d4840b0a1863c7db340329d77ade"
+      },
+      "accounts": {
+        "rows": 114,
+        "digest": "60d95ff47a8a78dbba0f46cb9bc92f190e1f731e341651bde8e069543a646b76"
+      },
+      "asset_cards": {
+        "rows": 0,
+        "digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "asset_depreciation_runs": {
+        "rows": 0,
+        "digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "audit_components": {
+        "rows": 1,
+        "digest": "cf3bb1aff68834d81f9fb814b8eeeb5b68e01db10690ddf3222701fb03aa3a97"
+      },
+      "audit_database_instances": {
+        "rows": 1,
+        "digest": "356de736ac61110fecab44c22fa25f120a4acb5fe04bc97dcfb370d949ac54fd"
+      },
+      "audit_events": {
+        "rows": 4,
+        "digest": "c6467ebf88ac913d1d9f09de8396f6f2336114358f7c6b0593bf9934b4c32c6b"
+      },
+      "audit_operations": {
+        "rows": 4,
+        "digest": "b5aa66f0e71f93c250d77e87216ead6f545686f005a3b74707f4d450a99731cb"
+      },
+      "import_batch_vouchers": {
+        "rows": 0,
+        "digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "import_batches": {
+        "rows": 0,
+        "digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "import_enterprise_account_sets": {
+        "rows": 2,
+        "digest": "198a5a75848a31f6e560478ee7019247337c1c8f7fececa7b00d5b63aa66eee8"
+      },
+      "import_source_bindings": {
+        "rows": 0,
+        "digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "import_voucher_sources": {
+        "rows": 0,
+        "digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "local_batch_artifacts": {
+        "rows": 2,
+        "digest": "342a9585d5cd910ceffd8bc9cb31bf2c0cb534f6b37b16146b935ddb8b1a184f"
+      },
+      "local_batch_component": {
+        "rows": 1,
+        "digest": "d308f509d335b2573e989bb4c49300ee40b7feacac2da7acadf051d9543abb1c"
+      },
+      "local_batch_database_instances": {
+        "rows": 1,
+        "digest": "c7b8b47591018fe82f80e9045791bbe77c540f9003860ffa243f063a3971883b"
+      },
+      "local_batch_input_bindings": {
+        "rows": 0,
+        "digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "local_batch_inputs": {
+        "rows": 0,
+        "digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "local_batch_items": {
+        "rows": 1,
+        "digest": "105c1647072fe2b771d7bc4d84479db8252e3459d80bb67365fff552981a17a0"
+      },
+      "local_batch_job_bindings": {
+        "rows": 1,
+        "digest": "04fa317145d0ba706d7889948223dbfee14d897402c2c54973d2b7ed3315694a"
+      },
+      "local_batch_jobs": {
+        "rows": 1,
+        "digest": "6836e92e160dc7e8ee9e629129f36b5d6b501048d655fdb0d9f9f30a8b196e03"
+      },
+      "local_batch_lock_epochs": {
+        "rows": 3,
+        "digest": "7af574246fdb74dbee0f344de64fabeb4b6bc0112b512bdf7da0548f7a9fb227"
+      },
+      "local_batch_locks": {
+        "rows": 0,
+        "digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "local_batch_snapshots": {
+        "rows": 1,
+        "digest": "d08f10cc8daa5ddeba0727280f4d58eda18e88096cf79773b3ae66df3dcbe80a"
+      },
+      "local_batch_stages": {
+        "rows": 2,
+        "digest": "ffeddba66690759abd338355d0c755a522fa37b1ed282526a36d5280d1f40edf"
+      },
+      "opening_balances": {
+        "rows": 4,
+        "digest": "30f5f1af0dab404170af13d18016aab26ac4d4c45fb18ddfcb69c39c7bdebe96"
+      },
+      "periods": {
+        "rows": 2,
+        "digest": "764e199e9d5285c4c3bd118d30f50b6737ee1adcd75c368ba7418578a6f9adea"
+      },
+      "schema_backups": {
+        "rows": 1,
+        "digest": "cb7a02e9891770c259e517849e7bc29e953cc1a7f501ef2686143328d65b3890"
+      },
+      "schema_migrations": {
+        "rows": 5,
+        "digest": "19a68db1c650b3ace88bba57beb9ef66a7eddcaccfe4d2d78fa050f4dd40cc01"
+      },
+      "sqlite_sequence": {
+        "rows": 11,
+        "digest": "8415cd4a02981d1b8dee8ef017ff18024f371ccb4f2551b6860f4f20fd7a883a"
+      },
+      "voucher_correction_claims": {
+        "rows": 0,
+        "digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "voucher_entries": {
+        "rows": 0,
+        "digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "vouchers": {
+        "rows": 0,
+        "digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      }
+    }
+  }
+}
