@@ -49,7 +49,7 @@ function mismatch() {
   throw Object.assign(new Error('指定文件与工作区账库不一致，请核对并恢复原账库。'), {code:'finance_workbench_database_mismatch'});
 }
 
-export async function openExistingWorkspaceDatabase(workspace, databasePath, readOnly, {allowAdoption = false} = {}) {
+export async function openExistingWorkspaceDatabase(workspace, databasePath, readOnly, {allowAdoption = false, openingTimeoutMs = 0} = {}) {
   const binding = readWorkspaceDatabaseBinding(workspace, databasePath);
   if (!lstatSync(databasePath, {throwIfNoEntry:false})) {
     const message = binding ? '工作区已绑定的账库文件缺失。请将原账库恢复到原位置后重新启动。'
@@ -59,16 +59,16 @@ export async function openExistingWorkspaceDatabase(workspace, databasePath, rea
   if (!binding && !allowAdoption) mismatch();
   const file = plainRestorePath(databasePath);
   if (binding?.ino && (file.dev !== binding.dev || file.ino !== binding.ino)) mismatch();
-  assertRestoreOpenPath(databasePath);
+  assertRestoreOpenPath(databasePath, {busyTimeoutMs:openingTimeoutMs});
   // 关闭陌生库最后一条可写连接可能合并其 WAL。用只读连接拒绝，再持有它核对实际业务连接。
-  const probe = new DatabaseSync(databasePath, {readOnly:true});
+  const probe = new DatabaseSync(databasePath, {readOnly:true, timeout:openingTimeoutMs});
   let db;
   try {
     const validate = binding ? null : (await import('./local-backup.mjs')).assertSupportedDatabaseConnection;
     if (validate) validate(probe);
     const audited = binding || probe.prepare("SELECT 1 FROM sqlite_schema WHERE name='audit_database_instances'").get();
     const inspected = audited && verifyWorkspaceDatabase(workspace, databasePath, probe, {remember:false});
-    db = openWithoutCreating(databasePath, readOnly);
+    db = openWithoutCreating(databasePath, readOnly, openingTimeoutMs);
     const currentFile = plainRestorePath(databasePath);
     if (currentFile.dev !== file.dev || currentFile.ino !== file.ino) mismatch();
     if (inspected) {
@@ -78,6 +78,8 @@ export async function openExistingWorkspaceDatabase(workspace, databasePath, rea
       // 尚无审计组件的受支持老账库只能由 Web 普通启动迁移、登记。
       validate(db);
     }
+    // 只有开库核对需要等待另一宿主恢复 WAL，领域事务继续沿用原来的锁与等待策略。
+    if (openingTimeoutMs) db.exec('PRAGMA busy_timeout=0');
     return db;
   } catch (error) {
     db?.close();

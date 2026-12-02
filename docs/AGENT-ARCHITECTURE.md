@@ -6,6 +6,12 @@
 
 ## 正常调用链
 
+从宿主查询辅助核算时，按已绑定账套查询核算对象、分录、余额或往来。工作台从自己的 HTTP 接口按相同账套与业务编号重查；两边都能看到另一边已提交的记账结果。需要核对某次查询当时的明细时，由签发该 `localRef` 的原进程读取。[查询清单](../06-workbench/server/query-view-contract.mjs) · [双入口对账](../06-workbench/test/finance-mcp-builtin-auxiliary-queries.test.mjs)
+
+显式选择内置后端并绑定账套后，宿主用已核实的 SQLite 连接维护科目、期初、资产、辅助核算、凭证和期末状态。写入沿用原业务的操作号、事务和审计，工作台下次查账即可读到结果。工作台签发的银行 `draftRef` 继续由签发进程验证和消费。银行 CLI 可独立导入本机资料，两端按流水编号核对已入库的结果。[宿主写入](../06-workbench/server/finance-builtin-writes.mjs) · [银行草稿](../06-workbench/server/bank-local-drafts.mjs)
+
+已显式创建的账库可以在工作台关闭时首次建账。正式追加期初前先绑定企业与账套；新宿主在进入增量导入事务前登记实际打开的账库文件。预检、正式提交、同一批次的重试沿用原导入流程，返回的账套号由真实入库结果确定。[建账与导入范围](../06-workbench/server/finance-builtin-imports.mjs) · [首次建账与冷启动重试](../06-workbench/test/workspace-database-lifecycle.test.mjs)
+
 内置工作区把配置中的账库路径与首次核实的数据库实例和物理文件绑定。若已有做账会话，还须核对会话中的企业、账套和实例。宿主或工作台先启动均可登记这份身份。以后打开工作区时沿用原库；新工作区显式运行 `--create-database` 才能创建文件。通过正式恢复流程得到的新库用新工作区接续。[工作区账库身份](../06-workbench/server/workspace-database-identity.mjs) · [启动命令](../05-reconstruction/codex/hosts/START-HERE.md)
 
 MCP 通过工作台内部门面取得工具合同与业务分派。显式选择内置后端的宿主在本机执行 `finance_query_catalog`，复用工作台的目录投影并记录操作号。Web 继续从自己的 HTTP 入口提供服务。其余未迁移工具和自定义后端保留原通道。旧信封入口和业务记忆共用校验实现，写后刷新仍由成功的原生写入触发。[内部门面](../06-workbench/server/finance-mcp-facade.mjs) · [目录执行](../06-workbench/server/finance-builtin-query-catalog.mjs) · [后端适配器](../05-reconstruction/codex/mcp/finance-mcp/backend.mjs)

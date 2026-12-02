@@ -18,7 +18,7 @@ import { basename, dirname, join, resolve, isAbsolute, posix } from "node:path";
 import { callBackend, callBuiltinQueryCatalog, callBuiltinRead, callBuiltinWrite, backendInfo, BackendError, ModelTransportError } from "./backend.mjs";
 import { CANONICAL_QUERY_NODES, isModelEnvelope, validateModelEnvelope } from "./finance-model-transport.mjs";
 import { TOOL_BY_NAME, validateArgs, ToolCallError, MODEL_PLAIN_TOOL_NAMES, MODEL_WRITE_TOOL_NAMES } from "./tools.mjs";
-import { assertWorkbenchFile, checkWorkbenchBinding, isBuiltinAccountWrite, isBuiltinLedgerQuery, loadFinanceMcpService, readWorkspaceDatabaseBinding, selectBuiltinWriteWorkspace, verifyWorkspaceDatabasePath } from '../../../../06-workbench/server/finance-mcp-facade.mjs';
+import { assertWorkbenchFile, canRunBuiltinImport, checkWorkbenchBinding, isBuiltinAccountWrite, isBuiltinLedgerQuery, loadFinanceMcpService, readWorkspaceDatabaseBinding, selectBuiltinWriteWorkspace, verifyWorkspaceDatabasePath } from '../../../../06-workbench/server/finance-mcp-facade.mjs';
 import {listDirectTools,directTools} from './direct-tool-catalog.mjs';
 import {FINANCE_MCP_DISCOVERY} from '../../hosts/shared/task-routing.mjs';
 import {boundDatabaseError, loadBusinessHost} from '../../hosts/shared/business-session-binding.mjs';
@@ -287,12 +287,16 @@ async function preflightTool(name,args={}) {
   if (sessionRestartRequired) throw new ToolCallError('finance_memory_session_restart_required', restartMessage);
   const selection = contextQueries.has(name) ? resolveContextAccountSelection(name,args) : undefined;
   const targetArgs = selection ? {...args,accountSetId:selection.accountSetId} : args;
-  try{assertBusinessSessionToolTarget(name,targetArgs,{allowHistoricalPeriod,startupSession});}
+  // 和工作区只读核库一样，给并发冷启动时的 SQLite 日志恢复最多一秒。
+  try{assertBusinessSessionToolTarget(name,targetArgs,{allowHistoricalPeriod,startupSession,busyTimeoutMs:builtinModelBackend?1000:0});}
   catch(error){
     if(error.code==='finance_memory_session_required')throw new ToolCallError(error.code,'请先绑定企业账套，再启动宿主查账。');
     if(error.code==='finance_memory_session_restart_required'){
       sessionRestartRequired = true;
       throw new ToolCallError(error.code,restartMessage);
+    }
+    if(builtinModelBackend && error.code==='finance_target_unavailable' && [5,6].includes(error.cause?.errcode & 255)){
+      throw new ToolCallError(error.code,'账库暂时忙，请稍后重试。');
     }
     if(builtinModelBackend && error.code==='finance_target_database_missing'){
       const failure=await boundDatabaseError(error,dirname(dirname(process.env.FINANCE_BUSINESS_SESSION)),checkSelectedWorkbench);
@@ -303,7 +307,9 @@ async function preflightTool(name,args={}) {
   if (builtinModelBackend && isBuiltinAccountWrite(name) && !startupSession) {
     throw new ToolCallError('finance_memory_session_required','请先绑定企业账套，再启动宿主写账。');
   }
-  if (accountQueries.has(name) || (startupSession && isBuiltinAccountWrite(name))) await assertQueryDatabase(name,args);
+  if (accountQueries.has(name) || (startupSession && (isBuiltinAccountWrite(name) || (builtinModelBackend && canRunBuiltinImport(name))))) {
+    await assertQueryDatabase(name,args);
+  }
   return {spec, selection};
 }
 // 资料工具可以在首次建账前使用；会读取或向计算脚本提供实际账库的入口须核对同一现场。
@@ -324,7 +330,7 @@ async function callTool(name, args = {}, executionOptions={}) {
   const boundModelRead = contextTool || isBuiltinLedgerQuery(name);
   const builtinRead = builtinModelBackend && boundModelRead;
   const boundAccountWrite = startupSession && isBuiltinAccountWrite(name);
-  const builtinWrite = builtinModelBackend && boundAccountWrite;
+  const builtinWrite = builtinModelBackend && (boundAccountWrite || canRunBuiltinImport(name));
   const financialTool = name !== 'finance_query_catalog' && !name.startsWith('skills_');
   // 长时间运行的宿主也需识别工作台在同一端口重启后改开了别的账库。
   if (useWorkspaceIdentity && financialTool && !accountQuery &&
@@ -431,7 +437,8 @@ async function callTool(name, args = {}, executionOptions={}) {
     result = await callBuiltinRead(name, payload, {...executionOptions, workspace:workspaceHost.workspace});
   }
   else if (builtinWrite) {
-    result = await callBuiltinWrite(name, payload, {...executionOptions, workspace:workspaceHost.workspace, databasePath:workspaceHost.databasePath});
+    result = await callBuiltinWrite(name, payload, {...executionOptions, expectedScope:startupSession?.scope,
+      workspace:workspaceHost.workspace, databasePath:workspaceHost.databasePath});
   }
   else result = await callBackend(name, payload, CATALOG, executionOptions);
   if (selection?.failure && result?.ok) return selection.failure;

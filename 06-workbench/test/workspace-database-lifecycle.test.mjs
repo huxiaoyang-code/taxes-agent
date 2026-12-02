@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import {execFileSync, spawn, spawnSync} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
 import {once} from 'node:events';
-import {existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync} from 'node:fs';
+import {existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync} from 'node:fs';
 import {createServer} from 'node:net';
 import {tmpdir} from 'node:os';
 import {dirname, join} from 'node:path';
@@ -102,6 +102,16 @@ async function checkContext(site, period) {
   assert.equal(reply.structured.projection.startPeriod, period);
 }
 
+function previewInput(period) {
+  return {enterprise:{enterpriseKey:'合成建账预检'},payload:{account_set:{name:'合成预检',start_period:period,
+    accounting_standard:'小企业会计准则',taxpayer_type:'小规模纳税人'},accounts:[],opening_balances:[],vouchers:[]}};
+}
+
+function needsSession(reply) {
+  assert.equal(reply.isError,true,reply.text);
+  assert.equal(reply.structured?.error,'finance_memory_session_required',reply.text);
+}
+
 function rejected(reply) {
   assert.equal(reply.isError, true, reply.text);
   assert.match(reply.text, databaseError);
@@ -138,6 +148,136 @@ function ledger(file) {
   } finally { db.close(); }
 }
 
+test('工作台关闭时三个建账入口使用显式创建的账库，网页重开能查到相同账套和期初', async t => {
+  function storedImport(file) {
+    const db=new DatabaseSync(file,{readOnly:true});
+    try {
+      return {
+        enterprises:db.prepare('SELECT account_set_id,enterprise_key FROM import_enterprise_account_sets ORDER BY account_set_id').all(),
+        sources:db.prepare('SELECT source_system,enterprise_key FROM import_source_bindings ORDER BY id').all(),
+        batches:db.prepare('SELECT batch_id,account_set_id,status FROM import_batches ORDER BY batch_id').all(),
+        openings:db.prepare('SELECT account_set_id,code,debit,credit FROM opening_balances ORDER BY account_set_id,code').all(),
+      };
+    } finally { db.close(); }
+  }
+  for (const name of ['account_set_create','legacy_book_import','book_import_incremental']) await t.test(name, async t => {
+    const site = await workspace(t,'建账');
+    const period='2026-01', enterprise={enterpriseKey:'合成建账甲'};
+    const meta={name:'合成账套',start_period:period,accounting_standard:'小企业会计准则',taxpayer_type:'小规模纳税人'};
+    const openings='code,debit,credit\n1002,81.27,0\n3001,0,81.27\n';
+    const csv=join(site.source,'期初.csv');
+    writeFileSync(csv,openings);
+    const source={system:'合成旧账',enterpriseKey:enterprise.enterpriseKey};
+    const registration={...meta,enterprise};
+    const inputs={account_set_create:registration,legacy_book_import:{enterprise,meta,paths:{openings:csv}},
+      book_import_incremental:{source,batchId:'create-a',meta,texts:{openings}}};
+    const args=inputs[name];
+    const missing=await tool(site,name,args);
+    assert.equal(missing.isError,true,missing.text);
+    assert.equal(existsSync(site.file),false);
+    await runWeb(site,{args:createDatabase,ready:async () => assert.equal(ledger(site.file).sets.length,0)});
+    const client=startHost(site);
+    let accountSetId;
+    try {
+      await client.initialize();
+      if (name !== 'account_set_create') {
+        const before=storedImport(site.file);
+        const preview=await client.call(name,args);
+        assert.equal(preview.isError,false,preview.text);
+        assert.equal(preview.structured.applied,false,preview.text);
+        assert.equal(ledger(site.file).sets.length,0);
+        assert.deepEqual(storedImport(site.file),before);
+      }
+      const commit={...args,...(name==='account_set_create'?{}:{dryRun:false}),operationId:randomUUID()};
+      const created=await client.call(name,commit);
+      assert.equal(created.isError,false,created.text);
+      assert.equal(created.structured.applied,true,created.text);
+      accountSetId=created.structured.accountSetId;
+      assert.ok(Number.isSafeInteger(accountSetId)&&accountSetId>0,created.text);
+      assert.deepEqual(ledger(site.file).sets.map(row=>row.id),[accountSetId]);
+      const replay=await client.call(name,commit);
+      assert.equal(replay.structured.accountSetId,accountSetId,replay.text);
+      const second=await client.call('account_set_create',{...registration,enterprise:{enterpriseKey:'合成建账乙'}});
+      assert.equal(second.isError,true,second.text);
+      assert.match(second.text,/finance_memory_session_conflict/);
+      assert.deepEqual(ledger(site.file).sets.map(row=>row.id),[accountSetId]);
+    } finally {await client.close();}
+    if (name==='book_import_incremental') {
+      const committed=storedImport(site.file);
+      assert.equal(committed.batches.length,1);
+      const replay=await tool(site,name,{...args,dryRun:false,operationId:randomUUID()});
+      assert.equal(replay.structured.projection?.status,'idempotent_replay',replay.text);
+      assert.equal(replay.structured.accountSetId,accountSetId,replay.text);
+      assert.deepEqual(storedImport(site.file),committed);
+    }
+    const prepared=bind(site,period);
+    assert.equal(prepared.status,0,prepared.stderr);
+    if (name==='account_set_create') {
+      const append={batchId:'append-a',source,meta,texts:{openings},mode:'append',accountSetId,confirmNewBinding:true};
+      const preview=await tool(site,'book_import_incremental',append);
+      assert.equal(preview.structured.applied,false,preview.text);
+      const applied=await tool(site,'book_import_incremental',{...append,dryRun:false});
+      assert.equal(applied.structured.projection?.openingBalancesApplied,2,applied.text);
+      const replay=await tool(site,'book_import_incremental',{...append,dryRun:false});
+      assert.equal(replay.structured.projection?.status,'idempotent_replay',replay.text);
+      assert.equal(replay.structured.projection.openingBalancesApplied,0);
+    }
+    await runWeb(site,{ready:async web => {
+      const sets=await (await fetch(web.base+'/api/account-sets')).json();
+      assert.deepEqual(sets.map(set=>[set.id,set.name]),[[accountSetId,meta.name]]);
+      const rows=await (await fetch(web.base+'/api/account-sets/'+accountSetId+'/opening-balances')).json();
+      assert.equal(rows.find(row=>row.code==='1002')?.debit,81.27);
+      assert.equal(rows.find(row=>row.code==='3001')?.credit,81.27);
+    }});
+  });
+});
+
+test('首次建账失败可修正，同一个未绑定宿主并发建两家时只创建一家', async t => {
+  const site=await workspace(t,'并发建账');
+  await runWeb(site,{args:createDatabase,ready:async () => assert.equal(ledger(site.file).sets.length,0)});
+  const client=startHost(site);
+  const create=(key,extra={})=>client.call('account_set_create',{
+    name:key,start_period:'2026-01',enterprise:{enterpriseKey:key},operationId:randomUUID(),...extra,
+  });
+  try {
+    await client.initialize();
+    const invalid=await create('合成误填',{profileId:'undefined-profile'});
+    assert.equal(invalid.isError,true,invalid.text);
+    assert.equal(ledger(site.file).sets.length,0);
+    const replies=await Promise.all([create('合成并发甲'),create('合成并发乙')]);
+    assert.equal(replies.filter(reply=>!reply.isError).length,1,JSON.stringify(replies));
+    assert.match(replies.find(reply=>reply.isError).text,/finance_memory_session_conflict/);
+    const books=ledger(site.file).sets;
+    assert.equal(books.length,1);
+    assert.equal(books[0].id,replies.find(reply=>!reply.isError).structured.accountSetId);
+  } finally { await client.close(); }
+});
+
+test('甲企业不能用乙企业已登记的增量批次预检或入账', async t => {
+  const site=await workspace(t,'批次归属');
+  const period='2026-01', batchId='registered-b';
+  const meta={name:'合成导入',start_period:period,accounting_standard:'小企业会计准则',taxpayer_type:'小规模纳税人'};
+  const payload={account_set:meta,opening_balances:[{code:'1002',debit:17.45},{code:'3001',credit:17.45}],vouchers:[]};
+  const args={batchId,mode:'append',confirmNewBinding:true,payload};
+  await runWeb(site,{args:createDatabase,ready:async web=>{
+    await createSet(web,'合成甲',period);
+    const b=await post(web,'/api/account-sets',{...meta,enterprise:{enterpriseKey:'合成乙'}});
+    assert.equal(b.status,201,JSON.stringify(b.body));
+    const seed=await post(web,'/api/import/incremental',{...args,accountSetId:b.body.id,source:{enterpriseKey:'合成乙',system:'合成'},dryRun:false});
+    assert.equal(seed.status,201,JSON.stringify(seed.body));
+    const prepared=bind(site,period);
+    assert.equal(prepared.status,0,prepared.stderr);
+  }});
+  const before=ledger(site.file);
+  for (const dryRun of [true,false]) {
+    const denied=await tool(site,'book_import_incremental',{...args,accountSetId:1,source:{enterpriseKey:'合成甲',system:'合成'},dryRun});
+    assert.equal(denied.isError,true,denied.text);
+    assert.match(denied.text,/finance_memory_session_conflict/);
+    assert.equal(denied.structured.localRef,undefined);
+  }
+  assert.deepEqual(ledger(site.file),before);
+});
+
 test('新工作区只有显式建库才能开始做账，账前核对可先处理原件', async t => {
   const site = await workspace(t,'新账');
   const period = '2026-01';
@@ -150,7 +290,7 @@ test('新工作区只有显式建库才能开始做账，账前核对可先处�
 
   await runWeb(site);
   assert.equal(bind(site,period).status, 1);
-  rejected(await tool(site,'account_context',{accountSetId:1}));
+  needsSession(await tool(site,'account_context',{accountSetId:1}));
   const attempted = await tool(site,'voucher_create',voucher(site,period));
   assert.equal(attempted.isError, true, attempted.text);
   assert.equal(existsSync(site.file), false);
@@ -197,7 +337,7 @@ test('新工作区只有显式建库才能开始做账，账前核对可先处�
   assert.deepEqual(readFileSync(site.session),binding);
 });
 
-test('未绑账的首次宿主查询与先行绑定均记住现库，恢复原文件后 Web 和宿主接续', async t => {
+test('首次建账预检与先行绑定均记住现库，恢复原文件后 Web 和已绑定宿主接续', async t => {
   const a = await workspace(t,'工作区甲'), b = await workspace(t,'工作区乙');
   for (const [site,period,key] of [[a,'2026-01','合成企业甲'], [b,'2026-03','合成企业乙']]) {
     // 老发行手工入口先在独立目录建库，工作区从尚未登记的现库开始。
@@ -209,7 +349,10 @@ test('未绑账的首次宿主查询与先行绑定均记住现库，恢复原�
   assert.notEqual(originalA.sets[0].name,originalB.sets[0].name);
   await runWeb(a,{args:createDatabase});
   assert.deepEqual(ledger(a.file),originalA);
-  await checkContext(a,'2026-01');
+  needsSession(await tool(a,'account_context',{accountSetId:1}));
+  const beforeBind=await tool(a,'legacy_book_import',previewInput('2026-01'));
+  assert.equal(beforeBind.isError,false,beforeBind.text);
+  assert.equal(beforeBind.structured.applied,false,beforeBind.text);
   assert.equal(existsSync(a.session),false);
   const bound = bind(b,'2026-03');
   assert.equal(bound.status,0,bound.stderr);
@@ -220,7 +363,7 @@ test('未绑账的首次宿主查询与先行绑定均记住现库，恢复原�
     await runWeb(a,{args});
     assert.equal(existsSync(a.file),false);
   }
-  rejected(await tool(a,'account_context',{accountSetId:1}));
+  needsSession(await tool(a,'account_context',{accountSetId:1}));
   assert.equal(existsSync(a.file),false);
 
   moveLedger(b.file,a.file);
@@ -238,6 +381,8 @@ test('未绑账的首次宿主查询与先行绑定均记住现库，恢复原�
   moveLedger(b.file,saved);
   moveLedger(a.file,b.file);
   moveLedger(saved,a.file);
+  const boundA = bind(a,'2026-01');
+  assert.equal(boundA.status,0,boundA.stderr);
   for (const [site,period,expected] of [[a,'2026-01',originalA],[b,'2026-03',originalB]]) {
     await runWeb(site,{ready:async web => {
       const res = await fetch(web.base+'/api/account-sets/1');
@@ -246,8 +391,6 @@ test('未绑账的首次宿主查询与先行绑定均记住现库，恢复原�
       await checkContext(site,period);
     }});
   }
-  const boundA = bind(a,'2026-01');
-  assert.equal(boundA.status,0,boundA.stderr);
   await runWeb(a,{ready:() => runWeb(b,{ready:async () => {
     for (const path of [b.session,'']) {
       const extra = {FINANCE_BUSINESS_SESSION:path};
@@ -259,7 +402,7 @@ test('未绑账的首次宿主查询与先行绑定均记住现库，恢复原�
   assert.deepEqual(ledger(b.file),originalB);
 });
 
-test('同一新工作区的两个宿主并发首次读库，只留一份完整绑定并能在恢复原件后接续', async t => {
+test('同一新工作区的两个宿主并发做首次建账预检，只登记一份账库身份', async t => {
   const site = await workspace(t,'并发读库');
   const period = '2026-04';
   await runWeb(site,{legacy:true,ready:web => createSet(web,'合成并发企业',period)});
@@ -269,18 +412,18 @@ test('同一新工作区的两个宿主并发首次读库，只留一份完整�
   const identity = join(directory,'identity.json');
   const before = readdirSync(meta).sort();
   assert.equal(existsSync(directory),false);
-  const left = startHost(site), right = startHost(site);
+  let left = startHost(site), right = startHost(site);
   try {
     await Promise.all([left.initialize(),right.initialize()]);
-    const reads = () => [
-      left.call('account_context',{accountSetId:1}),
-      right.call('finance_context_resolve',{accountSetId:1}),
+    const previews = () => [
+      left.call('legacy_book_import',previewInput(period)),
+      right.call('legacy_book_import',previewInput(period)),
     ];
     function confirm(reply) {
       assert.equal(reply.isError,false,reply.text);
-      assert.equal(reply.structured.projection.startPeriod,period);
+      assert.equal(reply.structured.applied,false,reply.text);
     }
-    const observed = await Promise.all(reads().map(async result => {
+    const observed = await Promise.all(previews().map(async result => {
       confirm(await result);
       return {inode:statSync(identity,{bigint:true}).ino, record:readFileSync(identity)};
     }));
@@ -289,15 +432,26 @@ test('同一新工作区的两个宿主并发首次读库，只留一份完整�
     assert.deepEqual(readdirSync(directory),['identity.json']);
     const {record,inode} = observed[0];
     assert.equal(JSON.parse(record).instanceId,expected.instance);
+    // 结束首次预检所用的可写连接。绑定后启动两个只读查询进程，在它们存活期间移走、恢复账库。
+    await Promise.all([left.close(),right.close()]);
+    const bound=bind(site,period);
+    assert.equal(bound.status,0,bound.stderr);
+    const boundFiles=readdirSync(meta).sort();
+    assert.ok(boundFiles.includes('business-session.json'));
+    left=startHost(site); right=startHost(site);
+    await Promise.all([left.initialize(),right.initialize()]);
+    const reads=()=>[left.call('account_context',{accountSetId:1}),right.call('finance_context_resolve',{accountSetId:1})];
+    const confirmPeriod=reply=>assert.equal(reply.structured?.projection?.startPeriod,period,reply.text);
+    for (const reply of await Promise.all(reads())) confirmPeriod(reply);
     const saved = join(site.root,'离线留存','workbench.db');
     moveLedger(site.file,saved);
     for (const reply of await Promise.all(reads())) rejected(reply);
     assert.equal(existsSync(site.file),false);
     moveLedger(saved,site.file);
-    for (const reply of await Promise.all(reads())) confirm(reply);
+    for (const reply of await Promise.all(reads())) confirmPeriod(reply);
     assert.deepEqual(readFileSync(identity),record);
     assert.equal(statSync(identity,{bigint:true}).ino,inode);
-    assert.deepEqual(readdirSync(meta).sort(), [...before,'database-binding'].sort());
+    assert.deepEqual(readdirSync(meta).sort(),boundFiles);
     assert.deepEqual(ledger(site.file),expected);
   } finally {
     await Promise.all([left.close(),right.close()]);

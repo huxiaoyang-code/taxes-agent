@@ -5,13 +5,14 @@ import { currentRequestMetadata, withRequestMetadata } from './local-audit-coord
 import { withRequestCommitFence } from './local-commit-fence.mjs';
 import { openExistingWorkspaceDatabase, withWorkbenchDatabase } from './workbench-database-handle.mjs';
 import { verifyWorkspaceDatabase } from './workspace-database-identity.mjs';
+import { assertBuiltinImportScope, canRunBuiltinImport, withBuiltinImportScope } from './finance-builtin-imports.mjs';
 
 const mismatch = () => Object.assign(new Error('finance_workbench_database_mismatch'), {code:'finance_workbench_database_mismatch'});
 
 // 一个 stdio 进程只服务其启动工作区。并发首调用共用开库结果，进程结束时释放句柄和回执。
 let loading;
 async function loadWriteDatabase(workspace, databasePath) {
-  const db = await openExistingWorkspaceDatabase(workspace, databasePath, false);
+  const db = await openExistingWorkspaceDatabase(workspace, databasePath, false, {openingTimeoutMs:1000});
   try {
     const accounting = await withWorkbenchDatabase(databasePath, db, () => import('./db.mjs'), {existingWrite:true});
     if (accounting.db !== db) {
@@ -32,7 +33,7 @@ export async function callBuiltinFinanceWrite(name, args, {workspace, databasePa
   if (process.env.WORKBENCH_DATABASE_MODE === 'readonly') {
     throw Object.assign(new Error('finance_target_readonly'), {code:'finance_target_readonly'});
   }
-  if (!expectedScope || Number(args.accountSetId) !== expectedScope.accountSetId) throw mismatch();
+  if (!canRunBuiltinImport(name) && (!expectedScope || Number(args.accountSetId) !== expectedScope.accountSetId)) throw mismatch();
   const operationId = Object.getOwnPropertyDescriptor(args, 'operationId')?.value;
   return withRequestMetadata({actor:'mcp', operationId, explicit:operationId !== undefined}, async () => {
     annotateFinanceCall({nativeOperationId:currentRequestMetadata().operationId});
@@ -42,11 +43,13 @@ export async function callBuiltinFinanceWrite(name, args, {workspace, databasePa
     if (selected.workspace !== workspace || selected.databasePath !== databasePath) throw mismatch();
     const {db, file} = selected;
     const verify = () => {
-      const actual = verifyWorkspaceDatabase(workspace, databasePath, db, {remember:false, expectedScope});
+      const actual = verifyWorkspaceDatabase(workspace, databasePath, db, {remember:false, expectedScope:expectedScope ?? null});
       if (file.dev !== actual.dev || file.ino !== actual.ino) throw mismatch();
+      assertBuiltinImportScope(db, name, args, expectedScope);
     };
     verify();
     // 保留原生校验、写锁、审计、重放和受限投影；发起宿主持有投影签发的原文引用。
-    return withRequestCommitFence(db, verify, () => callModelTool(name, args));
+    return withBuiltinImportScope(db, name, args, expectedScope, () =>
+      withRequestCommitFence(db, verify, () => callModelTool(name, args)));
   });
 }

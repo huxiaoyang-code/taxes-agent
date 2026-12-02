@@ -122,6 +122,8 @@ export async function callBuiltinWrite(name, args, options) {
       throw new BackendError(error.code, '实际账库与启动时的工作区绑定不符，请核对账库和账套。');
     }
     if (error.code === 'finance_target_readonly') throw new BackendError(error.code, '此宿主以只读模式启动。');
+    if (error.code === 'finance_memory_session_required') throw new BackendError(error.code, '请先绑定本机企业账套。');
+    if (error.code === 'finance_memory_session_conflict') throw new BackendError(error.code, '调用与当前企业账套不一致。');
     if (error.code === 'finance_target_unavailable' || [5,6].includes(error.errcode & 255)) {
       throw new BackendError('finance_target_unavailable', '账库暂时忙，请稍后重试。');
     }

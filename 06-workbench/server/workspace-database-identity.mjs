@@ -123,10 +123,10 @@ export function verifyWorkspaceDatabasePath(workspace, databasePath, options) {
   } finally { db.close(); }
 }
 
-export function openWithoutCreating(databasePath, readOnly) {
+export function openWithoutCreating(databasePath, readOnly, openingTimeoutMs = 0) {
   const url = pathToFileURL(databasePath);
   url.searchParams.set('mode', readOnly ? 'ro' : 'rw');
-  return new DatabaseSync(url.href, {readOnly});
+  return new DatabaseSync(url.href, {readOnly, timeout:openingTimeoutMs});
 }
 
 // 企业记忆等业务写入必须打开刚才核实的现库，即使文件在两次打开之间被移走也不能建库。

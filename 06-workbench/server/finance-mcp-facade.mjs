@@ -1,4 +1,6 @@
 // finance-mcp 调用工作台的唯一源码入口。信封校验可单独冷启动。
+import { canRunBuiltinImport } from './finance-builtin-imports.mjs';
+export { canRunBuiltinImport };
 export {
   TRANSPORT_VERSION, MODEL_ENVELOPE_VERSION, MODEL_ADAPTER_VERSION,
   OPERATION_CATEGORIES, ENVELOPE_SCOPES, ACCOUNT_SET_ID_SOURCES, CANONICAL_QUERY_NODES,
@@ -46,7 +48,7 @@ export function isBuiltinAccountWrite(name) {
 }
 
 export async function callBuiltinFinanceWrite(name, args, options) {
-  if (!isBuiltinAccountWrite(name)) throw Error('model_tool_unknown');
+  if (!isBuiltinAccountWrite(name) && !canRunBuiltinImport(name)) throw Error('model_tool_unknown');
   const { callBuiltinFinanceWrite } = await import('./finance-builtin-writes.mjs');
   return callBuiltinFinanceWrite(name, args, options);
 }

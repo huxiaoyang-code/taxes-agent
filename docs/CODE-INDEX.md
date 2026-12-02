@@ -1,5 +1,11 @@
 # 代码索引
 
+在 `06-workbench` 运行 `node --test test/finance-mcp-builtin-auxiliary-queries.test.mjs`，可对照工作台与宿主的核算对象、分录、余额及往来，核验原回执与最新查询各自的金额。[四项辅助查询专项](../06-workbench/test/finance-mcp-builtin-auxiliary-queries.test.mjs)
+
+宿主的科目、期初、资产、辅助核算写入经工作台门面调用原领域逻辑；凭证与期末操作复用同一连接与原审计回执。运行 `node --test test/finance-mcp-bound-writes.test.mjs test/finance-mcp-voucher-period-writes.test.mjs` 可核对旧工作台、内置宿主及重启后的记录。[基础资料写入](../06-workbench/test/finance-mcp-bound-writes.test.mjs) · [凭证与期末写入](../06-workbench/test/finance-mcp-voucher-period-writes.test.mjs)
+
+`node --test test/finance-mcp-import-owner.test.mjs test/workspace-database-lifecycle.test.mjs` 通过真实宿主和工作台验证建账、旧账导入与增量导入，覆盖企业归属、预检、冷启动和重复提交。[建账归属](../06-workbench/test/finance-mcp-import-owner.test.mjs) · [账库生命周期](../06-workbench/test/workspace-database-lifecycle.test.mjs)
+
 `finance-mcp-context-errors.test.mjs` 从真实宿主入口验证原始编号写法、请求长度、模型参数预算、令牌和绑定企业。模型在原始参数通过检查后使用宿主的绑定范围，工作台通过启动回执声明可核验的查询范围。[请求边界回归](../06-workbench/test/finance-mcp-context-errors.test.mjs) · [模型入口](../06-workbench/server/finance-model-entry.mjs) · [工作台启动回执](../06-workbench/server/workbench-endpoint-binding.mjs)
 
 宿主在启动时固定账库与企业账套，切换企业需开新进程。[宿主分派](../05-reconstruction/codex/mcp/finance-mcp/server.mjs)通过[内部门面](../06-workbench/server/finance-mcp-facade.mjs)执行九项[账簿与复核查询](../06-workbench/server/finance-builtin-queries.mjs)。[查询线程](../06-workbench/server/finance-builtin-query-worker.mjs)在同一事务内验证批次归属并读取领域结果。[双账库与双账套回归](../06-workbench/test/finance-mcp-bound-queries.test.mjs)核对新进程、离线查账、历史参数，以及旧配置和带令牌的连接遇到同号异库时的拒绝。

@@ -6,6 +6,7 @@ import { resolve, relative, isAbsolute, join, dirname } from 'node:path';
 import { resolveDirectFinanceTarget } from './direct-finance-target.mjs';
 import { openExistingBusinessDatabase } from './workspace-database-identity.mjs';
 import { plainRestorePath, restorePathKey } from './local-restore-control.mjs';
+import { assertImportArgumentsMatchOwner } from './finance-builtin-imports.mjs';
 import { validateSchemaValue } from './schema-validation.mjs';
 import { annotateFinanceCall, currentFinanceCall, financeAuditDirectory, withFinanceCall } from './finance-call-chain.mjs';
 import { PROJECTION_NUMBER_LIMIT } from './finance-output-policy.mjs';
@@ -47,7 +48,7 @@ function sameSessionDatabase(recordedPath, dbPath) {
  } catch { return false; }
 }
 export function resolveBusinessMemoryTarget(target,options={}){
- const opts=configured(options),binding=resolveDirectFinanceTarget(target,opts.dbPath),sessionPath=opts.sessionPath??process.env.FINANCE_BUSINESS_SESSION;
+ const opts=configured(options),binding=resolveDirectFinanceTarget(target,opts.dbPath,{busyTimeoutMs:opts.busyTimeoutMs}),sessionPath=opts.sessionPath??process.env.FINANCE_BUSINESS_SESSION;
  // 生成器可先生成未绑定工作区；一旦存在绑定，记忆不能在同一上下文中切企业或期间。
  if(sessionPath&&existsSync(sessionPath)){
   let session;try{session=JSON.parse(safeBytes(sessionPath,64*1024));}catch{fail('finance_memory_session_invalid');}
@@ -84,6 +85,8 @@ export function assertBusinessSessionToolTarget(name,args,options={}){
   return;
  }
  const expected=resolveBusinessMemoryTarget({accountSetId:session.scope?.accountSetId,period:session.scope?.period},{...options,dbPath:options.dbPath??process.env.FINANCE_DATABASE_PATH??session.databasePath,sessionPath}).scope;
+ // 建账与导入的企业身份位于嵌套参数中，预检和正式导入都沿用启动绑定。
+ assertImportArgumentsMatchOwner(name,args,expected);
  // 范围来自本进程绑定与实际账库，只核对已登记的业务参数。
  const scopes=[args?.target,args?.scope,args].filter(value=>value&&typeof value==='object');
  for(const scope of scopes){
