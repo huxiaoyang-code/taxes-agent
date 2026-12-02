@@ -34,7 +34,7 @@ const {
   resolveDirectFinanceTarget, nativeVoucherObservation,
   PLUGIN_SKILL_FILES, MOVED_SKILL_REFERENCES,
   assertBusinessSessionToolTarget, readBusinessSessionFile, resolveBusinessSessionBinding, prepareBusinessMemory,
-  needsBoundQuery, boundAccountDirectory, MODEL_TOOL_INVENTORY, retainDirectMethodProjection,
+  needsBoundQuery, boundAccountDirectory, MODEL_TOOL_INVENTORY, resolveContextAccountSelection, retainDirectMethodProjection,
 } = await loadFinanceMcpService();
 
 // 已生成的工作区仍可显式断言 direct。旧配置留在独立仓库。
@@ -124,13 +124,6 @@ function queryDatabaseFile(path) {
 const startupDatabaseFile = startupSession && queryDatabaseFile(startupSession.databasePath);
 const contextQueries = new Set(MODEL_TOOL_INVENTORY.context);
 const accountQueries = new Set([...contextQueries, ...MODEL_TOOL_INVENTORY.projected]);
-
-// 上下文查询同时支持两种历史字段名；空值沿用目录语义，冲突的别名仍由原适配器拒绝。
-function contextAccountId(args) {
-  for (const value of [args.accountSetId, args.account_set_id]) {
-    if (value !== undefined && value !== null && value !== '') return typeof value === 'string' ? Number(value) : value;
-  }
-}
 
 async function assertQueryDatabase(name, args) {
   if (!startupSession) {
@@ -292,7 +285,8 @@ async function preflightTool(name,args={}) {
   const allowHistoricalPeriod=!memoryScopeTools.has(name)&&!MODEL_WRITE_TOOL_NAMES.includes(name)&&(MODEL_PLAIN_TOOL_NAMES.includes(name)||spec.annotations?.readOnlyHint===true||(name==='finance_period_review'&&!args?.delivery));
   const restartMessage='工作区绑定已变更，请关闭宿主并以新账套重新启动。';
   if (sessionRestartRequired) throw new ToolCallError('finance_memory_session_restart_required', restartMessage);
-  const targetArgs = contextQueries.has(name) ? {...args, accountSetId:contextAccountId(args)} : args;
+  const selection = contextQueries.has(name) ? resolveContextAccountSelection(name,args) : undefined;
+  const targetArgs = selection ? {...args,accountSetId:selection.accountSetId} : args;
   try{assertBusinessSessionToolTarget(name,targetArgs,{allowHistoricalPeriod,startupSession});}
   catch(error){
     if(error.code==='finance_memory_session_required')throw new ToolCallError(error.code,'请先绑定企业账套，再启动宿主查账。');
@@ -307,7 +301,7 @@ async function preflightTool(name,args={}) {
     throw new ToolCallError(/^finance_memory_[a-z0-9_]+$/.test(error?.code)?error.code:'finance_memory_session_invalid','finance_memory_session_invalid');
   }
   if (accountQueries.has(name)) await assertQueryDatabase(name,args);
-  return spec;
+  return {spec, selection};
 }
 // 资料工具可以在首次建账前使用；会读取或向计算脚本提供实际账库的入口须核对同一现场。
 function usesWorkspaceDatabase(name, args) {
@@ -321,8 +315,9 @@ function usesWorkspaceDatabase(name, args) {
 }
 
 async function callTool(name, args = {}, executionOptions={}) {
-  const spec=await preflightTool(name,args);
-  const contextTool = contextQueries.has(name);
+  const {spec, selection}=await preflightTool(name,args);
+  if (selection?.failure) return selection.failure;
+  const contextTool = selection !== undefined;
   const accountQuery = accountQueries.has(name);
   const builtinRead = builtinModelBackend && (contextTool || isBuiltinLedgerQuery(name));
   const financialTool = name !== 'finance_query_catalog' && !name.startsWith('skills_');
@@ -382,7 +377,7 @@ async function callTool(name, args = {}, executionOptions={}) {
   }
   // ---- legacy_book_import：本机路径读盘 + 默认预检 ----
   const payload = { ...args };
-  const boundDirectory = contextTool && contextAccountId(args) === undefined;
+  const boundDirectory = contextTool && selection.accountSetId === undefined;
   if (accountQuery) {
     // 所有账务查询均使用进程启动时的身份，包括旧配置和带令牌的 HTTP 路径。
     if (executionOptions.expectedScope && ['accountSetId','enterpriseKey','databaseInstanceId'].some(

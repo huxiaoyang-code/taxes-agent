@@ -14,6 +14,7 @@ import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { McpStdioClient } from './mcp-stdio-client.mjs';
+import { boundQueryHost } from '../../../../06-workbench/test/helpers/bound-query-host.mjs';
 import { TOOLS, validateArgs } from './tools.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -42,7 +43,7 @@ const payloadJan = () => ({
 /** 启动隔离后端（临时目录 + PORT=0），返回 MCP 客户端与本机 HTTP 基址。 */
 async function withBackend(run) {
   const directory = mkdtempSync(join(tmpdir(), 'import-incremental-mcp-'));
-  let child, client, stopped;
+  let child, client, stopped, bound;
   try {
     child = spawn(process.execPath, [serverPath], {
       env: { ...process.env, WORKBENCH_DATA_DIR: directory, PORT: '0', HOST: '127.0.0.1' },
@@ -66,8 +67,10 @@ async function withBackend(run) {
       env: { FINANCE_API_BASE: base }, cwd: here,
     }).start();
     await client.initialize('import-incremental-synthetic-test');
-    await run(client, base);
+    bound = boundQueryHost(directory,base);
+    await run(client, base, bound);
   } finally {
+    await bound?.close();
     if (client) await client.close();
     if (child && child.exitCode === null && child.signalCode === null) child.kill();
     if (stopped) await stopped;
@@ -135,7 +138,7 @@ test('增量导入工具已公布严格 schema（绝不由 MCP 本地伪造执�
 });
 
 test('MCP 预检默认只读，正式导入后同批重试幂等', async () => {
-  await withBackend(async (client, base) => {
+  await withBackend(async (client, base, bound) => {
     const listed = await client.rpc('tools/list');
     for (const name of ['book_import_incremental', 'book_import_batch']) {
       assert.ok(listed.result.tools.some((t) => t.name === name), name);
@@ -162,6 +165,7 @@ test('MCP 预检默认只读，正式导入后同批重试幂等', async () => {
     assert.equal(applied.projection.accountSetCreated, true);
     assert.equal(applied.projection.vouchersCreated, 1);
     const setId = applied.accountSetId;
+    const reader = await bound.open(setId,'2026-02');
     assert.ok(setId > 0);
 
     const retry = await ok(client, 'book_import_incremental', {
@@ -172,7 +176,7 @@ test('MCP 预检默认只读，正式导入后同批重试幂等', async () => {
     assert.equal(retry.appliedReason, 'idempotent_replay');
     assert.equal(retry.projection.vouchersCreated, 0);
 
-    const batch = await ok(client, 'book_import_batch', { batchId: 'MCP-2026-01' });
+    const batch = await ok(reader, 'book_import_batch', { batchId: 'MCP-2026-01' });
     assert.equal(batch.projection.batchStatus, 'completed');
     assert.equal(batch.accountSetId, setId);
     assert.equal(batch.projection.voucherCount, 1);
@@ -183,7 +187,7 @@ test('MCP 预检默认只读，正式导入后同批重试幂等', async () => {
       '新建批次首调 applied 与批次查询的逐张 DTO 必须一致');
 
     // 报表侧复核：借贷平衡且金额落在手算值上（1002 期初 20000，本期无变动）。
-    const report = await ok(client, 'finance_query', {
+    const report = await ok(reader, 'finance_query', {
       nodeId: 'report.trial_balance', accountSetId: setId, period: '2026-01',
     });
     assert.equal(report.projection.period, '2026-01');
@@ -196,11 +200,12 @@ test('MCP 预检默认只读，正式导入后同批重试幂等', async () => {
 });
 
 test('MCP 追加到已有账套 + 冲突以结构化错误返回（不静默覆盖）', async () => {
-  await withBackend(async (client, base) => {
+  await withBackend(async (client, base, bound) => {
     const created = await ok(client, 'book_import_incremental', {
       batchId: 'MCP-2026-01', source: SOURCE, payload: payloadJan(), dryRun: false,
     });
     const setId = created.accountSetId;
+    const reader = await bound.open(setId,'2026-02');
 
     const feb = {
       account_set: meta(),
@@ -255,16 +260,17 @@ test('MCP 追加到已有账套 + 冲突以结构化错误返回（不静默覆�
     assert.match(badRaw.text, /import_validation_failed/);
 
     // 未知批次查询明确报错
-    await fails(client, 'book_import_batch', { batchId: 'no-such-batch' }, 'batch_not_found');
+    await fails(reader, 'book_import_batch', { batchId: 'no-such-batch' }, 'batch_not_found');
   });
 });
 
 test('MCP 一企一账套：跨来源 create 引导到已有账套，反过账后回放不伪报完成', async () => {
-  await withBackend(async (client, base) => {
+  await withBackend(async (client, base, bound) => {
     const applied = await ok(client, 'book_import_incremental', {
       batchId: 'MCP-2026-01', source: SOURCE, payload: payloadJan(), dryRun: false,
     });
     const setId = applied.accountSetId;
+    const reader = await bound.open(setId,'2026-02');
     const appliedRaw = await localValue(base, applied, 'book_import_incremental');
     const vid = appliedRaw.sourceTrace[0].voucherId;
 
@@ -284,7 +290,7 @@ test('MCP 一企一账套：跨来源 create 引导到已有账套，反过账�
     await fails(client, 'book_import_incremental', replayArgs, 'import_conflict');
     const unpostedRaw = await rawAgent(base, 'book_import_incremental', replayArgs);
     assert.match(unpostedRaw.text, /source_voucher_voucher_unposted/);
-    const batch = await ok(client, 'book_import_batch', { batchId: 'MCP-2026-01' });
+    const batch = await ok(reader, 'book_import_batch', { batchId: 'MCP-2026-01' });
     assert.equal(batch.projection.batchStatus, 'completed');
     assert.equal(batch.projection.inconsistentTraceCount, 1);
     const batchRaw = await localValue(base, batch, 'book_import_batch');
@@ -299,9 +305,10 @@ test('MCP 一企一账套：跨来源 create 引导到已有账套，反过账�
 });
 
 test('MCP 空账套首次追加期初：同批重试幂等回放（不误报期初覆盖）', async () => {
-  await withBackend(async (client, base) => {
+  await withBackend(async (client, base, bound) => {
     const set = await ok(client, 'account_set_create', { enterprise: { enterpriseKey: '91350000MCPEMPTY1X' }, name: 'MCP 填空公司', start_period: '2026-01' });
     const setId = set.accountSetId;
+    const reader = await bound.open(setId,'2026-02');
     const source = { system: 'local-book', enterpriseKey: '91350000MCPEMPTY1X', enterpriseName: 'MCP 填空公司' };
     const payload = {
       account_set: meta({ name: 'MCP 填空公司' }),
@@ -321,7 +328,7 @@ test('MCP 空账套首次追加期初：同批重试幂等回放（不误报期�
     assert.equal(retry.projection.openingBalancesApplied, 0);
     assert.equal(retry.projection.vouchersCreated, 0);
 
-    const batch = await ok(client, 'book_import_batch', { batchId: 'MCP-EMPTY-2026-01' });
+    const batch = await ok(reader, 'book_import_batch', { batchId: 'MCP-EMPTY-2026-01' });
     assert.equal(batch.projection.batchStatus, 'completed');
     assert.equal(batch.accountSetId, setId);
 
@@ -338,11 +345,12 @@ test('MCP 空账套首次追加期初：同批重试幂等回放（不误报期�
 });
 
 test('MCP 跨批去重保留逐张追踪：去重批次 book_import_batch 不是空', async () => {
-  await withBackend(async (client, base) => {
+  await withBackend(async (client, base, bound) => {
     const created = await ok(client, 'book_import_incremental', {
       batchId: 'MCP-2026-01', source: SOURCE, payload: payloadJan(), dryRun: false,
     });
     const setId = created.accountSetId;
+    const reader = await bound.open(setId,'2026-02');
     const createdRaw = await localValue(base, created, 'book_import_incremental');
     const v1VoucherId = createdRaw.sourceTrace[0].voucherId;
 
@@ -356,7 +364,7 @@ test('MCP 跨批去重保留逐张追踪：去重批次 book_import_batch 不是
     assert.equal(dedupe.projection.vouchersCreated, 0);
     assert.equal(dedupe.projection.vouchersDeduplicated, 1);
 
-    const batch = await ok(client, 'book_import_batch', { batchId: 'MCP-2026-01-again' });
+    const batch = await ok(reader, 'book_import_batch', { batchId: 'MCP-2026-01-again' });
     assert.equal(batch.projection.voucherCount, 1, '去重批次必须保留逐张来源凭证追踪');
     const batchRaw = await localValue(base, batch, 'book_import_batch');
     assert.equal(batchRaw.sourceTrace[0].sourceVoucherId, 'MCP-SRC-0001');
@@ -374,7 +382,7 @@ test('MCP 跨批去重保留逐张追踪：去重批次 book_import_batch 不是
 });
 
 test('MCP 旧 legacy_book_import 入口行为不变（默认预检）', async () => {
-  await withBackend(async (client, base) => {
+  await withBackend(async (client, base, bound) => {
     const payload = {
       account_set: meta({ name: 'MCP 旧接口公司' }),
       opening_balances: [{ code: '1002', debit: 100, credit: 0 }, { code: '3001', debit: 0, credit: 100 }],
@@ -387,9 +395,10 @@ test('MCP 旧 legacy_book_import 入口行为不变（默认预检）', async ()
     const formal = await ok(client, 'legacy_book_import', { enterprise: identityFixture(), payload, dryRun: false });
     assert.equal(formal.projection.dryRun, false);
     assert.ok(formal.accountSetId > 0);
+    const reader = await bound.open(formal.accountSetId,'2026-01');
     const formalRaw = await localValue(base, formal, 'legacy_book_import');
     assert.equal(formalRaw.created.name, 'MCP 旧接口公司');
     // 旧入口不产生增量导入的身份 / 批次记录，因此批次查询明确报「不存在」。
-    await fails(client, 'book_import_batch', { batchId: 'legacy-none' }, 'batch_not_found');
+    await fails(reader, 'book_import_batch', { batchId: 'legacy-none' }, 'batch_not_found');
   });
 });

@@ -80,6 +80,13 @@ test('宿主限定单一账套，换企业在新进程查询同一份账库', as
       assert.equal((await call(client,name,{account_set_id:other.id})).structured.error,'finance_memory_session_conflict');
       const conflict = await call(client,name,{accountSetId:own.id,account_set_id:other.id});
       assert.equal(conflict.structured.error.code,'account_set_id_conflict');
+      const reversed = await call(client,name,{accountSetId:other.id,account_set_id:own.id});
+      assert.deepEqual(reversed.structured,conflict.structured);
+      for (const invalid of [{accountSetId:'missing'}, {account_set_id:'missing'}]) {
+        const reply = await call(client,name,invalid);
+        assert.equal(reply.isError,true,reply.text);
+        assert.equal(reply.structured.error.code,'account_set_id_invalid');
+      }
       assert.equal((await call(client,name,{accountSetId:other.id})).structured.error,'finance_memory_session_conflict');
     }
     const ownLedger = await call(client,'ledger_query',{accountSetId:own.id,period,code:'1002'});
@@ -213,7 +220,7 @@ test('宿主的总账查询在内置、历史和带令牌入口均限于绑定�
               }
             } else {
               assert.equal(reply.isError,true,reply.text);
-              assert.equal(reply.structured.error,scenario==='unbound'?'finance_memory_session_required':'finance_workbench_database_mismatch');
+              assert.equal(reply.structured.error,scenario==='unbound'?'finance_memory_session_required':'backend_http_error');
               assert.equal(reply.structured.projection,undefined);
               assert.equal(reply.structured.localRef,undefined);
               assert.deepEqual(requests,[]);

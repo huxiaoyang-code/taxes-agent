@@ -25,6 +25,7 @@ import { fileURLToPath } from "node:url";
 import { createServer } from "node:net";
 import assert from "node:assert/strict";
 import { McpStdioClient } from "./mcp-stdio-client.mjs";
+import { boundQueryHost } from '../../../../06-workbench/test/helpers/bound-query-host.mjs';
 import { TOOLS } from "./tools.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -35,6 +36,7 @@ const SENSITIVE = "契约测试公司";
 const dataDir = mkdtempSync(join(tmpdir(), "mcp-contract-"));
 let backend = null;
 let client = null;
+let bound, importedHost, reader;
 let BASE = "";
 
 function freePort() {
@@ -103,6 +105,8 @@ try {
   const PORT = await freePort();
   const DEAD_PORT = await freePort();
   BASE = `http://127.0.0.1:${PORT}`;
+  bound = boundQueryHost(dataDir,BASE);
+  importedHost = boundQueryHost(dataDir,BASE);
 
   backend = spawn(process.execPath, [WORKBENCH], {
     stdio: ["ignore", "pipe", "pipe"],
@@ -180,6 +184,7 @@ try {
     assert.equal(r.data.applied, true);
     setId = r.data.accountSetId;
     assert.ok(setId > 0);
+    reader = await bound.open(setId,'2026-12');
     const raw = await localValue(r.data, "account_set_create");
     assert.equal(raw.name, SENSITIVE);
     assert.equal(raw.start_period, "2026-01");
@@ -192,7 +197,7 @@ try {
   });
 
   await test("account_list 返回科目计数摘要；本机引用可读回原科目", async () => {
-    const r = await client.call("account_list", { accountSetId: setId });
+    const r = await reader.call("account_list", { accountSetId: setId });
     assert.equal(r.isError, false, r.text);
     assert.ok(r.data.projection.accountCount >= 55, `科目数 ${r.data.projection.accountCount}`);
     const raw = await localValue(r.data, "account_list");
@@ -220,7 +225,7 @@ try {
     });
     assert.equal(w.isError, false, w.text);
     assert.equal(w.data.projection.itemCount, 3);
-    const r = await client.call("opening_balance_get", { accountSetId: setId });
+    const r = await reader.call("opening_balance_get", { accountSetId: setId });
     assert.equal(r.isError, false, r.text);
     assert.equal(r.data.projection.itemCount, 3);
     assert.equal(r.data.projection.totalDebit, 160000);
@@ -242,7 +247,7 @@ try {
   });
 
   await test("period_list 列出启用期间（本机原值核对）", async () => {
-    const r = await client.call("period_list", { accountSetId: setId });
+    const r = await reader.call("period_list", { accountSetId: setId });
     assert.equal(r.isError, false, r.text);
     assert.equal(r.data.projection.openPeriodCount, 1);
     const raw = await localValue(r.data, "period_list");
@@ -256,11 +261,11 @@ try {
   ];
 
   await test("voucher_check 校验借贷平衡", async () => {
-    const r = await client.call("voucher_check", { accountSetId: setId, entries });
+    const r = await reader.call("voucher_check", { accountSetId: setId, entries });
     assert.equal(r.isError, false, r.text);
     assert.equal(r.data.projection.checkOk, true);
     assert.equal(r.data.projection.balanced, true);
-    const bad = await client.call("voucher_check", {
+    const bad = await reader.call("voucher_check", {
       accountSetId: setId,
       entries: [{ code: "1001", debit: 100, credit: 0 }, { code: "1002", debit: 0, credit: 90 }],
     });
@@ -294,7 +299,7 @@ try {
   });
 
   await test("finance_query 已过账凭证列表（摘要 + 本机原值）", async () => {
-    const r = await client.call("finance_query", {
+    const r = await reader.call("finance_query", {
       nodeId: "voucher.generated.list", accountSetId: setId, period: "2026-01",
     });
     assert.equal(r.isError, false, r.text);
@@ -306,7 +311,7 @@ try {
   });
 
   await test("ledger_query 科目明细账（摘要 + 本机原值）", async () => {
-    const r = await client.call("ledger_query", { accountSetId: setId, code: "1122", period: "2026-01" });
+    const r = await reader.call("ledger_query", { accountSetId: setId, code: "1122", period: "2026-01" });
     assert.equal(r.isError, false, r.text);
     assert.equal(r.data.projection.itemCount, 1);
     assert.equal(r.data.projection.closingBalance, 11300);
@@ -315,7 +320,7 @@ try {
   });
 
   await test("本地扩展查询能力经 finance_query 可用（origin=local）", async () => {
-    const tb = await client.call("finance_query", {
+    const tb = await reader.call("finance_query", {
       nodeId: "report.trial_balance", accountSetId: setId, period: "2026-01",
     });
     assert.equal(tb.isError, false, tb.text);
@@ -323,7 +328,7 @@ try {
     const rawTb = await localValue(tb.data, "report.trial_balance");
     assert.ok(rawTb.totals);
 
-    const gl = await client.call("finance_query", {
+    const gl = await reader.call("finance_query", {
       nodeId: "ledger.general", accountSetId: setId, period: "2026-01", params: { code: "1122" },
     });
     assert.equal(gl.isError, false, gl.text);
@@ -331,7 +336,7 @@ try {
     const rawGl = await localValue(gl.data, "ledger.general");
     assert.equal(rawGl.items[0].balance, 11300);
 
-    const noCode = await client.call("finance_query", {
+    const noCode = await reader.call("finance_query", {
       nodeId: "ledger.general", accountSetId: setId, period: "2026-01",
     });
     assert.equal(noCode.isError, true);
@@ -375,7 +380,7 @@ try {
   });
 
   await test("asset_list 列出资产卡片（摘要 + 本机原值）", async () => {
-    const r = await client.call("asset_list", { accountSetId: setId });
+    const r = await reader.call("asset_list", { accountSetId: setId });
     assert.equal(r.isError, false, r.text);
     assert.equal(r.data.projection.cardCount, 1);
     assert.equal(r.data.projection.totalOriginalCost, 60000);
@@ -405,7 +410,7 @@ try {
   });
 
   await test("结转后利润表净利润 = 9050", async () => {
-    const r = await client.call("finance_query", {
+    const r = await reader.call("finance_query", {
       nodeId: "report.income_statement", accountSetId: setId, period: "2026-01",
     });
     assert.equal(r.isError, false, r.text);
@@ -433,26 +438,26 @@ try {
   });
 
   await test("finance_query 缺 accountSetId → invalid_arguments（MCP schema）", async () => {
-    const r = await client.call("finance_query", { nodeId: "report.income_statement", period: "2026-01" });
+    const r = await reader.call("finance_query", { nodeId: "report.income_statement", period: "2026-01" });
     assert.equal(r.isError, true);
     assert.equal(r.data.error, "invalid_arguments");
   });
 
   await test("finance_query 缺 period → period_required", async () => {
-    const r = await client.call("finance_query", { nodeId: "report.income_statement", accountSetId: setId });
+    const r = await reader.call("finance_query", { nodeId: "report.income_statement", accountSetId: setId });
     assert.equal(r.isError, true);
     assert.equal(r.data.error.code, "period_required");
   });
 
   await test("finance_query 未知 nodeId → model_node_unknown", async () => {
-    const r = await client.call("finance_query", { nodeId: "nope.nope", accountSetId: setId, period: "2026-01" });
+    const r = await reader.call("finance_query", { nodeId: "nope.nope", accountSetId: setId, period: "2026-01" });
     assert.equal(r.isError, true);
     assert.equal(r.data.error.code, "model_node_unknown");
   });
 
   await test("finance_query 原站未实现查询 → model_node_not_implemented", async () => {
     for (const nodeId of ["enterprise_account.bank", "invoice.detail", "fund.unbooked.list"]) {
-      const r = await client.call("finance_query", { nodeId, accountSetId: setId, period: "2026-01" });
+      const r = await reader.call("finance_query", { nodeId, accountSetId: setId, period: "2026-01" });
       assert.equal(r.isError, true, `${nodeId} 应失败`);
       assert.equal(r.data.error.code, "model_node_not_implemented", `${nodeId} 错误码`);
     }
@@ -482,7 +487,7 @@ try {
       assert.equal(r.data?.error, "unknown_tool", `${name} 应 unknown_tool`);
     }
     for (const nodeId of ["constructor", "toString", "__proto__"]) {
-      const r = await client.call("finance_query", { nodeId, accountSetId: setId, period: "2026-01" });
+      const r = await reader.call("finance_query", { nodeId, accountSetId: setId, period: "2026-01" });
       assert.equal(r.isError, true, `nodeId=${nodeId} 应 isError`);
       assert.equal(r.data?.error?.code, "model_node_unknown", `nodeId=${nodeId} 应 model_node_unknown`);
     }
@@ -490,22 +495,27 @@ try {
 
   await test("非法月份 2026-13 / 2026-00 被拒绝（固定码）", async () => {
     for (const period of ["2026-13", "2026-00"]) {
-      const q = await client.call("finance_query", { nodeId: "report.income_statement", accountSetId: setId, period });
+      const q = await reader.call("finance_query", { nodeId: "report.income_statement", accountSetId: setId, period });
       assert.equal(q.isError, true, `finance_query period=${period} 应失败`);
-      assert.equal(q.data?.error?.code, "period_invalid", `finance_query period=${period} 错误码`);
+      assert.equal(q.structured.error,'finance_memory_session_conflict');
+      const web = await httpJson(BASE,'POST','/agent/model-tools/finance_query',{nodeId:'report.income_statement',accountSetId:setId,period});
+      assert.equal(web.data.error.code,'period_invalid');
 
       const c = await client.call("account_set_create", { enterprise: identityFixture(), name: `坏月份${period}`, start_period: period });
       assert.equal(c.isError, true, `account_set_create start_period=${period} 应失败`);
       assert.equal(c.data?.error?.code, "start_period_invalid", `account_set_create start_period=${period} 错误码`);
     }
-    const ok = await client.call("finance_query", { nodeId: "report.income_statement", accountSetId: setId, period: "2026-12" });
+    const ok = await reader.call("finance_query", { nodeId: "report.income_statement", accountSetId: setId, period: "2026-12" });
     assert.equal(ok.isError, false, ok.text);
   });
 
   await test("未知账套 → account_set_not_found", async () => {
-    const r = await client.call("account_list", { accountSetId: 999999 });
+    const r = await reader.call("account_list", { accountSetId: 999999 });
     assert.equal(r.isError, true);
-    assert.equal(r.data.error.code, "account_set_not_found");
+    assert.equal(r.structured.error,'finance_memory_session_conflict');
+    assert.equal(r.structured.projection,undefined);
+    const web = await httpJson(BASE,'POST','/agent/model-tools/account_list',{accountSetId:999999});
+    assert.equal(web.data.error.code,'account_set_not_found');
   });
 
   await test("非 direct 工具在进入后端前结构化拒绝", async () => {
@@ -519,12 +529,12 @@ try {
   });
 
   await test("account_context 不保存当前账套且不做写操作", async () => {
-    const r = await client.call("account_context", { accountSetId: setId });
+    const r = await reader.call("account_context", { accountSetId: setId });
     assert.equal(r.isError, false, r.text);
     assert.equal(r.data.scope, "account_set");
     assert.equal(r.data.projection.accountSetId, setId);
     assert.equal(r.data.projection.persisted, false);
-    const global = await client.call("account_context", {});
+    const global = await reader.call("account_context", {});
     assert.equal(global.data.scope, "global");
     assert.equal(global.data.accountSetId, null);
     assert.equal(global.data.projection.accountSetId, undefined);
@@ -583,7 +593,8 @@ try {
   await test("导入后报表勾稽（资产负债表平衡）", async () => {
     const imp = await client.call("legacy_book_import", { enterprise: identityFixture(), texts: CSV, dryRun: false });
     const newId = imp.data.projection.createdAccountSetId;
-    const r = await client.call("finance_query", {
+    const imported = newId ? await importedHost.open(newId,'2026-01') : reader;
+    const r = await imported.call("finance_query", {
       nodeId: "report.balance_sheet", accountSetId: newId, period: "2026-01",
     });
     assert.equal(r.isError, false, r.text);
@@ -591,7 +602,7 @@ try {
   });
 
   await test("本机引用：伪造 channel / 跨账套 / 未知 ref 全部拒绝", async () => {
-    const envelope = (await client.call("account_list", { accountSetId: setId })).data;
+    const envelope = (await reader.call("account_list", { accountSetId: setId })).data;
     const body = { ref: envelope.localRef, accountSetId: setId, operation: envelope.operation };
     const forged = await httpJson(BASE, "POST", "/api/finance-output/read", { ...body, channel: { channelId: "localch_fake" } });
     assert.equal(forged.status, 400);
@@ -603,7 +614,7 @@ try {
   });
 
   await test("模型通道不回显企业名 / 科目名 / 凭证摘要", async () => {
-    const r = await client.call("finance_query", {
+    const r = await reader.call("finance_query", {
       nodeId: "voucher.detail", accountSetId: setId, params: { voucherId: v1 },
     });
     assert.equal(r.isError, false, r.text);
@@ -614,7 +625,7 @@ try {
 
   await test("后端不可达返回固定运输失败（不回显地址）", async () => {
     const dead = new McpStdioClient(join(here, "server.mjs"), {
-      env: { FINANCE_API_BASE: `http://127.0.0.1:${DEAD_PORT}` },
+      cwd:reader.cwd, env: { ...reader.env, FINANCE_API_BASE: `http://127.0.0.1:${DEAD_PORT}` },
       timeoutMs: 20000,
     }).start();
     try {
@@ -633,6 +644,8 @@ try {
   results.push([false, "测试初始化"]);
   console.error("契约测试初始化失败：", e.message);
 } finally {
+  await importedHost?.close();
+  await bound?.close();
   if (client) await client.close();
   if (backend && !backend.killed) {
     const done = new Promise((r) => backend.once("exit", r));

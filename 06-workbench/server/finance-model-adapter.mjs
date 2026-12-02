@@ -1188,4 +1188,18 @@ export async function callModelTool(name, args, options) {
   return createFinanceModelAdapter(options).callModelTool(name, args);
 }
 
+// 宿主预检复用模型入口的编号解析和错误信封；此时只检查两个字段，不读取账库。
+export function resolveContextAccountSelection(name, args) {
+  const { operation, category } = PLAIN_MODEL_TOOLS[name];
+  try {
+    const { accountSetId } = snapshotArguments({
+      accountSetId: prop(args, 'accountSetId'),
+      account_set_id: prop(args, 'account_set_id'),
+    });
+    return { accountSetId };
+  } catch (error) {
+    return { failure: failureFromError(error, { tool: name, operation, category }) };
+  }
+}
+
 export default createFinanceModelAdapter;

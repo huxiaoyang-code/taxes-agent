@@ -276,12 +276,22 @@ test('整期委托自动更正五张流水凭证，保留正常清算时差，�
     const shadow=await success(unbound,'account_set_create',{enterprise:{enterpriseKey:'SYNTH-CORRECTION'},
       name:'同号合成企业',start_period:'2026-01'});
     assert.equal(shadow.accountSetId,accountSetId);
-    await success(unbound,'ledger_query',{accountSetId,period,code:'1002'});
+    const query={accountSetId,period,code:'1002'};
+    const refused=await unbound.call('ledger_query',query);
+    assert.equal(refused.isError,true,refused.text);
+    assert.equal(refused.structured.error,'finance_memory_session_required');
+    assert.equal(refused.structured.projection,undefined);
+    const alternateHost=await open(workspace(root,'alternate-host',otherPath,source,remote.apiBase,shadow.accountSetId,false));
+    const balance=await success(alternateHost,'ledger_query',query);
+    assert.equal(balance.accountSetId,shadow.accountSetId);
+    assert.equal(balance.projection.closingBalance,0);
     const crossed=await open({...delegatedEnv,FINANCE_API_BASE:remote.apiBase});
     for(const [tool,args] of [['ledger_query',{code:'1002'}],['finance_query',{nodeId:'ledger.general',params:{code:'1002'}}],['finance_query',{nodeId:'report.trial_balance'}]]){
       const reply=await crossed.call(tool,{accountSetId,period,...args});
       assert.equal(reply.isError,true);
       assert.match(reply.text,/backend_http_error/);
+      assert.equal(reply.structured.projection,undefined);
+      assert.equal(reply.structured.localRef,undefined);
     }
   });
   await t.test('后续人工反过账后重放原更正保留原回执并返回当前草稿状态',async()=>{

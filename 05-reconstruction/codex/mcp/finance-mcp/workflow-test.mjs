@@ -23,6 +23,7 @@ import { join, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createServer } from "node:net";
 import assert from "node:assert/strict";
+import { boundQueryHost } from '../../../../06-workbench/test/helpers/bound-query-host.mjs';
 import { McpStdioClient } from "./mcp-stdio-client.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -94,6 +95,7 @@ const MAIN = {
 const dataDir = mkdtempSync(join(tmpdir(), "mcp-workflow-"));
 let backend = null;
 let client = null;
+let bound, reader;
 let BASE = "";
 
 function freePort() {
@@ -123,11 +125,17 @@ async function test(name, fn) {
 const eq = (actual, expected, msg) =>
   assert.equal(actual === 0 ? 0 : actual, expected === 0 ? 0 : expected, msg);
 
-async function okCall(name, args, label = name) {
-  const r = await client.call(name, args);
+async function okCall(name, args, label = name, caller = client) {
+  const r = await caller.call(name, args);
   assert.equal(r.isError, false, `${label} 失败：${r.text}`);
   assert.equal(r.data.ok, true, `${label} 应 ok=true`);
   return r.data;
+}
+const okRead = (name,args,label=name) => okCall(name,args,label,reader ?? client);
+async function accountCount() {
+  const res = await fetch(BASE+'/api/account-sets');
+  assert.equal(res.status,200);
+  return (await res.json()).length;
 }
 async function failCall(name, args, code, label = name) {
   const r = await client.call(name, args);
@@ -155,31 +163,31 @@ async function rawAgent(name, args) {
 }
 
 const trialProjection = async (setId, period) =>
-  (await okCall("finance_query", { nodeId: "report.trial_balance", accountSetId: setId, period })).projection;
+  (await okRead("finance_query", { nodeId: "report.trial_balance", accountSetId: setId, period })).projection;
 const trialRaw = async (setId, period) =>
-  localValue(await okCall("finance_query", { nodeId: "report.trial_balance", accountSetId: setId, period }), "trial_balance");
+  localValue(await okRead("finance_query", { nodeId: "report.trial_balance", accountSetId: setId, period }), "trial_balance");
 const balanceProjection = async (setId, period) =>
-  (await okCall("finance_query", { nodeId: "report.balance_sheet", accountSetId: setId, period })).projection;
+  (await okRead("finance_query", { nodeId: "report.balance_sheet", accountSetId: setId, period })).projection;
 const balanceRaw = async (setId, period) =>
-  localValue(await okCall("finance_query", { nodeId: "report.balance_sheet", accountSetId: setId, period }), "balance_sheet");
+  localValue(await okRead("finance_query", { nodeId: "report.balance_sheet", accountSetId: setId, period }), "balance_sheet");
 const incomeProjection = async (setId, period) =>
-  (await okCall("finance_query", { nodeId: "report.income_statement", accountSetId: setId, period })).projection;
+  (await okRead("finance_query", { nodeId: "report.income_statement", accountSetId: setId, period })).projection;
 const incomeRaw = async (setId, period) =>
-  localValue(await okCall("finance_query", { nodeId: "report.income_statement", accountSetId: setId, period }), "income_statement");
+  localValue(await okRead("finance_query", { nodeId: "report.income_statement", accountSetId: setId, period }), "income_statement");
 const cashFlowProjection = async (setId, period) =>
-  (await okCall("finance_query", { nodeId: "report.cash_flow_statement", accountSetId: setId, period })).projection;
+  (await okRead("finance_query", { nodeId: "report.cash_flow_statement", accountSetId: setId, period })).projection;
 const cashFlowRaw = async (setId, period) =>
-  localValue(await okCall("finance_query", { nodeId: "report.cash_flow_statement", accountSetId: setId, period }), "cash_flow");
+  localValue(await okRead("finance_query", { nodeId: "report.cash_flow_statement", accountSetId: setId, period }), "cash_flow");
 const bsLine = (bs, label) => [...bs.assets, ...bs.liabilities].find((l) => l.label === label).value;
 
 async function snapshot(setId, period) {
   const tb = await trialRaw(setId, period);
-  const bsEnvelope = await okCall("finance_query", { nodeId: "report.balance_sheet", accountSetId: setId, period });
+  const bsEnvelope = await okRead("finance_query", { nodeId: "report.balance_sheet", accountSetId: setId, period });
   const bs = await localValue(bsEnvelope, "snapshot balance sheet");
-  const posted = (await localValue(await okCall("finance_query", {
+  const posted = (await localValue(await okRead("finance_query", {
     nodeId: "voucher.generated.list", accountSetId: setId, period,
   }), "posted vouchers")).map((v) => `${v.id}:${v.status}:${v.total_debit}:${v.total_credit}`).sort();
-  const drafts = (await localValue(await okCall("finance_query", {
+  const drafts = (await localValue(await okRead("finance_query", {
     nodeId: "voucher.draft.summary", accountSetId: setId, period,
   }), "draft vouchers")).map((v) => `${v.id}:${v.status}`).sort();
   return {
@@ -196,6 +204,7 @@ try {
 
   const PORT = await freePort();
   BASE = `http://127.0.0.1:${PORT}`;
+  bound = boundQueryHost(dataDir,BASE);
 
   backend = spawn(process.execPath, [WORKBENCH], {
     stdio: ["ignore", "pipe", "pipe"],
@@ -220,7 +229,8 @@ try {
   let closedSnapshot = null;
 
   await test("导入：4 张示例 CSV 经 paths 预检不落库（默认 dryRun=true）", async () => {
-    const before = await okCall("account_context", {});
+    await failCall('account_context',{},'finance_memory_session_required');
+    const before = await accountCount();
     const r = await okCall("legacy_book_import", { enterprise: identityFixture(), paths: FIXTURE_PATHS });
     assert.equal(r.applied, false);
     assert.equal(r.appliedReason, "dry_run");
@@ -237,8 +247,8 @@ try {
     assert.equal(raw.data.validation.summary.accounts, FIX.accounts);
     assert.equal(raw.data.validation.summary.opening_balances, FIX.openingBalances);
     assert.equal(raw.data.validation.summary.vouchers, FIX.vouchers);
-    const after = await okCall("account_context", {});
-    assert.equal(after.projection.accountSetCount, before.projection.accountSetCount, "预检不得新增账套");
+    const after = await accountCount();
+    assert.equal(after, before, "预检不得新增账套");
   });
 
   await test("导入：显式 dryRun=false 才正式导入示例账套（setId 取真实结果）", async () => {
@@ -247,6 +257,7 @@ try {
     assert.equal(r.accountSetIdSource, "result");
     importedSetId = r.projection.createdAccountSetId;
     assert.ok(importedSetId > 0);
+    reader = await bound.open(importedSetId,FIX.startPeriod);
     const raw = await localValue(r, "legacy_book_import");
     assert.equal(raw.dryRun, false);
     assert.equal(raw.created.name, FIX.name);
@@ -282,6 +293,7 @@ try {
     });
     mainSetId = s.accountSetId;
     assert.ok(mainSetId > 0 && mainSetId !== importedSetId);
+    reader = await bound.open(mainSetId,'2026-02');
     await okCall("opening_balance_set", {
       accountSetId: mainSetId,
       items: [
@@ -289,7 +301,7 @@ try {
         { code: "3001", debit: 0, credit: MAIN.openingCapital },
       ],
     });
-    const g = await okCall("opening_balance_get", { accountSetId: mainSetId });
+    const g = await okRead("opening_balance_get", { accountSetId: mainSetId });
     eq(g.projection.totalDebit, MAIN.openingBank, "期初借方合计");
     const raw = await localValue(g, "opening_balance_get");
     eq(raw.items.find((o) => o.code === "1002").debit, MAIN.openingBank);
@@ -297,10 +309,10 @@ try {
   });
 
   await test("业务：上下文不持久保存账套，finance_query 缺 accountSetId 仍被拒", async () => {
-    const ctx = await okCall("account_context", { accountSetId: mainSetId });
+    const ctx = await okRead("account_context", { accountSetId: mainSetId });
     assert.equal(ctx.scope, "account_set");
     assert.equal(ctx.projection.persisted, false);
-    const global = await okCall("account_context", {});
+    const global = await okRead("account_context", {});
     assert.equal(global.scope, "global");
     assert.equal(global.accountSetId, null);
     await failCall("finance_query", { nodeId: "report.income_statement", period: "2026-01" },
@@ -313,7 +325,7 @@ try {
       { code: "5001", debit: 0, credit: MAIN.saleRevenue, summary: "销售商品" },
       { code: "2221", debit: 0, credit: MAIN.saleTax, summary: "销售商品" },
     ];
-    const chk = await okCall("voucher_check", { accountSetId: mainSetId, entries });
+    const chk = await okRead("voucher_check", { accountSetId: mainSetId, entries });
     assert.equal(chk.projection.checkOk, true);
     const draft = await okCall("voucher_create", {
       accountSetId: mainSetId, period: "2026-01", voucher_date: "2026-01-10", summary: "销售商品", entries,
@@ -331,7 +343,7 @@ try {
       { code: "5602", debit: MAIN.adminExpense, credit: 0, summary: "支付管理费" },
       { code: "1002", debit: 0, credit: MAIN.adminExpense, summary: "支付管理费" },
     ];
-    const chk = await okCall("voucher_check", { accountSetId: mainSetId, entries });
+    const chk = await okRead("voucher_check", { accountSetId: mainSetId, entries });
     assert.equal(chk.projection.checkOk, true);
     const draft = await okCall("voucher_create", {
       accountSetId: mainSetId, period: "2026-01", voucher_date: "2026-01-20", summary: "支付管理费", entries,
@@ -345,7 +357,7 @@ try {
       { code: "1601", debit: MAIN.assetCost, credit: 0, summary: "购入生产设备" },
       { code: "1002", debit: 0, credit: MAIN.assetCost, summary: "购入生产设备" },
     ];
-    const chk = await okCall("voucher_check", { accountSetId: mainSetId, entries });
+    const chk = await okRead("voucher_check", { accountSetId: mainSetId, entries });
     assert.equal(chk.projection.checkOk, true);
     const draft = await okCall("voucher_create", {
       accountSetId: mainSetId, period: "2026-01", voucher_date: "2026-01-25", summary: "购入生产设备", entries,
@@ -376,7 +388,7 @@ try {
     const tb = await trialRaw(mainSetId, "2026-01");
     const line1601 = tb.lines.find((l) => l.code === "1601");
     eq(line1601.closing_debit, MAIN.assetCost, "1601 账面原价");
-    const gl = await okCall("ledger_query", { accountSetId: mainSetId, code: "1601", period: "2026-01" });
+    const gl = await okRead("ledger_query", { accountSetId: mainSetId, code: "1601", period: "2026-01" });
     eq(gl.projection.itemCount, 1, "1601 只应有购入凭证一笔");
     const rawGl = await localValue(gl, "ledger_query");
     eq(rawGl.items[0].balance, MAIN.assetCost);
@@ -393,7 +405,7 @@ try {
     eq(raw.voucher.total_credit, MAIN.monthlyDepreciation);
     assert.equal(raw.runs.length, 1);
     eq(raw.runs[0].amount, MAIN.monthlyDepreciation);
-    const cards = await okCall("asset_list", { accountSetId: mainSetId });
+    const cards = await okRead("asset_list", { accountSetId: mainSetId });
     eq(cards.projection.cardCount, 1);
     eq(cards.projection.totalAccumulated, MAIN.monthlyDepreciation);
     const rawCards = await localValue(cards, "asset_list");
@@ -456,7 +468,7 @@ try {
   });
 
   await test("勾稽：资产卡原值/累计折旧与总账 1601/1602 一致（独立预期）", async () => {
-    const cards = await localValue(await okCall("asset_list", { accountSetId: mainSetId }), "asset_list");
+    const cards = await localValue(await okRead("asset_list", { accountSetId: mainSetId }), "asset_list");
     const tb = await trialRaw(mainSetId, "2026-01");
     eq(cards[0].original_cost, MAIN.assetCost, "卡片原值");
     eq(tb.lines.find((l) => l.code === "1601").closing_debit, MAIN.assetCost, "总账固定资产原价");
@@ -468,7 +480,7 @@ try {
     const r = await okCall("period_set_status", { accountSetId: mainSetId, period: "2026-01", status: "closed" });
     assert.equal(r.projection.status, "closed");
     assert.equal(r.applied, true);
-    const periods = await localValue(await okCall("period_list", { accountSetId: mainSetId }), "period_list");
+    const periods = await localValue(await okRead("period_list", { accountSetId: mainSetId }), "period_list");
     assert.equal(periods.items.find((p) => p.period === "2026-01").status, "closed");
     closedSnapshot = await snapshot(mainSetId, "2026-01");
   });
@@ -502,7 +514,7 @@ try {
   await test("新期间：登记并查询 2026-02 报表/试算，累计口径与 2026-01 一致", async () => {
     const r = await okCall("period_set_status", { accountSetId: mainSetId, period: "2026-02", status: "open" });
     assert.equal(r.projection.status, "open");
-    const periods = await localValue(await okCall("period_list", { accountSetId: mainSetId }), "period_list");
+    const periods = await localValue(await okRead("period_list", { accountSetId: mainSetId }), "period_list");
     assert.equal(periods.items.find((p) => p.period === "2026-02").status, "open");
     const tb2 = await trialRaw(mainSetId, "2026-02");
     assert.deepEqual(tb2.totals, closedSnapshot.tb, "2026-02 无发生，试算应与 2026-01 相同");
@@ -516,12 +528,12 @@ try {
   });
 
   await test("边界：再次以 paths 导入示例仍默认预检且不落库", async () => {
-    const before = await okCall("account_context", {});
+    const before = await accountCount();
     const r = await okCall("legacy_book_import", { enterprise: identityFixture(), paths: FIXTURE_PATHS });
     assert.equal(r.applied, false);
     assert.equal(r.projection.dryRun, true);
-    const after = await okCall("account_context", {});
-    assert.equal(after.projection.accountSetCount, before.projection.accountSetCount);
+    const after = await accountCount();
+    assert.equal(after, before);
   });
 
   await test("边界：旧发票/申报/exec 工具在 direct 返回 isError", async () => {
@@ -542,6 +554,7 @@ try {
   results.push([false, "测试初始化"]);
   console.error("闭环验收初始化失败：", e.message);
 } finally {
+  await bound?.close();
   if (client) await client.close();
   if (backend && !backend.killed) {
     const done = new Promise((r) => backend.once("exit", r));

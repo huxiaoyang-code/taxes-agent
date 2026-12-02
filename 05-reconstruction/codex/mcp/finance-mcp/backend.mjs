@@ -130,7 +130,8 @@ export async function callBackend(name, args, catalog, options={}) {
     let online;
     try { online = await checkWorkbenchBinding(API_BASE, options.queryDatabasePath); }
     catch (error) {
-      if (error.code === 'finance_workbench_database_mismatch') throw new BackendError(error.code,'工作台实际打开的账库与宿主绑定不符。');
+      // 兼容通道沿用工作台拒绝身份时的固定错误信封，错库请求在发送前截止。
+      if (error.code === 'finance_workbench_database_mismatch') throw modelFailure('backend_http_error', forWrite);
       throw new BackendError('finance_workbench_restart_required','无法确认工作台实际打开的账库，请从同一工作区重新启动。');
     }
     if (!online) throw modelFailure('backend_unreachable', forWrite);

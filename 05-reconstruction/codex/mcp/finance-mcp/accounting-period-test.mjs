@@ -14,6 +14,7 @@ import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { McpStdioClient } from './mcp-stdio-client.mjs';
+import { boundQueryHost } from '../../../../06-workbench/test/helpers/bound-query-host.mjs';
 import { TOOLS, validateArgs } from './tools.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -22,7 +23,7 @@ const serverPath = join(root, '06-workbench/server/server.mjs');
 
 async function withBackend(run) {
   const directory = mkdtempSync(join(tmpdir(), 'accounting-period-mcp-'));
-  let child, client, stopped;
+  let child, client, stopped, bound;
   try {
     child = spawn(process.execPath, [serverPath], {
       env: { ...process.env, WORKBENCH_DATA_DIR: directory, PORT: '0', HOST: '127.0.0.1' },
@@ -46,8 +47,10 @@ async function withBackend(run) {
       env: { FINANCE_API_BASE: base }, cwd: here,
     }).start();
     await client.initialize('accounting-period-synthetic-test');
-    await run(client, base);
+    bound = boundQueryHost(directory,base);
+    await run(client, base, bound);
   } finally {
+    await bound?.close();
     if (client) await client.close();
     if (child && child.exitCode === null && child.signalCode === null) child.kill();
     if (stopped) await stopped;
@@ -122,7 +125,7 @@ test('期末完整性工具与资产补项工具已公布严格 schema（不在 
 });
 
 test('MCP 两个月完整链：计提 → 结转 → 期末检查 → 封账；缺步骤与封账后写入口一致拒绝', async () => {
-  await withBackend(async (client, base) => {
+  await withBackend(async (client, base, bound) => {
     const listed = await client.rpc('tools/list');
     for (const name of ['period_end_check', 'asset_update']) {
       assert.ok(listed.result.tools.some((t) => t.name === name), name);
@@ -130,6 +133,7 @@ test('MCP 两个月完整链：计提 → 结转 → 期末检查 → 封账；�
 
     const set = await ok(client, 'account_set_create', { enterprise: identityFixture(), name: 'MCP 期末合成公司', start_period: '2026-01' });
     const setId = set.accountSetId;
+    const reader = await bound.open(setId,'2026-02');
     await ok(client, 'opening_balance_set', {
       accountSetId: setId,
       items: [{ code: '1002', debit: 100000, credit: 0 }, { code: '3001', debit: 0, credit: 100000 }],
@@ -148,7 +152,7 @@ test('MCP 两个月完整链：计提 → 结转 → 期末检查 → 封账；�
     const cardId = card.projection.assetId;
 
     // 缺计提：期末检查与封账入口都给出同一结论。
-    const beforeClose = await ok(client, 'period_end_check', { accountSetId: setId, period: '2026-01' });
+    const beforeClose = await ok(reader, 'period_end_check', { accountSetId: setId, period: '2026-01' });
     assert.equal(beforeClose.projection.ready, false);
     assert.ok(beforeClose.projection.blockingCodes.includes('depreciation_missing'), JSON.stringify(beforeClose.projection));
     const beforeCloseRaw = await localValue(base, beforeClose, 'period_end_check');
@@ -167,14 +171,14 @@ test('MCP 两个月完整链：计提 → 结转 → 期末检查 → 封账；�
       ],
     });
     // 缺损益结转：同样阻止封账，并指出具体步骤。
-    const missingCarry = await ok(client, 'period_end_check', { accountSetId: setId, period: '2026-01' });
+    const missingCarry = await ok(reader, 'period_end_check', { accountSetId: setId, period: '2026-01' });
     assert.ok(missingCarry.projection.blockingCodes.includes('profit_not_carried_forward'), JSON.stringify(missingCarry.projection));
     await fails(client, 'period_set_status', { accountSetId: setId, period: '2026-01', status: 'closed' },
       'period_end_check_failed');
 
     const carry = await ok(client, 'carry_forward_profit', { accountSetId: setId, period: '2026-01' });
     assert.equal(carry.projection.profit, 9050); // 手算：10000 − 950
-    const ready = await ok(client, 'period_end_check', { accountSetId: setId, period: '2026-01' });
+    const ready = await ok(reader, 'period_end_check', { accountSetId: setId, period: '2026-01' });
     assert.equal(ready.projection.ready, true, JSON.stringify(ready.projection.blockingCodes));
     const closed = await ok(client, 'period_set_status', { accountSetId: setId, period: '2026-01', status: 'closed' });
     assert.deepEqual(closed.projection, { period: '2026-01', status: 'closed' });
@@ -197,12 +201,12 @@ test('MCP 两个月完整链：计提 → 结转 → 期末检查 → 封账；�
       ],
     });
     assert.equal((await ok(client, 'carry_forward_profit', { accountSetId: setId, period: '2026-02' })).projection.profit, 19050);
-    const income = await ok(client, 'finance_query', {
+    const income = await ok(reader, 'finance_query', {
       nodeId: 'report.income_statement', accountSetId: setId, period: '2026-02',
     });
     assert.equal(income.projection.currentNetProfit, 19050);
     assert.equal(income.projection.ytdNetProfit, 28100); // 9050 + 19050
-    assert.equal((await ok(client, 'period_end_check', { accountSetId: setId, period: '2026-02' })).projection.ready, true);
+    assert.equal((await ok(reader, 'period_end_check', { accountSetId: setId, period: '2026-02' })).projection.ready, true);
     await ok(client, 'period_set_status', { accountSetId: setId, period: '2026-02', status: 'closed' });
 
     // 更晚期间已封账：不能重开前期。
@@ -243,9 +247,10 @@ test('MCP 两个月完整链：计提 → 结转 → 期末检查 → 封账；�
 });
 
 test('MCP 负例：未入账登记不得计提 / 封账；后期普通结转依赖前期累计（真实入口）', async () => {
-  await withBackend(async (client, base) => {
+  await withBackend(async (client, base, bound) => {
     // F4：未入账登记不是原值差异豁免。
     const f4 = await ok(client, 'account_set_create', { enterprise: identityFixture(), name: 'MCP F4 待补凭证公司', start_period: '2026-01' });
+    const reader = await bound.open(f4.accountSetId,'2026-01');
     await ok(client, 'opening_balance_set', { accountSetId: f4.accountSetId, items: [
       { code: '1002', debit: 1000, credit: 0 }, { code: '3001', debit: 0, credit: 1000 },
     ] });
@@ -254,7 +259,7 @@ test('MCP 负例：未入账登记不得计提 / 封账；后期普通结转依�
       residual_rate: 0, useful_life_months: 60, start_period: '2026-01', acquired_period: '2026-01',
       ledger_status: 'pending_purchase_voucher', ledger_note: '购入凭证待补',
     });
-    const f4check = await ok(client, 'period_end_check', { accountSetId: f4.accountSetId, period: '2026-01' });
+    const f4check = await ok(reader, 'period_end_check', { accountSetId: f4.accountSetId, period: '2026-01' });
     assert.ok(f4check.projection.blockingCodes.includes('asset_cost_mismatch'), JSON.stringify(f4check.projection));
     assert.ok(f4check.projection.blockingCodes.includes('asset_purchase_voucher_pending'));
     await fails(client, 'depreciation_run', { accountSetId: f4.accountSetId, period: '2026-01' }, 'asset_ledger_pending');
@@ -264,6 +269,7 @@ test('MCP 负例：未入账登记不得计提 / 封账；后期普通结转依�
     // F2：普通后期结转读取累计余额，因此前期反过账被明确拒绝并给撤销顺序。
     const f2 = await ok(client, 'account_set_create', { enterprise: identityFixture(), name: 'MCP F2 依赖公司', start_period: '2026-01' });
     const f2Id = f2.accountSetId;
+    await bound.close();
     await ok(client, 'opening_balance_set', { accountSetId: f2Id, items: [
       { code: '1002', debit: 1000, credit: 0 }, { code: '3001', debit: 0, credit: 1000 },
     ] });
@@ -289,10 +295,11 @@ test('MCP 负例：未入账登记不得计提 / 封账；后期普通结转依�
 });
 
 test('MCP 负例：旧折旧草稿重过账 / 亚分金额 / 大寿命（真实链路）', async () => {
-  await withBackend(async (client, base) => {
+  await withBackend(async (client, base, bound) => {
     // ---- P1：反过账后改寿命，旧草稿不得重过账，必须删除后重算 ----
     const set = await ok(client, 'account_set_create', { enterprise: identityFixture(), name: 'MCP P1 旧草稿公司', start_period: '2026-01' });
     const setId = set.accountSetId;
+    let reader = await bound.open(setId,'2026-02');
     await ok(client, 'opening_balance_set', { accountSetId: setId, items: [
       { code: '1601', debit: 100, credit: 0 }, { code: '3001', debit: 0, credit: 100 },
     ] });
@@ -311,7 +318,7 @@ test('MCP 负例：旧折旧草稿重过账 / 亚分金额 / 大寿命（真实�
     assert.equal((await localValue(base, relife, 'asset_update')).monthly, 20);
     await fails(client, 'voucher_post', { accountSetId: setId, voucherId: dep.projection.voucherId },
       'depreciation_run_stale');
-    const blocked = await ok(client, 'period_end_check', { accountSetId: setId, period: '2026-01' });
+    const blocked = await ok(reader, 'period_end_check', { accountSetId: setId, period: '2026-01' });
     assert.equal(blocked.projection.ready, false);
     assert.ok(blocked.projection.blockingCodes.includes('depreciation_draft_exists'), JSON.stringify(blocked.projection));
     await fails(client, 'period_set_status', { accountSetId: setId, period: '2026-01', status: 'closed' },
@@ -320,12 +327,13 @@ test('MCP 负例：旧折旧草稿重过账 / 亚分金额 / 大寿命（真实�
     await ok(client, 'voucher_delete', { accountSetId: setId, voucherId: dep.projection.voucherId });
     assert.equal((await ok(client, 'depreciation_run', { accountSetId: setId, period: '2026-01' })).projection.totalAmount, 20);
     await ok(client, 'carry_forward_profit', { accountSetId: setId, period: '2026-01' });
-    assert.equal((await ok(client, 'period_end_check', { accountSetId: setId, period: '2026-01' })).projection.ready, true);
+    assert.equal((await ok(reader, 'period_end_check', { accountSetId: setId, period: '2026-01' })).projection.ready, true);
     await ok(client, 'period_set_status', { accountSetId: setId, period: '2026-01', status: 'closed' });
 
     // ---- P2：亚分金额逐字段拒绝（模型固定码 + 本机原因）----
     const p2 = await ok(client, 'account_set_create', { enterprise: identityFixture(), name: 'MCP P2 亚分公司', start_period: '2026-01' });
     const p2Id = p2.accountSetId;
+    reader = await bound.open(p2Id,'2026-02');
     const subcentArgs = {
       accountSetId: p2Id, period: '2026-01', status: 'posted',
       entries: [{ code: '1002', debit: 1, credit: 0.001 }, { code: '1001', debit: 0.001, credit: 1 }],
@@ -334,7 +342,7 @@ test('MCP 负例：旧折旧草稿重过账 / 亚分金额 / 大寿命（真实�
     const subcentRaw = await rawAgent(base, 'voucher_create', subcentArgs);
     assert.equal(subcentRaw.status, 400);
     assert.match(subcentRaw.text, /不足一分/);
-    const check = await ok(client, 'voucher_check', {
+    const check = await ok(reader, 'voucher_check', {
       accountSetId: p2Id,
       entries: [{ code: '1002', debit: 1 }, { code: '1001', credit: 0.0049 }],
     });
@@ -355,13 +363,14 @@ test('MCP 负例：旧折旧草稿重过账 / 亚分金额 / 大寿命（真实�
     // ---- P4：大寿命在 MCP 参数层就被拦住；patch 路径由后端边界拒绝，且不留半张卡片 ----
     const p4 = await ok(client, 'account_set_create', { enterprise: identityFixture(), name: 'MCP P4 寿命边界公司', start_period: '2026-01' });
     const p4Id = p4.accountSetId;
+    reader = await bound.open(p4Id,'2026-02');
     const badLife = await client.call('asset_create', {
       accountSetId: p4Id, kind: 'fixed', name: '寿命非法设备', original_cost: 100, residual_rate: 0,
       useful_life_months: 4294967296, start_period: '2026-01', acquired_period: '2026-01',
     });
     assert.equal(badLife.isError, true);
     assert.equal(badLife.data.error, 'invalid_arguments');
-    assert.equal((await ok(client, 'asset_list', { accountSetId: p4Id })).projection.cardCount, 0, '非法寿命不得落库');
+    assert.equal((await ok(reader, 'asset_list', { accountSetId: p4Id })).projection.cardCount, 0, '非法寿命不得落库');
     const edge = await ok(client, 'asset_create', {
       accountSetId: p4Id, kind: 'fixed', name: '边界寿命设备', original_cost: 1200, residual_rate: 0,
       useful_life_months: 1200, start_period: '2026-01', acquired_period: '2026-01',
@@ -370,7 +379,7 @@ test('MCP 负例：旧折旧草稿重过账 / 亚分金额 / 大寿命（真实�
     await fails(client, 'asset_update', {
       accountSetId: p4Id, assetId: edge.projection.assetId, patch: { useful_life_months: 4294967296 },
     }, 'useful_life_months_out_of_range');
-    const listed = await ok(client, 'asset_list', { accountSetId: p4Id });
+    const listed = await ok(reader, 'asset_list', { accountSetId: p4Id });
     assert.equal(listed.projection.cardCount, 1);
     const listedRaw = await localValue(base, listed, 'asset_list');
     assert.equal(listedRaw[0].useful_life_months, 1200, '更新失败必须完整回滚');
@@ -378,9 +387,10 @@ test('MCP 负例：旧折旧草稿重过账 / 亚分金额 / 大寿命（真实�
 });
 
 test('MCP 负例：无资产 / 无损益标 not_applicable；缺省 period 与未知账套给出稳定错误', async () => {
-  await withBackend(async (client, base) => {
+  await withBackend(async (client, base, bound) => {
     const set = await ok(client, 'account_set_create', { enterprise: identityFixture(), name: 'MCP 空账套', start_period: '2026-01' });
-    const check = await ok(client, 'period_end_check', { accountSetId: set.accountSetId, period: '2026-01' });
+    const reader = await bound.open(set.accountSetId,'2026-01');
+    const check = await ok(reader, 'period_end_check', { accountSetId: set.accountSetId, period: '2026-01' });
     assert.equal(check.projection.ready, true);
     assert.equal(stepStatus(check, 'depreciation'), 'not_applicable');
     assert.equal(stepStatus(check, 'asset_reconciliation'), 'not_applicable');
@@ -389,9 +399,13 @@ test('MCP 负例：无资产 / 无损益标 not_applicable；缺省 period 与�
     const checkRaw = await localValue(base, check, 'period_end_check');
     assert.ok(checkRaw.steps.find((s) => s.id === 'depreciation').reason);
 
-    await fails(client, 'period_end_check', { accountSetId: set.accountSetId }, 'invalid_arguments');
-    await fails(client, 'period_end_check', { accountSetId: set.accountSetId, period: '2026-13' }, 'period_invalid');
-    await fails(client, 'period_end_check', { accountSetId: 999999, period: '2026-01' }, 'account_set_not_found');
+    await fails(reader, 'period_end_check', { accountSetId: set.accountSetId }, 'invalid_arguments');
+    for (const [args,webCode] of [[{accountSetId:set.accountSetId,period:'2026-13'},'period_invalid'],
+      [{accountSetId:999999,period:'2026-01'},'account_set_not_found']]) {
+      await fails(reader,'period_end_check',args,'finance_memory_session_conflict');
+      const res = await fetch(base+'/agent/model-tools/period_end_check',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(args)});
+      assert.equal((await res.json()).error.code,webCode);
+    }
     await fails(client, 'asset_update', { accountSetId: set.accountSetId }, 'invalid_arguments');
   });
 });
