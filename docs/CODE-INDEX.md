@@ -1,6 +1,6 @@
 # 代码索引
 
-已绑定宿主在启动时固定账套，切换企业需重启。[宿主分派](../05-reconstruction/codex/mcp/finance-mcp/server.mjs)通过[内部门面](../06-workbench/server/finance-mcp-facade.mjs)执行九项[账簿与复核查询](../06-workbench/server/finance-builtin-queries.mjs)。[查询线程](../06-workbench/server/finance-builtin-query-worker.mjs)在同一事务内验证批次归属并读取领域结果。[双账套回归](../06-workbench/test/finance-mcp-bound-queries.test.mjs)覆盖关闭旧进程、重新绑定和离线查询。
+宿主在启动时固定账库与企业账套，切换企业需开新进程。[宿主分派](../05-reconstruction/codex/mcp/finance-mcp/server.mjs)通过[内部门面](../06-workbench/server/finance-mcp-facade.mjs)执行九项[账簿与复核查询](../06-workbench/server/finance-builtin-queries.mjs)。[查询线程](../06-workbench/server/finance-builtin-query-worker.mjs)在同一事务内验证批次归属并读取领域结果。[双账库与双账套回归](../06-workbench/test/finance-mcp-bound-queries.test.mjs)核对新进程、离线查账、历史参数，以及旧配置和带令牌的连接遇到同号异库时的拒绝。
 
 [工作区账库身份](../06-workbench/server/workspace-database-identity.mjs)从原业务会话和首次登记的 `.finance/database-binding/identity.json` 核对实际 SQLite 连接。Web 和宿主并发首次采用同一库时，工作区只发布一份身份记录。[首次新建与接续说明](../05-reconstruction/codex/hosts/START-HERE.md)
 

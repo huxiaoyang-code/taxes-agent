@@ -12,7 +12,7 @@ MCP 通过工作台内部门面取得工具合同与业务分派。显式选择�
 
 内置工作区保存账库文件和工作台地址。工作台取得配置的监听端口后才打开账库，并登记实际打开的文件标识。浏览器从工作台的 HTTP 接口访问这份账库。宿主独立启动，按工作区配置核对地址和账库，发现进程地址指向另一工作台时直接拒绝业务调用。[工作台启动](../06-workbench/server/workbench-launch-binding.mjs) · [文件身份核对](../06-workbench/server/workbench-endpoint-binding.mjs)
 
-账套编号在一份 SQLite 文件内有效。未绑定时可以分页选择账套。绑定后，此宿主进程的目录及账务查询只返回选定企业的结果。切换企业时关闭当前宿主，以另一账套的工作区启动新进程和新会话。运行中的进程发现绑定变化即停止账务调用。[账套上下文](../06-workbench/server/finance-builtin-context.mjs) · [会话绑定](../05-reconstruction/codex/hosts/shared/business-session-binding.mjs)
+账套编号在一份 SQLite 文件内有效。宿主启动时绑定实际文件、库实例、企业和账套。未绑定的宿主可发现工具、整理账前资料，查账须先绑定并启动新进程。绑定后，账套目录仅列本企业，两种历史编号写法都可查询本企业的期间。旧配置和带令牌的模型查询先核对监听工作台登记的物理文件，再由收件工作台核对实例、企业和账套。切换企业时关闭当前宿主，在另一企业的工作区开新进程和新会话。[账套上下文](../06-workbench/server/finance-builtin-context.mjs) · [会话绑定](../05-reconstruction/codex/hosts/shared/business-session-binding.mjs)
 
 内置宿主通过工作台内部门面查询账簿、期间、资产和导入批次。每次查询在独立线程以只读快照执行业务，先核对实际账库、企业和账套，批次按库中保存的归属核对。线程结束即释放连接，原查询摘要及临时明细由宿主进程管理。Web 通过自己的入口查询同一账库，双方在下一次查询看到已经提交的变化。[宿主查询](../06-workbench/server/finance-builtin-queries.mjs) · [账库读取](../06-workbench/server/finance-builtin-query-worker.mjs)
 

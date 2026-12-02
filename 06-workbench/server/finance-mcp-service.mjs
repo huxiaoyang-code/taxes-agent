@@ -10,5 +10,5 @@ export { resolveDirectFinanceTarget, nativeVoucherObservation } from './direct-f
 export { PLUGIN_SKILL_FILES, MOVED_SKILL_REFERENCES } from './finance-skill-assets.mjs';
 export { assertBusinessSessionToolTarget, readBusinessSessionFile, resolveBusinessSessionBinding, prepareBusinessMemory, refreshBusinessMemoryAfterNativeWrite } from './business-memory.mjs';
 export { needsBoundQuery } from './query-view-contract.mjs';
-export { boundAccountDirectory } from './finance-model-adapter.mjs';
+export { boundAccountDirectory, MODEL_TOOL_INVENTORY } from './finance-model-adapter.mjs';
 export { retainDirectMethodProjection } from './finance-direct-method-result.mjs';

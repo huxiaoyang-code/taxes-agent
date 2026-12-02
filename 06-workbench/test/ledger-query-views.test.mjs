@@ -31,7 +31,7 @@ test('真实只读账套按稳定凭证与科目索引逐笔核账，拒绝串�
   const {child,apiBase} = await startBackend(f);
   t.after(()=>child.kill());
   async function connect(scope) {
-    const session = scope && join(f.root,'session-'+scope.accountSetId+'.json');
+    const session = scope && join(f.root,'session-'+scope.accountSetId+'-'+scope.period+'.json');
     if (scope) writeFileSync(session, JSON.stringify({version:'finance-business-session/1',scope,databasePath:f.dbPath}));
     const mcp = new McpStdioClient(join(REPO_ROOT,'05-reconstruction/codex/mcp/finance-mcp/server.mjs'),{
       cwd:f.root,env:{FINANCE_MCP_PROFILE:'direct',FINANCE_BUSINESS_SESSION:session??'',FINANCE_API_BASE:apiBase,
@@ -112,7 +112,10 @@ test('真实只读账套按稳定凭证与科目索引逐笔核账，拒绝串�
   denied(await directory(a,f.b,{}),'finance_memory_session_conflict');
   denied(await a.call('voucher_correct',{action:'inspect',accountSetId:f.a,period,voucherId:alpha}),'finance_correction_delegation_required');
   denied(await directory(unbound,f.a,{}),'query_session_required');
-  assert.equal(ok(await query(unbound,f.a,'voucher.detail',{voucherId:String(f.futureVoucher)},null)).period,'2026-11');
+  const futureDetail = client => query(client,f.a,'voucher.detail',{voucherId:String(f.futureVoucher)},null);
+  denied(await futureDetail(unbound),'finance_memory_session_required');
+  const november = await connect({...f.scopeA,period:'2026-11'});
+  assert.equal(ok(await futureDetail(november)).period,'2026-11');
   assert.equal(logicalSnapshot(f.dbPath),before);
 
   const args={accountSetId:f.a,period,nodeId:'voucher.generated.list',params:{view:'index'}};

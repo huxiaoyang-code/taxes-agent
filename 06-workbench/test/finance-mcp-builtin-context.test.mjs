@@ -6,7 +6,9 @@ import {once} from 'node:events';
 import {createServer} from 'node:http';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
+import {DatabaseSync} from 'node:sqlite';
 import test from 'node:test';
+import {registerWorkbenchEndpoint} from '../server/workbench-endpoint-binding.mjs';
 import {McpStdioClient} from '../../05-reconstruction/codex/mcp/finance-mcp/mcp-stdio-client.mjs';
 import {WORKBENCH, post} from './local-audit-http.test.mjs';
 
@@ -78,6 +80,11 @@ test('同库工作台与生成的宿主读写实际指定账套', async t => {
     assert.equal(config.env.FINANCE_DATABASE_PATH, dbPath);
     return {cwd, config};
   }
+  function bind(site, accountSetId, period) {
+    execFileSync(process.execPath,[join(site.cwd,'start-business-session.mjs'),'--account-set-id',String(accountSetId),
+      '--period',period,'--prepare-only'],{cwd:site.cwd,env:{...process.env,...clean},windowsHide:true});
+    return site;
+  }
   async function withHost(workspace, overrides, run) {
     const {cwd, config} = workspace;
     const client = new McpStdioClient(config.args[0], {cwd, env:{
@@ -132,10 +139,20 @@ test('同库工作台与生成的宿主读写实际指定账套', async t => {
     assert.equal(selectedSet.enterprise.enterpriseKey, 'SYNTHETIC-CONTEXT-1');
     const periodsPath = '/api/account-sets/' + accountSetId + '/periods';
     const host = workspace('operator');
-    await t.test('分页列表保留实际顺序，指定不存在的账套返回未找到', async () => {
+    await t.test('未绑定不能读取账套，绑定后分页目录只显示所选企业', async () => {
       await withHost(host, {}, async client => {
         for (const tool of contextTools) {
-          const page = await call(client, tool, {offset:1, limit:1});
+          for (const args of [{offset:1,limit:1},{accountSetId:999999}]) {
+            const reply=await call(client,tool,args);
+            assert.equal(reply.structured.error,'finance_memory_session_required');
+            assert.deepEqual(reply.requests,[]);
+          }
+        }
+      });
+      bind(host,accountSetId,'2026-01');
+      await withHost(host, {}, async client => {
+        for (const tool of contextTools) {
+          const page = await call(client, tool, {offset:0, limit:1});
           assert.equal(page.isError, false, page.text);
           assert.equal(page.structured.scope, 'global');
           assert.deepEqual(page.structured.projection.accountSetIds, [accountSetId]);
@@ -143,7 +160,7 @@ test('同库工作台与生成的宿主读写实际指定账套', async t => {
           assert.deepEqual(page.requests, []);
           const missing = await call(client, tool, {accountSetId:999999});
           assert.equal(missing.isError, true, missing.text);
-          assert.equal(missing.structured.error.code, 'account_set_not_found');
+          assert.equal(missing.structured.error, 'finance_memory_session_conflict');
           assert.deepEqual(missing.requests, []);
         }
       });
@@ -166,9 +183,7 @@ test('同库工作台与生成的宿主读写实际指定账套', async t => {
         assert.deepEqual(readRequests, []);
       });
     });
-    const bound = workspace('bound');
-    execFileSync(process.execPath, [join(bound.cwd, 'start-business-session.mjs'), '--account-set-id', String(accountSetId),
-      '--period', '2026-02', '--prepare-only'], {cwd:bound.cwd, env:{...process.env, ...clean}, windowsHide:true});
+    const bound = bind(workspace('bound'),accountSetId,'2026-02');
     const binding = readJson(bound.config.env.FINANCE_BUSINESS_SESSION);
     assert.equal(binding.databasePath, database);
     assert.equal(binding.scope.accountSetId, accountSetId);
@@ -228,7 +243,7 @@ test('同库工作台与生成的宿主读写实际指定账套', async t => {
     });
     await t.test('旧工作区与自选 HTTP 后端继续由指定端点响应', async () => {
       for (const mode of [null, 'http']) {
-        await withHost(workspace(mode ?? 'legacy', {mode}), {}, async client => {
+        await withHost(bind(workspace(mode ?? 'legacy', {mode}),accountSetId,'2026-02'), {}, async client => {
           const requests = await selected(client, accountSetId, '2026-01', 1, 1);
           assert.deepEqual(requests, contextTools.map(tool => '/agent/model-tools/' + tool));
         });
@@ -237,6 +252,7 @@ test('同库工作台与生成的宿主读写实际指定账套', async t => {
     await t.test('受保护的自定义端点能拒绝已配置令牌的内置工作区', async () => {
       const token = randomUUID();
       const received = [];
+      let unregister, db;
       const endpoint = createServer((req, res) => {
         received.push({path:req.url, tokenPresented:req.headers.authorization === 'Bearer ' + token});
         res.writeHead(403).end();
@@ -244,7 +260,9 @@ test('同库工作台与生成的宿主读写实际指定账套', async t => {
       try {
         endpoint.listen(0, '127.0.0.1');
         await once(endpoint, 'listening');
-        const protectedHost = workspace('protected', {base:'http://127.0.0.1:' + endpoint.address().port});
+        db = new DatabaseSync(database,{readOnly:true});
+        unregister = registerWorkbenchEndpoint(endpoint.address(),db);
+        const protectedHost = bind(workspace('protected', {base:'http://127.0.0.1:' + endpoint.address().port}),accountSetId,'2026-02');
         await withHost(protectedHost, {FINANCE_API_TOKEN:token}, async client => {
           for (const tool of contextTools) {
             const reply = await call(client, tool, {accountSetId});
@@ -254,7 +272,16 @@ test('同库工作台与生成的宿主读写实际指定账套', async t => {
           }
         });
         assert.deepEqual(received, contextTools.map(tool => ({path:'/agent/model-tools/' + tool, tokenPresented:true})));
+        unregister();
+        await withHost(protectedHost,{FINANCE_API_TOKEN:token},async client=>{
+          const denied=await call(client,'account_context',{accountSetId});
+          assert.equal(denied.structured.error,'finance_workbench_restart_required');
+          assert.deepEqual(denied.requests,[]);
+        });
+        assert.equal(received.length,contextTools.length);
       } finally {
+        unregister?.();
+        db?.close();
         const closed = once(endpoint, 'close');
         endpoint.close();
         endpoint.closeAllConnections();
@@ -341,7 +368,7 @@ test('同库工作台与生成的宿主读写实际指定账套', async t => {
     });
     await web.close();
     await t.test('同一宿主遇到未登记的监听服务拒绝查询和关账，停服后恢复离线读取', async t => {
-      await withHost(host, {}, async client => {
+      await withHost(bound, {}, async client => {
         const received = [];
         const endpoint = createServer((req, res) => {
           received.push({method:req.method, path:req.url});

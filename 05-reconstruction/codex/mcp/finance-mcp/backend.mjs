@@ -19,7 +19,7 @@ import {
   validateModelEnvelope,
 } from "./finance-model-transport.mjs";
 import { MODEL_PLAIN_TOOL_NAMES, MODEL_WRITE_TOOL_NAMES } from "./tools.mjs";
-import { callBuiltinFinanceQueryCatalog, callBuiltinFinanceContext, callBuiltinFinanceQuery, isBuiltinLedgerQuery, matchesRequestedQuery, loadFinanceMcpCatalog } from '../../../../06-workbench/server/finance-mcp-facade.mjs';
+import { callBuiltinFinanceQueryCatalog, callBuiltinFinanceContext, callBuiltinFinanceQuery, isBuiltinLedgerQuery, matchesRequestedQuery, loadFinanceMcpCatalog, checkWorkbenchBinding } from '../../../../06-workbench/server/finance-mcp-facade.mjs';
 const { annotateFinanceCall } = await loadFinanceMcpCatalog();
 
 const API_BASE = String(process.env.FINANCE_API_BASE ?? "http://127.0.0.1:8787").replace(/\/+$/, "");
@@ -125,6 +125,16 @@ export async function callBackend(name, args, catalog, options={}) {
     );
   }
 
+  if (options.queryDatabasePath) {
+    // 地址用于送达请求。先核对监听进程实际打开的文件，收件工作台再核库实例、企业和账套。
+    let online;
+    try { online = await checkWorkbenchBinding(API_BASE, options.queryDatabasePath); }
+    catch (error) {
+      if (error.code === 'finance_workbench_database_mismatch') throw new BackendError(error.code,'工作台实际打开的账库与宿主绑定不符。');
+      throw new BackendError('finance_workbench_restart_required','无法确认工作台实际打开的账库，请从同一工作区重新启动。');
+    }
+    if (!online) throw modelFailure('backend_unreachable', forWrite);
+  }
   const url = `${API_BASE}${modelMode ? "/agent/model-tools/" : "/agent/tools/"}${encodeURIComponent(name)}`;
   // 税务浏览器的 ACL 校验 / 专用 Edge 启动 / CDP 连接有界但可能超过普通 15s 预算；
   // 仅税务通道保留这些专用超时，普通财务工具固定使用 TIMEOUT_MS。

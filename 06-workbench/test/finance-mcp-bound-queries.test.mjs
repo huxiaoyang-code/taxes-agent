@@ -68,6 +68,18 @@ test('宿主限定单一账套，换企业在新进程查询同一份账库', as
       assert.equal(directory.structured.projection.accountSetCount,1);
       const next = await call(client,name,{offset:1,limit:1});
       assert.deepEqual(next.structured.projection.accountSetIds,[]);
+      for (const selection of [{accountSetId:null}, {accountSetId:''}, {account_set_id:''}]) {
+        assert.deepEqual((await call(client,name,selection)).structured,directory.structured);
+      }
+      const selected = await call(client,name,{accountSetId:own.id});
+      assert.equal(selected.structured.scope,'account_set');
+      assert.ok(selected.structured.projection.periodCount > 0);
+      for (const selection of [{account_set_id:own.id}, {account_set_id:String(own.id)}, {accountSetId:'',account_set_id:own.id}]) {
+        assert.deepEqual((await call(client,name,selection)).structured,selected.structured);
+      }
+      assert.equal((await call(client,name,{account_set_id:other.id})).structured.error,'finance_memory_session_conflict');
+      const conflict = await call(client,name,{accountSetId:own.id,account_set_id:other.id});
+      assert.equal(conflict.structured.error.code,'account_set_id_conflict');
       assert.equal((await call(client,name,{accountSetId:other.id})).structured.error,'finance_memory_session_conflict');
     }
     const ownLedger = await call(client,'ledger_query',{accountSetId:own.id,period,code:'1002'});
@@ -115,4 +127,100 @@ test('宿主限定单一账套，换企业在新进程查询同一份账库', as
     if(!webClosed)await web.close();
     rmSync(root,{recursive:true,force:true});
   }
+});
+
+test('宿主的总账查询在内置、历史和带令牌入口均限于绑定的物理账库', async t => {
+  const fixture = fixtureEnv('finance-query-database-');
+  const {root,env} = fixture;
+  t.after(() => rmSync(root,{recursive:true,force:true}));
+  for (const key of Object.keys(env)) if (/^(FINANCE_|WORKBENCH_|NODE_OPTIONS$|HOST$|PORT$)/i.test(key)) delete env[key];
+  const period = '2026-01';
+  const workbenches = [];
+  const trace = join(root,'query-http.jsonl'), observer = join(root,'query-http.cjs');
+  writeFileSync(trace,'');
+  writeFileSync(observer,`require('node:diagnostics_channel').channel('undici:request:create').subscribe(({request})=>{
+    if (!request.path.startsWith('/agent/model-tools/')) return;
+    const headers = new Headers();
+    for (let i=0;i<request.headers.length;i+=2) headers.set(request.headers[i],request.headers[i+1]);
+    const row={path:request.path,tokenMatches:headers.get('authorization')==='Bearer synthetic-only',
+      instance:headers.get('x-workbench-expected-database-instance'),enterprise:headers.get('x-workbench-expected-enterprise-key'),
+      account:headers.get('x-workbench-expected-account-set')};
+    require('node:fs').appendFileSync(process.env.QUERY_TEST_TRACE,JSON.stringify(row)+'\\n');
+  });`);
+  async function company(label, opening) {
+    const dir = join(root,label), database = join(dir,'workbench.db');
+    mkdirSync(dir);
+    const web = await startServer({...fixture,env:{...env,HOST:'127.0.0.1',WORKBENCH_DATA_DIR:dir,FINANCE_DATABASE_PATH:database}});
+    workbenches.push(web);
+    const account = await post(web,'/api/account-sets',{name:'合成'+label,start_period:period,
+      profileId:'small-2011-basic-v1',enterprise:{enterpriseKey:'SYNTHETIC-BOUND-'+label}});
+    assert.equal(account.status,201);
+    assert.equal(account.body.id,1);
+    const balance = await fetch(web.base+'/api/account-sets/1/opening-balances',{method:'PUT',
+      headers:{'content-type':'application/json'},body:JSON.stringify({items:[
+        {code:'1002',debit:opening,credit:0},{code:'3001',debit:0,credit:opening},
+      ]})});
+    assert.equal(balance.status,200,await balance.text());
+    return {database,web,opening};
+  }
+  let a,b;
+  try {
+    a = await company('A',171.54);
+    b = await company('B',692.83);
+    const queries = [
+      ['ledger_query',{accountSetId:1,period,code:'1002'}],
+      ['finance_query',{accountSetId:1,nodeId:'ledger.general',period,params:{code:'1002'}}],
+    ];
+    for (const mode of ['builtin','legacy','token']) {
+      for (const scenario of ['unbound','own','other']) {
+        const workspace = join(root,mode+'-'+scenario);
+        const endpoint = scenario==='other' ? b.web.base : a.web.base;
+        const args = ['--host','claude-code','--node',process.execPath,'--database',a.database,'--api-base',endpoint,'--out',workspace];
+        if (mode!=='legacy') args.push('--model-backend','builtin');
+        execFileSync(process.execPath,[join(WORKBENCH,'scripts/finance-host-config.mjs'),...args],{env,windowsHide:true});
+        if (scenario!=='unbound') {
+          execFileSync(process.execPath,[join(workspace,'start-business-session.mjs'),'--account-set-id','1','--period',period,'--prepare-only'],{cwd:workspace,env,windowsHide:true});
+        }
+        const config = JSON.parse(readFileSync(join(workspace,'.mcp.json'),'utf8')).mcpServers.finance;
+        const client = new McpStdioClient(config.args[0],{cwd:workspace,env:{...env,...config.env,
+          QUERY_TEST_TRACE:trace,NODE_OPTIONS:'--require '+JSON.stringify(observer.replaceAll('\\','/')),
+          ...(mode==='token'?{FINANCE_API_TOKEN:'synthetic-only'}:{})}}).start();
+        try {
+          if (mode==='builtin' && scenario==='other') {
+            await assert.rejects(client.initialize(),/finance_workbench_database_mismatch/);
+            continue;
+          }
+          await client.initialize();
+          if (scenario==='unbound') {
+            assert.equal((await client.call('finance_query_catalog',{})).isError,false);
+            for (const context of ['account_context','finance_context_resolve']) {
+              assert.equal((await client.call(context,{})).structured.error,'finance_memory_session_required');
+            }
+          }
+          for (const [name,input] of queries) {
+            const start = readFileSync(trace).length;
+            const reply = await client.call(name,input);
+            const requests = readFileSync(trace).subarray(start).toString().split(/\r?\n/).filter(Boolean).map(JSON.parse);
+            if (scenario==='own') {
+              assert.equal(reply.isError,false,reply.text);
+              assert.equal(reply.structured.accountSetId,1);
+              assert.equal(reply.structured.projection.openingDebit,a.opening);
+              if (mode==='builtin') assert.deepEqual(requests,[]);
+              else {
+                const session = JSON.parse(readFileSync(config.env.FINANCE_BUSINESS_SESSION,'utf8'));
+                assert.deepEqual(requests,[{path:'/agent/model-tools/'+name,tokenMatches:mode==='token',
+                  instance:session.scope.databaseInstanceId,enterprise:session.scope.enterpriseKey,account:'1'}]);
+              }
+            } else {
+              assert.equal(reply.isError,true,reply.text);
+              assert.equal(reply.structured.error,scenario==='unbound'?'finance_memory_session_required':'finance_workbench_database_mismatch');
+              assert.equal(reply.structured.projection,undefined);
+              assert.equal(reply.structured.localRef,undefined);
+              assert.deepEqual(requests,[]);
+            }
+          }
+        } finally { await client.close(); }
+      }
+    }
+  } finally { for (const web of workbenches.reverse()) await web.close(); }
 });

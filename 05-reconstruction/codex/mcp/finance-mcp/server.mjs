@@ -12,7 +12,7 @@
  * 后端：FINANCE_API_BASE，默认 http://127.0.0.1:8787
  */
 import { createInterface } from "node:readline";
-import { readFileSync, existsSync, openSync, closeSync, fstatSync, lstatSync, readSync, realpathSync, constants } from "node:fs";
+import { readFileSync, existsSync, openSync, closeSync, fstatSync, lstatSync, readSync, realpathSync, statSync, constants } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { basename, dirname, join, resolve, isAbsolute, posix } from "node:path";
 import { callBackend, callBuiltinQueryCatalog, callBuiltinRead, backendInfo, BackendError, ModelTransportError } from "./backend.mjs";
@@ -34,7 +34,7 @@ const {
   resolveDirectFinanceTarget, nativeVoucherObservation,
   PLUGIN_SKILL_FILES, MOVED_SKILL_REFERENCES,
   assertBusinessSessionToolTarget, readBusinessSessionFile, resolveBusinessSessionBinding, prepareBusinessMemory,
-  needsBoundQuery, boundAccountDirectory, retainDirectMethodProjection,
+  needsBoundQuery, boundAccountDirectory, MODEL_TOOL_INVENTORY, retainDirectMethodProjection,
 } = await loadFinanceMcpService();
 
 // 已生成的工作区仍可显式断言 direct。旧配置留在独立仓库。
@@ -116,6 +116,39 @@ if(process.env.FINANCE_AUDIT_MODE==='bound_account'&&process.env.FINANCE_BUSINES
 } else {
   try { startupSession=readBusinessSessionFile(); }
   catch { /* 旧工作区仍可发现工具，业务调用会返回会话错误。 */ }
+}
+function queryDatabaseFile(path) {
+  try { return statSync(path, {bigint:true}); }
+  catch { return null; }
+}
+const startupDatabaseFile = startupSession && queryDatabaseFile(startupSession.databasePath);
+const contextQueries = new Set(MODEL_TOOL_INVENTORY.context);
+const accountQueries = new Set([...contextQueries, ...MODEL_TOOL_INVENTORY.projected]);
+
+// 上下文查询同时支持两种历史字段名；空值沿用目录语义，冲突的别名仍由原适配器拒绝。
+function contextAccountId(args) {
+  for (const value of [args.accountSetId, args.account_set_id]) {
+    if (value !== undefined && value !== null && value !== '') return typeof value === 'string' ? Number(value) : value;
+  }
+}
+
+async function assertQueryDatabase(name, args) {
+  if (!startupSession) {
+    if (builtinModelBackend && !existsSync(workspaceHost.databasePath)) {
+      const missing = Object.assign(new Error('finance_target_database_missing'),{code:'finance_target_database_missing'});
+      const failure = await boundDatabaseError(missing, workspaceHost.workspace, checkSelectedWorkbench);
+      if (failure !== missing) throw new ToolCallError(failure.code,failure.message);
+    }
+    if (needsBoundQuery(name,args)) throw new ToolCallError('query_session_required','先绑定本机账套与期间，再读取逐笔索引或核对明细。');
+    throw new ToolCallError('finance_memory_session_required','请先绑定企业账套，再启动宿主查账。');
+  }
+  const path = startupSession.databasePath;
+  const file = queryDatabaseFile(path);
+  if (!startupDatabaseFile?.isFile() || !file?.isFile() || file.ino === 0n ||
+      file.dev !== startupDatabaseFile.dev || file.ino !== startupDatabaseFile.ino ||
+      (process.env.FINANCE_DATABASE_PATH && !sameHostPath(path,process.env.FINANCE_DATABASE_PATH))) {
+    throw new ToolCallError('finance_workbench_database_mismatch','当前账库与宿主启动时的绑定不符，请重新核对工作区。');
+  }
 }
 const reviewOnly=process.env.FINANCE_DIRECT_ROLE==='delivery_reviewer';
 if(process.env.FINANCE_DIRECT_ROLE&&!reviewOnly)throw Error('finance_direct_role_invalid');
@@ -259,8 +292,10 @@ async function preflightTool(name,args={}) {
   const allowHistoricalPeriod=!memoryScopeTools.has(name)&&!MODEL_WRITE_TOOL_NAMES.includes(name)&&(MODEL_PLAIN_TOOL_NAMES.includes(name)||spec.annotations?.readOnlyHint===true||(name==='finance_period_review'&&!args?.delivery));
   const restartMessage='工作区绑定已变更，请关闭宿主并以新账套重新启动。';
   if (sessionRestartRequired) throw new ToolCallError('finance_memory_session_restart_required', restartMessage);
-  try{assertBusinessSessionToolTarget(name,args,{allowHistoricalPeriod,startupSession});}
+  const targetArgs = contextQueries.has(name) ? {...args, accountSetId:contextAccountId(args)} : args;
+  try{assertBusinessSessionToolTarget(name,targetArgs,{allowHistoricalPeriod,startupSession});}
   catch(error){
+    if(error.code==='finance_memory_session_required')throw new ToolCallError(error.code,'请先绑定企业账套，再启动宿主查账。');
     if(error.code==='finance_memory_session_restart_required'){
       sessionRestartRequired = true;
       throw new ToolCallError(error.code,restartMessage);
@@ -271,6 +306,7 @@ async function preflightTool(name,args={}) {
     }
     throw new ToolCallError(/^finance_memory_[a-z0-9_]+$/.test(error?.code)?error.code:'finance_memory_session_invalid','finance_memory_session_invalid');
   }
+  if (accountQueries.has(name)) await assertQueryDatabase(name,args);
   return spec;
 }
 // 资料工具可以在首次建账前使用；会读取或向计算脚本提供实际账库的入口须核对同一现场。
@@ -286,11 +322,12 @@ function usesWorkspaceDatabase(name, args) {
 
 async function callTool(name, args = {}, executionOptions={}) {
   const spec=await preflightTool(name,args);
-  const contextTool = name === 'account_context' || name === 'finance_context_resolve';
+  const contextTool = contextQueries.has(name);
+  const accountQuery = accountQueries.has(name);
   const builtinRead = builtinModelBackend && (contextTool || isBuiltinLedgerQuery(name));
   const financialTool = name !== 'finance_query_catalog' && !name.startsWith('skills_');
   // 长时间运行的宿主也需识别工作台在同一端口重启后改开了别的账库。
-  if (useWorkspaceIdentity && financialTool && !builtinRead &&
+  if (useWorkspaceIdentity && financialTool && !accountQuery &&
       (DIRECT_TOOL_NAMES.has(name) || process.env.FINANCE_API_BASE !== '')) {
     try { executionOptions = {...executionOptions, workbenchOnline:await checkSelectedWorkbench()}; }
     catch (error) {
@@ -345,30 +382,18 @@ async function callTool(name, args = {}, executionOptions={}) {
   }
   // ---- legacy_book_import：本机路径读盘 + 默认预检 ----
   const payload = { ...args };
-  const boundDirectory = contextTool && startupSession && payload.accountSetId === undefined;
-  if (startupSession && (contextTool || name === 'book_import_batch' || builtinRead)) {
-    // 批次按其真实归属核对。目录也只向后端请求本账套，分页保留原查询合同。
+  const boundDirectory = contextTool && contextAccountId(args) === undefined;
+  if (accountQuery) {
+    // 所有账务查询均使用进程启动时的身份，包括旧配置和带令牌的 HTTP 路径。
     if (executionOptions.expectedScope && ['accountSetId','enterpriseKey','databaseInstanceId'].some(
         key => executionOptions.expectedScope[key] !== startupSession.scope[key])) {
       throw new ToolCallError('finance_memory_session_conflict','调用与当前绑定账套不一致。');
     }
     const originalLength = JSON.stringify(payload).length;
-    if (contextTool || name === 'book_import_batch' || Number(payload.accountSetId) === startupSession.scope.accountSetId) {
-      payload.accountSetId = startupSession.scope.accountSetId;
-    }
-    executionOptions = {...executionOptions, expectedScope:startupSession.scope, requestLength:originalLength};
+    payload.accountSetId = startupSession.scope.accountSetId;
+    executionOptions = {...executionOptions, expectedScope:startupSession.scope, requestLength:originalLength, queryDatabasePath:startupSession.databasePath};
   }
-  const scopedView = needsBoundQuery(name,args);
-  if (scopedView || (name === 'finance_query' && args.nodeId === 'voucher.detail')) {
-    const binding = resolveBusinessSessionBinding();
-    if (!binding && scopedView) throw new ToolCallError('query_session_required','先绑定本机账套与期间，再读取逐笔索引或核对明细。');
-    if (binding) {
-      if (Number(payload.accountSetId) !== binding.scope.accountSetId) throw new ToolCallError('finance_memory_session_conflict','finance_memory_session_conflict');
-      payload.accountSetId = binding.scope.accountSetId;
-      if (args.nodeId === 'voucher.detail' && payload.period === undefined) payload.period = binding.scope.period;
-      executionOptions = {...executionOptions,expectedScope:binding.scope};
-    }
-  }
+  if (name === 'finance_query' && args.nodeId === 'voucher.detail' && payload.period === undefined) payload.period = startupSession.scope.period;
   if (name === "legacy_book_import" || name === "book_import_incremental") {
     if (args.paths && typeof args.paths === "object") {
       try {
@@ -384,7 +409,7 @@ async function callTool(name, args = {}, executionOptions={}) {
 
   // 普通财务工具 → 固定模型通道（返回已校验信封）；税务 / 目录 → 既有原始通道。
   const boundHttpCall = useWorkspaceIdentity && executionOptions.workbenchOnline && existsSync(workspaceHost.mcpEnv.FINANCE_BUSINESS_SESSION);
-  if ((process.env.FINANCE_CORRECTION_SOURCE_DIGEST || boundHttpCall)
+  if (!accountQuery && (process.env.FINANCE_CORRECTION_SOURCE_DIGEST || boundHttpCall)
       && MODEL_PLAIN_TOOL_NAMES.includes(name) && payload.accountSetId !== undefined) {
     const binding = resolveBusinessSessionBinding();
     if (!binding || Number(payload.accountSetId) !== binding.scope.accountSetId) {
@@ -400,7 +425,7 @@ async function callTool(name, args = {}, executionOptions={}) {
     result = await callBuiltinRead(name, payload, {...executionOptions, workspace:workspaceHost.workspace});
   }
   else result = await callBackend(name, payload, CATALOG, executionOptions);
-  if (startupSession && (contextTool || name === 'book_import_batch') && result?.ok) {
+  if (accountQuery && result?.ok) {
     if (result.accountSetId !== startupSession.scope.accountSetId) throw new ToolCallError('model_scope_mismatch','结果不属于当前绑定账套。');
     if (boundDirectory) return boundAccountDirectory(result, args);
   }
