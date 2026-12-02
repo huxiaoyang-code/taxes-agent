@@ -38,6 +38,8 @@ export async function callBuiltinFinanceQuery(name, args, options) {
 const accountWrites = new Set([
   'account_create','opening_balance_set','asset_create','asset_update',
   'auxiliary_entity_create','auxiliary_entity_update','auxiliary_requirement_set','auxiliary_allocate',
+  'voucher_create','voucher_post','voucher_unpost','voucher_delete',
+  'period_set_status','depreciation_run','carry_forward_profit',
 ]);
 export function isBuiltinAccountWrite(name) {
   return accountWrites.has(name);

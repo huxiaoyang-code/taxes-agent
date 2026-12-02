@@ -374,8 +374,11 @@ test('工作台关闭时宿主复用本库模块，错库与复核角色在写�
     await start('unbound-operator','builtin',web.base,{},false);
     const unboundAccount=await client.call('account_create',{...args,code:'100205',operationId:'unbound.builtin'});
     const unboundAsset=await client.call('asset_create',{accountSetId,...operations[2][1],operationId:'unbound.asset'});
-    assert.deepEqual([unboundAccount.structured.error,unboundAsset.structured.error],
-      ['finance_memory_session_required','finance_memory_session_required']);
+    const unboundVoucher=await client.call('voucher_create',{accountSetId,period,voucher_date:'2026-01-08',
+      entries:[{code:'1002',debit:27.5},{code:'1001',credit:27.5}],operationId:'unbound.voucher'});
+    for (const reply of [unboundAccount, unboundAsset, unboundVoucher]) {
+      assert.equal(reply.structured.error,'finance_memory_session_required',reply.text);
+    }
     assert.deepEqual(lines(trace),[]);
     assert.deepEqual(readState(database),saved);
     const rejectedDb=new DatabaseSync(database,{readOnly:true});
