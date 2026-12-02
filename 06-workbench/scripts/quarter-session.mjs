@@ -1,4 +1,4 @@
-// 保持同一HTTP/MCP进程，允许Agent逐次自主输入；不接受流程数组或模板替换。
+// 保持同一季度终端，按已核实的账套和月份接续 MCP；每行接受一次业务请求。
 import {createInterface} from 'node:readline';
 import {resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';

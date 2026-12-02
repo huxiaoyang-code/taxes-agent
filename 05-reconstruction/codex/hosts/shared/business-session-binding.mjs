@@ -4,6 +4,7 @@ import {isAbsolute,resolve,dirname,basename,join} from 'node:path';
 import {fileURLToPath,pathToFileURL} from 'node:url';
 import {resolveDirectFinanceTarget} from '../../../../06-workbench/server/direct-finance-target.mjs';
 import {assertRestoreOpenPath} from '../../../../06-workbench/server/local-restore-control.mjs';
+import {isQuarterHost} from '../../../../06-workbench/server/quarter-workspace-config.mjs';
 
 export const SESSION_VERSION='finance-business-session/1';
 export const HOST_VERSION='finance-business-host/1';
@@ -31,10 +32,14 @@ function matchesHostInstallation(config,workspace,previousInstallation){
  // 迁移安装目录后，只核对旧工作区保存的启动文件文本。真实账套和审计目录仍由当前程序验证。
  return readHostFile(join(workspace,'start-business-session.mjs'))===businessSessionLauncher(config.repoRoot,'runBusinessSession');
 }
-export function loadBusinessHost(workspace,{builtinOnly=false,previousInstallation=false}={}){
+export function loadBusinessHost(workspace,{builtinOnly=false,previousInstallation=false,quarterRepoRoot}={}){
  const config=readHostJson(join(resolve(workspace),'.finance/host.json'));
  if(builtinOnly && config?.mcpEnv?.FINANCE_MODEL_BACKEND!=='builtin')return null;
- if(config?.version!==HOST_VERSION||!['pi','claude-code','dsh','zcode'].includes(config.host)||!matchesHostInstallation(config,workspace,previousInstallation)||!samePath(realpathSync(config.workspace),realpathSync(workspace))||config.mcpEnv?.FINANCE_MCP_PROFILE!=='direct')fail('host_business_config_invalid');
+ if(config?.version!==HOST_VERSION)fail('host_business_config_invalid');
+ const quarter=isQuarterHost(config,resolve(workspace));
+ // 季度准备器可使用显式选择的产品目录；标准输入输出子进程仍自行核对它的实际安装。
+ const installed=matchesHostInstallation(config,workspace,previousInstallation)||(quarter&&quarterRepoRoot===config.repoRoot);
+ if(!(['pi','claude-code','dsh','zcode'].includes(config.host)||quarter)||!installed||!samePath(realpathSync(config.workspace),realpathSync(workspace))||config.mcpEnv?.FINANCE_MCP_PROFILE!=='direct')fail('host_business_config_invalid');
  for(const path of [config.nodePath,config.databasePath,config.auditDir])if(typeof path!=='string'||!isAbsolute(path)||/[\0\r\n]/.test(path))fail('host_business_config_invalid');
  if(!samePath(config.mcpEnv.FINANCE_DATABASE_PATH,config.databasePath)||!samePath(config.mcpEnv.FINANCE_AUDIT_DIR,config.auditDir)||!samePath(config.mcpEnv.FINANCE_BUSINESS_SESSION,sessionPath(workspace)))fail('host_business_config_invalid');
  return config;
@@ -76,8 +81,8 @@ export function assertSameScope(expected,actual){
 function accountAuditDirectory(binding){
  return join(dirname(binding.dbPath),'.finance-call-records',basename(binding.dbPath),binding.scope.databaseInstanceId,String(binding.scope.accountSetId));
 }
-export function loadBoundBusinessSession(workspace,{previousInstallation=false}={}){
- const config=loadBusinessHost(workspace,{previousInstallation}),path=sessionPath(workspace);
+export function loadBoundBusinessSession(workspace,{previousInstallation=false,quarterRepoRoot}={}){
+ const config=loadBusinessHost(workspace,{previousInstallation,quarterRepoRoot}),path=sessionPath(workspace);
  if(!existsSync(path))fail('host_business_binding_required');
  const session=readHostJson(path);
  if(session.version!==SESSION_VERSION||session.host!==config.host||!samePath(session.workspace,realpathSync(workspace))||!samePath(session.databasePath,config.databasePath)||(session.sourceRoot??null)!==(config.mcpEnv.FINANCE_SOURCE_ROOT??null))fail('host_business_binding_mismatch');
@@ -90,17 +95,17 @@ export function loadBoundBusinessSession(workspace,{previousInstallation=false}=
  if(session.memoryPath!==undefined&&session.memoryPath!==memory.memoryPath)fail('host_business_memory_path_mismatch');
  return {config,session,path,target,...memory};
 }
-export async function prepareBoundBusinessSession(workspace,target){
+export async function prepareBoundBusinessSession(workspace,target,{quarterRepoRoot}={}){
  const path=sessionPath(workspace);
  if(existsSync(path)){
-  const bound=loadBoundBusinessSession(workspace);
+  const bound=loadBoundBusinessSession(workspace,{quarterRepoRoot});
   if(target&&(target.accountSetId!==bound.target.accountSetId||target.period!==bound.target.period))fail('host_business_binding_immutable');
   await verifyBusinessWorkspace(bound.config,bound.session.scope);
   mkdirSync(bound.memoryDirectory,{recursive:true,mode:0o700});
   return bound;
  }
  if(!target)fail('host_business_binding_required');
- const config=loadBusinessHost(workspace);
+ const config=loadBusinessHost(workspace,{quarterRepoRoot});
  assertRestoreOpenPath(config.databasePath);
  const binding=resolveDirectFinanceTarget(target,config.databasePath),memory=memoryLocation(binding);
  await verifyBusinessWorkspace(config,binding.scope);

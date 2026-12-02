@@ -2,6 +2,7 @@ import { lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { assertRestoreOpenPath, plainRestorePath } from './local-restore-control.mjs';
 import { openExistingWorkspaceDatabase, openWithoutCreating, withWorkbenchDatabase } from './workbench-database-handle.mjs';
+import { isQuarterHost, QUARTER_ENDPOINT } from './quarter-workspace-config.mjs';
 
 function reject(code, message = code) {
   throw Object.assign(new Error(message), { code });
@@ -36,8 +37,9 @@ export function prepareWorkbenchLaunch(env = process.env, cwd = process.cwd()) {
   try { config = JSON.parse(readFileSync(configPath, 'utf8')); }
   catch { reject('workbench_launch_config_invalid'); }
   if (!explicit && config?.mcpEnv?.FINANCE_MODEL_BACKEND !== 'builtin') return null;
+  const quarter = config?.quarterWorkspace === config?.workspace && isQuarterHost(config, root);
   if (config?.version !== 'finance-business-host/1' || config.mcpEnv?.FINANCE_MCP_PROFILE !== 'direct' ||
-      !['pi','claude-code','dsh','zcode'].includes(config.host)) reject('workbench_launch_config_invalid');
+      (!['pi','claude-code','dsh','zcode'].includes(config.host) && !quarter)) reject('workbench_launch_config_invalid');
   const databasePath = canonicalPath(config.databasePath);
   if (canonicalPath(config.workspace, true) !== root ||
       canonicalPath(config.mcpEnv.FINANCE_DATABASE_PATH) !== databasePath ||
@@ -48,7 +50,7 @@ export function prepareWorkbenchLaunch(env = process.env, cwd = process.cwd()) {
   }
 
   const endpoint = new URL(config.mcpEnv.FINANCE_API_BASE);
-  if (endpoint.protocol !== 'http:' || !endpoint.port || endpoint.port === '0' ||
+  if (endpoint.protocol !== 'http:' || !endpoint.port || (endpoint.port === '0' && !(quarter && endpoint.origin === QUARTER_ENDPOINT)) ||
       !['localhost', '127.0.0.1', '[::1]'].includes(endpoint.hostname) || endpoint.origin !== config.mcpEnv.FINANCE_API_BASE ||
       (env.FINANCE_API_BASE !== undefined && env.FINANCE_API_BASE !== endpoint.origin) ||
       (env.PORT !== undefined && env.PORT !== endpoint.port)) {

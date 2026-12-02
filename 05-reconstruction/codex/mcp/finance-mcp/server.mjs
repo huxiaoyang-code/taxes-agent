@@ -90,7 +90,7 @@ if (builtinModelBackend && existsSync(process.env.FINANCE_DATABASE_PATH)) {
     verifyWorkspaceDatabasePath(workspaceHost.workspace, workspaceHost.databasePath, {remember:false});
   }
 }
-if (builtinModelBackend) selectBuiltinWriteWorkspace(workspaceHost.workspace, workspaceHost.databasePath);
+if (builtinModelBackend) selectBuiltinWriteWorkspace(workspaceHost.workspace, workspaceHost.databasePath, workspaceHost.host);
 const {
   validateSchemaValue, callDirectFinanceTool, getFinanceSummarySafeDiagnostics,
   PREBOOK_INPUT_SCHEMA, PREBOOK_REPLIES_SCHEMA, BASELINE_OBSERVATIONS_SCHEMA,

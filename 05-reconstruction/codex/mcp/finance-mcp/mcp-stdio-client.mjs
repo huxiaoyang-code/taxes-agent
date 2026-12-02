@@ -7,9 +7,10 @@
 import { spawn } from "node:child_process";
 
 export class McpStdioClient {
-  constructor(serverPath, { env = {}, cwd, timeoutMs = 15000 } = {}) {
+  constructor(serverPath, { env = {}, cwd, timeoutMs = 15000, inheritEnv = true } = {}) {
     this.serverPath = serverPath;
     this.env = env;
+    this.inheritEnv = inheritEnv;
     this.cwd = cwd;
     this.timeoutMs = timeoutMs;
     this.pending = new Map();
@@ -23,7 +24,7 @@ export class McpStdioClient {
   start() {
     this.child = spawn(process.execPath, [this.serverPath], {
       stdio: ["pipe", "pipe", "pipe"],
-      env: { ...process.env, ...this.env },
+      env: this.inheritEnv ? { ...process.env, ...this.env } : this.env,
       cwd: this.cwd,
     });
     this.child.stdout.setEncoding("utf8");

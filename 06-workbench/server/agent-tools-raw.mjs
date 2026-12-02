@@ -19,8 +19,10 @@ import { dirname } from "node:path";
 import { bankLocalDrafts, BANK_TOOLS, BANK_WRITE_TOOLS, BankLocalDrafts, BankDraftError } from "./bank-local-drafts.mjs";
 import * as AUX from "./auxiliary-accounting.mjs";
 import { db } from "./db.mjs";
+import {currentBuiltinWriteWorkspace} from './workbench-database-handle.mjs';
+import {quarterPeriod} from './quarter-workspace-config.mjs';
 import { types } from "node:util";
-import { getImportBatch, importIncremental } from "./import-incremental.mjs";
+import { getImportBatch, importIncremental, incrementalAdmissionTarget } from "./import-incremental.mjs";
 import { TaxGateway, TaxError } from "./tax-gateway.mjs";
 import { TaxAcquisition } from "./tax-acquisition.mjs";
 import { FujianBrowserSessions } from "./tax-fujian-session.mjs";
@@ -39,6 +41,17 @@ export class ToolError extends Error {
     this.name = "ToolError";
     this.code = code;
     this.details = details;
+  }
+}
+
+// CSV 路径、文本、编码文件和 JSON 均已走原导入解析。只检查实际启用期及拟入账凭证的所属期。
+function assertQuarterImportPeriods(payload, incrementalArgs) {
+  if (currentBuiltinWriteWorkspace()?.host !== 'quarter') return;
+  const creating = !incrementalArgs || incrementalAdmissionTarget(incrementalArgs).mode === 'create';
+  const outside = value => typeof value === 'string' && /^\d{4}-(?:0[1-9]|1[0-2])$/.test(value.trim()) && !quarterPeriod(value.trim());
+  if ((creating && outside(payload?.account_set?.start_period)) ||
+      (Array.isArray(payload?.vouchers) && payload.vouchers.some(voucher => outside(voucher?.period)))) {
+    throw new ToolError('period_invalid', '导入的启用期或凭证所属期超出本次季度授权。');
   }
 }
 
@@ -489,6 +502,7 @@ const HANDLERS = dict({
       || (args.files ? A.parseImportTexts(decodeFiles(args.files, args.encoding), args.meta || {}) : null);
     if (!payload) throw new ToolError("payload_or_texts_or_files_required", "需要 payload / texts / files / paths 之一");
     // 与 MCP/HTTP 语料一致：默认预检，只有显式 dryRun=false 才落库。
+    assertQuarterImportPeriods(payload);
     return A.importAccountSet(payload, { dryRun: args.dryRun !== false, enterprise: args.enterprise, profileId: args.profileId });
   },
 
@@ -497,6 +511,7 @@ const HANDLERS = dict({
     const payload = args.payload
       || (args.texts ? A.parseImportTexts(args.texts, args.meta || {}) : null)
       || (args.files ? A.parseImportTexts(decodeFiles(args.files, args.encoding), args.meta || {}) : null);
+    assertQuarterImportPeriods(payload, args);
     const result = importIncremental({
       payload,
       // 与既有导入一致：默认只预检，只有显式 dryRun=false 才落库。

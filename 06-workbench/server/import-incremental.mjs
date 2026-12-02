@@ -1461,7 +1461,7 @@ export function importBatchState() {
   };
 }
 
-function incrementalAdmissionTarget(args) {
+export function incrementalAdmissionTarget(args) {
  const raw=args.accountSetId??args.account_set_id;let target=null;
  if(raw!==undefined&&raw!==null&&raw!==''){const n=Number(raw);if(Number.isInteger(n)&&n>0)target=n;}
  const mode=(typeof args.mode==='string'?args.mode.trim():'')||(target?MODE_APPEND:MODE_CREATE);

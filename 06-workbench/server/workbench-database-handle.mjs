@@ -9,9 +9,9 @@ const startup = new AsyncLocalStorage();
 let builtinWorkspace;
 
 // 仅由 stdio 在核对启动配置后设置。其他直接业务先加载会计模块时也要使用该现库。
-export function selectBuiltinWriteWorkspace(workspace, databasePath) {
-  if (builtinWorkspace && (workspace !== builtinWorkspace.workspace || databasePath !== builtinWorkspace.databasePath)) mismatch();
-  builtinWorkspace = Object.freeze({workspace, databasePath});
+export function selectBuiltinWriteWorkspace(workspace, databasePath, host) {
+  if (builtinWorkspace && (workspace !== builtinWorkspace.workspace || databasePath !== builtinWorkspace.databasePath || host !== builtinWorkspace.host)) mismatch();
+  builtinWorkspace = Object.freeze({workspace, databasePath, host});
 }
 
 export function currentBuiltinWriteWorkspace() {
