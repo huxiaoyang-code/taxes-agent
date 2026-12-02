@@ -8,6 +8,7 @@ export { validateDirectInput } from './direct-finance-contracts.mjs';
 export { withFinanceCall, currentFinanceCall, annotateFinanceCall, hasDomainManagedSources } from './finance-call-chain.mjs';
 export { resolveDirectFinanceTarget, nativeVoucherObservation } from './direct-finance-target.mjs';
 export { PLUGIN_SKILL_FILES, MOVED_SKILL_REFERENCES } from './finance-skill-assets.mjs';
-export { assertBusinessSessionToolTarget, resolveBusinessSessionBinding, prepareBusinessMemory, refreshBusinessMemoryAfterNativeWrite } from './business-memory.mjs';
+export { assertBusinessSessionToolTarget, readBusinessSessionFile, resolveBusinessSessionBinding, prepareBusinessMemory, refreshBusinessMemoryAfterNativeWrite } from './business-memory.mjs';
 export { needsBoundQuery } from './query-view-contract.mjs';
+export { boundAccountDirectory } from './finance-model-adapter.mjs';
 export { retainDirectMethodProjection } from './finance-direct-method-result.mjs';

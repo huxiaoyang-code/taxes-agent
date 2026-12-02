@@ -9,7 +9,6 @@ import { extractOperationMetadata,withRequestMetadata,onBankInvalidation } from 
 //   - 业务计算、DB 访问、输入校验和事务均复用 agent-tools-raw.mjs。
 //
 // 本机服务和 agent-tools 的模型入口共用下方的进程级实例。
-import { callAgentTool } from "./agent-tools-raw.mjs";
 import { createFinanceModelAdapter } from "./finance-model-adapter.mjs";
 import { FinanceOutputPolicy, OutputPolicyError, safeErrorProjection } from "./finance-output-policy.mjs";
 
@@ -92,7 +91,7 @@ export function createFinanceModelEntry(options = {}) {
   const injectedExecute = ownData(options, "executeRaw");
   const executeRaw = typeof injectedExecute === "function"
     ? injectedExecute
-    : (name, args) => callAgentTool(name, args);
+    : async (name, args) => (await import('./agent-tools-raw.mjs')).callAgentTool(name, args);
   const injectedPolicy = ownData(options, "policy");
   const policyOptions = ownData(options, "policyOptions");
   if (injectedPolicy !== undefined && !(injectedPolicy instanceof FinanceOutputPolicy)) {

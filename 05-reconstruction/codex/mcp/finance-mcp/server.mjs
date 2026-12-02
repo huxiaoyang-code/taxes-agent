@@ -15,10 +15,10 @@ import { createInterface } from "node:readline";
 import { readFileSync, existsSync, openSync, closeSync, fstatSync, lstatSync, readSync, realpathSync, constants } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { basename, dirname, join, resolve, isAbsolute, posix } from "node:path";
-import { callBackend, callBuiltinQueryCatalog, callBuiltinContext, backendInfo, BackendError, ModelTransportError } from "./backend.mjs";
+import { callBackend, callBuiltinQueryCatalog, callBuiltinRead, backendInfo, BackendError, ModelTransportError } from "./backend.mjs";
 import { CANONICAL_QUERY_NODES, isModelEnvelope, validateModelEnvelope } from "./finance-model-transport.mjs";
 import { TOOL_BY_NAME, validateArgs, ToolCallError, MODEL_PLAIN_TOOL_NAMES, MODEL_WRITE_TOOL_NAMES } from "./tools.mjs";
-import { assertWorkbenchFile, checkWorkbenchBinding, loadFinanceMcpService, readWorkspaceDatabaseBinding, verifyWorkspaceDatabasePath } from '../../../../06-workbench/server/finance-mcp-facade.mjs';
+import { assertWorkbenchFile, checkWorkbenchBinding, isBuiltinLedgerQuery, loadFinanceMcpService, readWorkspaceDatabaseBinding, verifyWorkspaceDatabasePath } from '../../../../06-workbench/server/finance-mcp-facade.mjs';
 import {listDirectTools,directTools} from './direct-tool-catalog.mjs';
 import {FINANCE_MCP_DISCOVERY} from '../../hosts/shared/task-routing.mjs';
 import {boundDatabaseError, loadBusinessHost} from '../../hosts/shared/business-session-binding.mjs';
@@ -33,8 +33,8 @@ const {
   withFinanceCall, currentFinanceCall, annotateFinanceCall, hasDomainManagedSources,
   resolveDirectFinanceTarget, nativeVoucherObservation,
   PLUGIN_SKILL_FILES, MOVED_SKILL_REFERENCES,
-  assertBusinessSessionToolTarget, resolveBusinessSessionBinding, prepareBusinessMemory,
-  needsBoundQuery, retainDirectMethodProjection,
+  assertBusinessSessionToolTarget, readBusinessSessionFile, resolveBusinessSessionBinding, prepareBusinessMemory,
+  needsBoundQuery, boundAccountDirectory, retainDirectMethodProjection,
 } = await loadFinanceMcpService();
 
 // 已生成的工作区仍可显式断言 direct。旧配置留在独立仓库。
@@ -101,7 +101,9 @@ if (builtinModelBackend && existsSync(process.env.FINANCE_DATABASE_PATH)) {
     verifyWorkspaceDatabasePath(workspaceHost.workspace, workspaceHost.databasePath, {remember:false});
   }
 }
-// 四宿主在生成配置时尚未选择账套。MCP 启动后以已核实的会话统一定位本次调用和会计交接。
+// 生成配置可能早于首次绑账。此进程的上下文以启动时的选择为准。
+let startupSession;
+let sessionRestartRequired = false;
 if(process.env.FINANCE_AUDIT_MODE==='bound_account'&&process.env.FINANCE_BUSINESS_SESSION&&existsSync(process.env.FINANCE_BUSINESS_SESSION)){
   const {loadBoundBusinessSession}=await import('../../hosts/shared/business-session.mjs');
   const workspace=workspaceHost?.workspace??dirname(dirname(process.env.FINANCE_BUSINESS_SESSION));
@@ -110,6 +112,10 @@ if(process.env.FINANCE_AUDIT_MODE==='bound_account'&&process.env.FINANCE_BUSINES
   catch(error){throw builtinModelBackend?await boundDatabaseError(error,workspace,checkSelectedWorkbench):error;}
   if(!sameHostPath(bound.path,process.env.FINANCE_BUSINESS_SESSION)||!sameHostPath(bound.session.databasePath,process.env.FINANCE_DATABASE_PATH))throw Error('host_business_binding_mismatch');
   process.env.FINANCE_AUDIT_DIR=bound.session.auditDir;
+  startupSession=bound.session;
+} else {
+  try { startupSession=readBusinessSessionFile(); }
+  catch { /* 旧工作区仍可发现工具，业务调用会返回会话错误。 */ }
 }
 const reviewOnly=process.env.FINANCE_DIRECT_ROLE==='delivery_reviewer';
 if(process.env.FINANCE_DIRECT_ROLE&&!reviewOnly)throw Error('finance_direct_role_invalid');
@@ -251,8 +257,14 @@ async function preflightTool(name,args={}) {
   }
   const memoryScopeTools=new Set(['finance_memory_prepare','finance_company_context','finance_method_read','finance_case_search','finance_memory_propose','finance_method_run']);
   const allowHistoricalPeriod=!memoryScopeTools.has(name)&&!MODEL_WRITE_TOOL_NAMES.includes(name)&&(MODEL_PLAIN_TOOL_NAMES.includes(name)||spec.annotations?.readOnlyHint===true||(name==='finance_period_review'&&!args?.delivery));
-  try{assertBusinessSessionToolTarget(name,args,{allowHistoricalPeriod});}
+  const restartMessage='工作区绑定已变更，请关闭宿主并以新账套重新启动。';
+  if (sessionRestartRequired) throw new ToolCallError('finance_memory_session_restart_required', restartMessage);
+  try{assertBusinessSessionToolTarget(name,args,{allowHistoricalPeriod,startupSession});}
   catch(error){
+    if(error.code==='finance_memory_session_restart_required'){
+      sessionRestartRequired = true;
+      throw new ToolCallError(error.code,restartMessage);
+    }
     if(builtinModelBackend && error.code==='finance_target_database_missing'){
       const failure=await boundDatabaseError(error,dirname(dirname(process.env.FINANCE_BUSINESS_SESSION)),checkSelectedWorkbench);
       if(failure!==error)throw new ToolCallError(failure.code,failure.message);
@@ -275,9 +287,10 @@ function usesWorkspaceDatabase(name, args) {
 async function callTool(name, args = {}, executionOptions={}) {
   const spec=await preflightTool(name,args);
   const contextTool = name === 'account_context' || name === 'finance_context_resolve';
+  const builtinRead = builtinModelBackend && (contextTool || isBuiltinLedgerQuery(name));
   const financialTool = name !== 'finance_query_catalog' && !name.startsWith('skills_');
   // 长时间运行的宿主也需识别工作台在同一端口重启后改开了别的账库。
-  if (useWorkspaceIdentity && financialTool && !(builtinModelBackend && contextTool) &&
+  if (useWorkspaceIdentity && financialTool && !builtinRead &&
       (DIRECT_TOOL_NAMES.has(name) || process.env.FINANCE_API_BASE !== '')) {
     try { executionOptions = {...executionOptions, workbenchOnline:await checkSelectedWorkbench()}; }
     catch (error) {
@@ -332,6 +345,19 @@ async function callTool(name, args = {}, executionOptions={}) {
   }
   // ---- legacy_book_import：本机路径读盘 + 默认预检 ----
   const payload = { ...args };
+  const boundDirectory = contextTool && startupSession && payload.accountSetId === undefined;
+  if (startupSession && (contextTool || name === 'book_import_batch' || builtinRead)) {
+    // 批次按其真实归属核对。目录也只向后端请求本账套，分页保留原查询合同。
+    if (executionOptions.expectedScope && ['accountSetId','enterpriseKey','databaseInstanceId'].some(
+        key => executionOptions.expectedScope[key] !== startupSession.scope[key])) {
+      throw new ToolCallError('finance_memory_session_conflict','调用与当前绑定账套不一致。');
+    }
+    const originalLength = JSON.stringify(payload).length;
+    if (contextTool || name === 'book_import_batch' || Number(payload.accountSetId) === startupSession.scope.accountSetId) {
+      payload.accountSetId = startupSession.scope.accountSetId;
+    }
+    executionOptions = {...executionOptions, expectedScope:startupSession.scope, requestLength:originalLength};
+  }
   const scopedView = needsBoundQuery(name,args);
   if (scopedView || (name === 'finance_query' && args.nodeId === 'voucher.detail')) {
     const binding = resolveBusinessSessionBinding();
@@ -370,10 +396,14 @@ async function callTool(name, args = {}, executionOptions={}) {
   }
   let result;
   if (builtinModelBackend && name === 'finance_query_catalog') result = await callBuiltinQueryCatalog(payload, executionOptions);
-  else if (builtinModelBackend && contextTool) {
-    result = await callBuiltinContext(name, payload, {...executionOptions, workspace:workspaceHost.workspace});
+  else if (builtinRead) {
+    result = await callBuiltinRead(name, payload, {...executionOptions, workspace:workspaceHost.workspace});
   }
   else result = await callBackend(name, payload, CATALOG, executionOptions);
+  if (startupSession && (contextTool || name === 'book_import_batch') && result?.ok) {
+    if (result.accountSetId !== startupSession.scope.accountSetId) throw new ToolCallError('model_scope_mismatch','结果不属于当前绑定账套。');
+    if (boundDirectory) return boundAccountDirectory(result, args);
+  }
   // 后端明确回报未实现时，同样升级为工具错误，避免“成功返回 not_implemented”。
   if (result && typeof result === "object" && result.not_implemented === true) {
     throw new ToolCallError("not_implemented", "not_implemented", { tool: spec.name });

@@ -1,5 +1,10 @@
 // MCP 和账库投影共用的封闭字段合同。业务文字只在本机参与筛选和比对。
 export const PAGE_LIMIT = 20;
+const builtinLedgerQueries = new Set([
+  'finance_query', 'ledger_query', 'account_list', 'opening_balance_get', 'period_list',
+  'voucher_check', 'asset_list', 'period_end_check', 'book_import_batch',
+]);
+export const isBuiltinLedgerQuery = name => builtinLedgerQueries.has(name);
 const yearMonth = /^\d{4}-(0[1-9]|1[0-2])$/;
 const date = /^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/;
 export const snapshotPattern = /^[a-f0-9]{64}$/;

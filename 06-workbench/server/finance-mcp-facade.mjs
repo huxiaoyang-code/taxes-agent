@@ -5,7 +5,7 @@ export {
   TRANSPORT_FAILURES, transportFailure, classifyTransportFailure, createModelEnvelopeValidator,
   validateModelEnvelope, isModelEnvelope, parseModelEnvelope,
 } from './finance-model-envelope.mjs';
-export { PAGE_LIMIT, matchesRequestedQuery } from './query-view-contract.mjs';
+export { PAGE_LIMIT, matchesRequestedQuery, isBuiltinLedgerQuery } from './query-view-contract.mjs';
 export { assertWorkbenchFile, checkWorkbenchBinding } from './workbench-endpoint-binding.mjs';
 export { readWorkspaceDatabaseBinding, verifyWorkspaceDatabasePath } from './workspace-database-identity.mjs';
 
@@ -27,6 +27,11 @@ export async function callBuiltinFinanceQueryCatalog(args, options) {
 export async function callBuiltinFinanceContext(name, args, options) {
   const { callBuiltinFinanceContext } = await import('./finance-builtin-context.mjs');
   return callBuiltinFinanceContext(name, args, options);
+}
+
+export async function callBuiltinFinanceQuery(name, args, options) {
+  const { callBuiltinFinanceQuery } = await import('./finance-builtin-queries.mjs');
+  return callBuiltinFinanceQuery(name, args, options);
 }
 
 export async function loadFinanceMcpRecovery() {

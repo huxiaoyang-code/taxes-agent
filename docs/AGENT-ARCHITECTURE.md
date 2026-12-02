@@ -12,7 +12,9 @@ MCP 通过工作台内部门面取得工具合同与业务分派。显式选择�
 
 内置工作区保存账库文件和工作台地址。工作台取得配置的监听端口后才打开账库，并登记实际打开的文件标识。浏览器从工作台的 HTTP 接口访问这份账库。宿主独立启动，按工作区配置核对地址和账库，发现进程地址指向另一工作台时直接拒绝业务调用。[工作台启动](../06-workbench/server/workbench-launch-binding.mjs) · [文件身份核对](../06-workbench/server/workbench-endpoint-binding.mjs)
 
-账套编号在一份 SQLite 文件内有效。宿主的 `account_context` 和 `finance_context_resolve` 通过内部门面在指定文件内开启只读事务。全局查询列出可选账套，指定查询按账套编号读取其期间。正式做账会话还核对数据库实例、企业键和账套编号。工作台离线时宿主仍可查询，工作台随后启动会打开同一份文件。[账套上下文](../06-workbench/server/finance-builtin-context.mjs) · [会话绑定](../05-reconstruction/codex/hosts/shared/business-session-binding.mjs)
+账套编号在一份 SQLite 文件内有效。未绑定时可以分页选择账套。绑定后，此宿主进程的目录及账务查询只返回选定企业的结果。切换企业时关闭当前宿主，以另一账套的工作区启动新进程和新会话。运行中的进程发现绑定变化即停止账务调用。[账套上下文](../06-workbench/server/finance-builtin-context.mjs) · [会话绑定](../05-reconstruction/codex/hosts/shared/business-session-binding.mjs)
+
+内置宿主通过工作台内部门面查询账簿、期间、资产和导入批次。每次查询在独立线程以只读快照执行业务，先核对实际账库、企业和账套，批次按库中保存的归属核对。线程结束即释放连接，原查询摘要及临时明细由宿主进程管理。Web 通过自己的入口查询同一账库，双方在下一次查询看到已经提交的变化。[宿主查询](../06-workbench/server/finance-builtin-queries.mjs) · [账库读取](../06-workbench/server/finance-builtin-query-worker.mjs)
 
 已绑定整期工作区用 `finance_period_review({delivery:{}})` 一次送审。服务从 SQLite 一致性快照读取已过账分录、库存和税费，重开 `outputs/` 并核授权原件。版本随账库、文件和规则变化。返工按角色与同类诊断归集，首屏有界，按版本、问题及偏移取证，重提自动复验。连续两次返工没有新依据且证据仍相同的项目转负责人。通过三项检查后在 `reviewed/<version>/` 原子发布可打开的本机复核包；账务签认由会计完成。
 

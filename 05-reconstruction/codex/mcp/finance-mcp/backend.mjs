@@ -19,7 +19,7 @@ import {
   validateModelEnvelope,
 } from "./finance-model-transport.mjs";
 import { MODEL_PLAIN_TOOL_NAMES, MODEL_WRITE_TOOL_NAMES } from "./tools.mjs";
-import { callBuiltinFinanceQueryCatalog, callBuiltinFinanceContext, matchesRequestedQuery, loadFinanceMcpCatalog } from '../../../../06-workbench/server/finance-mcp-facade.mjs';
+import { callBuiltinFinanceQueryCatalog, callBuiltinFinanceContext, callBuiltinFinanceQuery, isBuiltinLedgerQuery, matchesRequestedQuery, loadFinanceMcpCatalog } from '../../../../06-workbench/server/finance-mcp-facade.mjs';
 const { annotateFinanceCall } = await loadFinanceMcpCatalog();
 
 const API_BASE = String(process.env.FINANCE_API_BASE ?? "http://127.0.0.1:8787").replace(/\/+$/, "");
@@ -86,10 +86,11 @@ export async function callBuiltinQueryCatalog(args, options) {
   return checkedModelResult('finance_query_catalog', args, validateModelEnvelope(result), false);
 }
 
-export async function callBuiltinContext(name, args, options) {
+export async function callBuiltinRead(name, args, options) {
   let result;
   try {
-    result = await callBuiltinFinanceContext(name, args, {...options, apiBase:API_BASE});
+    const read = isBuiltinLedgerQuery(name) ? callBuiltinFinanceQuery : callBuiltinFinanceContext;
+    result = await read(name, args, {...options, apiBase:API_BASE});
   } catch (error) {
     if (error.code === 'finance_workbench_restart_required') {
       throw new BackendError(error.code, '端口上正在运行的服务无法确认账库。请关闭旧工作台和宿主，用新版在同一工作区重新启动。');

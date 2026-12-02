@@ -48,6 +48,26 @@ function checkContextScope(db, args, expectedScope) {
   }
 }
 
+// 调用方在同一只读快照上检查库、企业与账套，然后执行领域查询。结束即释放连接。
+export async function withBuiltinReadDatabase(args, {expectedScope, apiBase, workspace}, read) {
+  const db = openContextDatabase(workspace);
+  try {
+    try {
+      db.exec('BEGIN');
+      assertRestoreWritable(db);
+      checkContextScope(db, args, expectedScope);
+    } catch (error) {
+      if (error.code === 'finance_method_backend_identity_mismatch' || error.code === 'finance_target_instance_ambiguous') throw error;
+      reject('finance_target_unavailable');
+    }
+    if (apiBase !== undefined) assertWorkbenchDatabase(apiBase, db);
+    if (workspace) verifyWorkspaceDatabase(workspace, process.env.FINANCE_DATABASE_PATH, db);
+    return await read(db);
+  } finally {
+    if (db.isOpen) db.close();
+  }
+}
+
 function readContext(db, { accountSetId }) {
   if (!accountSetId) {
     // 全局分页只取模型适配器使用的列；排序与工作台的账套列表相同。
@@ -61,27 +81,16 @@ function readContext(db, { accountSetId }) {
   return { account_sets: [set], periods };
 }
 
-export function callBuiltinFinanceContext(name, args = {}, { expectedScope, apiBase, workspace } = {}) {
+export function callBuiltinFinanceContext(name, args = {}, { expectedScope, apiBase, workspace, requestLength } = {}) {
   if (name !== 'account_context' && name !== 'finance_context_resolve') reject('model_tool_unknown');
   const operationId = Object.getOwnPropertyDescriptor(args, 'operationId')?.value;
   return withRequestMetadata({ actor: 'mcp', operationId, explicit: operationId !== undefined }, async () => {
     annotateFinanceCall({ nativeOperationId: currentRequestMetadata().operationId });
-    if (JSON.stringify(args).length > 5_000_000) reject('body_too_large');
+    if ((requestLength ?? JSON.stringify(args).length) > 5_000_000) reject('body_too_large');
 
     // 先识别须整套重启的旧工作台，即使本地账库尚未创建也给出相同的恢复指引。
     if (apiBase !== undefined) await checkWorkbenchBinding(apiBase, process.env.FINANCE_DATABASE_PATH);
-    const db = openContextDatabase(workspace);
-    try {
-      try {
-        db.exec('BEGIN');
-        assertRestoreWritable(db);
-        checkContextScope(db, args, expectedScope);
-      } catch (error) {
-        if (error.code === 'finance_method_backend_identity_mismatch' || error.code === 'finance_target_instance_ambiguous') throw error;
-        reject('finance_target_unavailable');
-      }
-      if (apiBase !== undefined) assertWorkbenchDatabase(apiBase, db);
-      if (workspace) verifyWorkspaceDatabase(workspace, process.env.FINANCE_DATABASE_PATH, db);
+    return withBuiltinReadDatabase(args, {expectedScope, apiBase, workspace}, async db => {
       let payload;
       try {
         ({ payload } = extractOperationMetadata(args, { actor: 'mcp' }));
@@ -90,9 +99,6 @@ export function callBuiltinFinanceContext(name, args = {}, { expectedScope, apiB
           adapter: MODEL_ADAPTER_VERSION, channel: 'model', rawValuesIncluded: false };
       }
       return await callModelTool(name, payload, { executeRaw: (_name, normalized) => readContext(db, normalized) });
-    } finally {
-      // 关闭专用只读连接同时释放快照，异常也不会保留事务。
-      db.close();
-    }
+    });
   });
 }

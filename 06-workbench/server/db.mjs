@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import { mkdirSync } from "node:fs";
 import { ensureImportSchema } from "./import-storage.mjs";
 import { assertOpenedDatabaseClaimsMatch } from "./database-open-guard.mjs";
-import { currentWorkbenchDatabase, workspaceForDatabaseWorker, openExistingWorkspaceDatabase } from './workbench-database-handle.mjs';
+import { currentWorkbenchDatabase, workspaceForDatabaseWorker, openExistingWorkspaceDatabase, workbenchReadSnapshotPath } from './workbench-database-handle.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 // 隔离年度 worker 使用显式的进程级只读模式；
@@ -16,7 +16,10 @@ if (!['readwrite', 'readonly'].includes(DATABASE_MODE)) throw Object.assign(new 
 const READ_ONLY = DATABASE_MODE === 'readonly';
 if (READ_ONLY && (!process.env.WORKBENCH_DATA_DIR || !isAbsolute(process.env.WORKBENCH_DATA_DIR))) throw Object.assign(new Error('readonly_data_dir_required'), { code: 'readonly_data_dir_required' });
 const DATA_DIR = process.env.WORKBENCH_DATA_DIR || join(__dirname, "..", "data");
-const DB_FILE = join(DATA_DIR, "workbench.db");
+// 宿主查询使用已核实并持有的只读句柄，也支持用户显式选择的账库文件名。
+const readSnapshotPath = workbenchReadSnapshotPath();
+if (readSnapshotPath && (!READ_ONLY || dirname(readSnapshotPath) !== DATA_DIR)) throw Error('workbench_launch_database_mismatch');
+const DB_FILE = readSnapshotPath ?? join(DATA_DIR, "workbench.db");
 let workspaceDb = currentWorkbenchDatabase(DB_FILE);
 if (!workspaceDb) {
   const workspace = workspaceForDatabaseWorker(DB_FILE);
@@ -72,7 +75,7 @@ if (READ_ONLY) {
     const { inspectBusinessMemorySchema } = await import('./business-memory-storage.mjs');
     const memory = inspectBusinessMemorySchema(db);
     if (memory.state !== 'not_installed' && !memory.ok) throw Object.assign(new Error('readonly_database_not_ready'), { code: 'readonly_database_not_ready' });
-    if (db.prepare('PRAGMA journal_mode').get().journal_mode !== 'wal') throw Object.assign(new Error('readonly_database_wal_required'), { code: 'readonly_database_wal_required' });
+    if (!readSnapshotPath && db.prepare('PRAGMA journal_mode').get().journal_mode !== 'wal') throw Object.assign(new Error('readonly_database_wal_required'), { code: 'readonly_database_wal_required' });
   } catch (error) {
     try { db.close(); } catch {}
     if (!['readonly_database_not_ready', 'readonly_database_wal_required'].includes(error.code)) throw Object.assign(new Error('readonly_database_not_ready'), { code: 'readonly_database_not_ready' });

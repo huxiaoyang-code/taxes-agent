@@ -7,8 +7,13 @@ import { openWithoutCreating, readWorkspaceDatabaseBinding, verifyWorkspaceDatab
 export { openWithoutCreating };
 const startup = new AsyncLocalStorage();
 
-export function withWorkbenchDatabase(databasePath, db, load) {
-  return startup.run({databasePath, db}, load);
+export function withWorkbenchDatabase(databasePath, db, load, {readSnapshot = false} = {}) {
+  return startup.run({databasePath, db, readSnapshot}, load);
+}
+
+export function workbenchReadSnapshotPath() {
+  const target = startup.getStore();
+  return target?.readSnapshot ? target.databasePath : null;
 }
 
 export function currentWorkbenchDatabase(databasePath) {

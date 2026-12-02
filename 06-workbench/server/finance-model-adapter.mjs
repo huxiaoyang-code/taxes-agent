@@ -760,7 +760,17 @@ function findAccountSet(sets, id) {
   return null;
 }
 
-function buildAccountSetPage(sets, page) {
+function accountDirectoryRow(entry) {
+  return {
+    accountSetId: requireProjectedId(entry, "id"),
+    startPeriod: requirePeriod(entry, "start_period"),
+    taxpayerType: enumTokenOf("taxpayer", textOf(entry, "taxpayer_type")) ?? "unknown",
+    accountingStandard: enumTokenOf("standard", textOf(entry, "accounting_standard")) ?? "unknown",
+    hasDisplayName: (textOf(entry, "name") || "").length > 0,
+  };
+}
+
+function buildAccountSetPage(sets, page, rowFor = accountDirectoryRow) {
   const total = listLen(sets);
   const accountSetIds = [];
   const startPeriods = [];
@@ -770,13 +780,12 @@ function buildAccountSetPage(sets, page) {
   for (let i = page.offset; i < total && accountSetIds.length < page.limit; i++) {
     const entry = prop(sets, i);
     // 结构异常 / 不可投影的账套行不静默跳过（那会悄悄漏账套），直接失败，让调用方修根因。
-    const id = requireProjectedId(entry, "id");
-    const startPeriod = requirePeriod(entry, "start_period");
-    accountSetIds.push(id);
-    startPeriods.push(startPeriod);
-    taxpayerTypes.push(enumTokenOf("taxpayer", textOf(entry, "taxpayer_type")) ?? "unknown");
-    accountingStandards.push(enumTokenOf("standard", textOf(entry, "accounting_standard")) ?? "unknown");
-    displayNameFlags.push((textOf(entry, "name") || "").length > 0);
+    const row = rowFor(entry);
+    accountSetIds.push(row.accountSetId);
+    startPeriods.push(row.startPeriod);
+    taxpayerTypes.push(row.taxpayerType);
+    accountingStandards.push(row.accountingStandard);
+    displayNameFlags.push(row.hasDisplayName);
   }
   const returnedCount = accountSetIds.length;
   const hasNextPage = page.offset + returnedCount < total;
@@ -801,6 +810,12 @@ function buildAccountSetPage(sets, page) {
   return { projection: projection.value, projectionDropped: projection.dropped };
 }
 
+// 单账套宿主已通过信封校验的账套结果，按同一分页合同展示目录。
+export function boundAccountDirectory(scoped, args) {
+  const page = buildAccountSetPage([scoped.projection], readPage(args), row => row);
+  return {...scoped, scope:"global", accountSetId:null, ...page};
+}
+
 function buildScopedContextProjection(entry, periods) {
   const periodCount = listLen(periods);
   let open = 0;
@@ -813,11 +828,7 @@ function buildScopedContextProjection(entry, periods) {
   }
   const projection = sanitizeProjection({
     scope: "account_set",
-    accountSetId: requireProjectedId(entry, "id"),
-    startPeriod: requirePeriod(entry, "start_period"),
-    taxpayerType: enumTokenOf("taxpayer", textOf(entry, "taxpayer_type")) ?? "unknown",
-    accountingStandard: enumTokenOf("standard", textOf(entry, "accounting_standard")) ?? "unknown",
-    hasDisplayName: (textOf(entry, "name") || "").length > 0,
+    ...accountDirectoryRow(entry),
     periodCount,
     openPeriodCount: open,
     closedPeriodCount: closed,

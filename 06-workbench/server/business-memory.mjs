@@ -44,19 +44,33 @@ export function resolveBusinessMemoryTarget(target,options={}){
 }
 export function resolveBusinessSessionBinding(options={}){
  const sessionPath=options.sessionPath??process.env.FINANCE_BUSINESS_SESSION;if(!sessionPath||!existsSync(sessionPath))return null;
- let session;try{session=JSON.parse(safeBytes(sessionPath,64*1024));}catch{fail('finance_memory_session_invalid');}
+ const session=readBusinessSessionFile(sessionPath);
  return resolveBusinessMemoryTarget({accountSetId:session.scope?.accountSetId,period:session.scope?.period},{...options,dbPath:options.dbPath??process.env.FINANCE_DATABASE_PATH??session.databasePath,sessionPath});
 }
+export function readBusinessSessionFile(path=process.env.FINANCE_BUSINESS_SESSION){
+ if(!path||!existsSync(path))return null;
+ try{
+  const session=JSON.parse(safeBytes(path,64*1024));
+  if(session?.version==='finance-business-session/1'&&session.scope&&typeof session.databasePath==='string')return session;
+ }catch{/* 业务入口使用统一错误，不回显本机路径。 */}
+ fail('finance_memory_session_invalid');
+}
+function sameProcessSession(start,current){
+ if(!start||!current)return start===current;
+ return ['workspace','host','databasePath','auditDir','memoryPath','sourceRoot'].every(key=>start[key]===current[key])
+  && ['databaseInstanceId','enterpriseKey','accountSetId','period','currency'].every(key=>start.scope[key]===current.scope[key]);
+}
 export function assertBusinessSessionToolTarget(name,args,options={}){
+ if(['finance_query_catalog','skills_list','skills_read','finance_rules','finance_record_contract'].includes(name))return;
  const sessionPath=options.sessionPath??process.env.FINANCE_BUSINESS_SESSION;
- if(!sessionPath||!existsSync(sessionPath)){
+ const session=readBusinessSessionFile(sessionPath);
+ if(Object.hasOwn(options,'startupSession')&&!sameProcessSession(options.startupSession,session))fail('finance_memory_session_restart_required');
+ if(!session){
   if(process.env.FINANCE_REQUIRE_BOUND_READS==='1'&&['finance_query','account_list'].includes(name))fail('finance_memory_session_required');
   return;
  }
- if(['account_context','finance_query_catalog','skills_list','skills_read','finance_rules','finance_record_contract'].includes(name))return;
- let session;try{session=JSON.parse(safeBytes(sessionPath,64*1024));}catch{fail('finance_memory_session_invalid');}
  const expected=resolveBusinessMemoryTarget({accountSetId:session.scope?.accountSetId,period:session.scope?.period},{...options,dbPath:options.dbPath??process.env.FINANCE_DATABASE_PATH??session.databasePath,sessionPath}).scope;
- // 全局企业发现可继续；只查已登记工具的顶层范围，不扫描计算脚本的自由参数或比较期间。
+ // 范围来自本进程绑定与实际账库，只核对已登记的业务参数。
  const scopes=[args?.target,args?.scope,args].filter(value=>value&&typeof value==='object');
  for(const scope of scopes){
   const historicalRead=options.allowHistoricalPeriod===true&&period(scope.period)&&scope.period<expected.period;
