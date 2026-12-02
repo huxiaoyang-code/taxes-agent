@@ -135,9 +135,24 @@ for (const tool of ['legacy_book_import','book_import_incremental']) {
       assert.deepEqual(readDb(config,db=>db.prepare('SELECT code,debit,credit FROM opening_balances WHERE account_set_id=? ORDER BY code').all(id).map(r=>[r.code,r.debit,r.credit])),
         [['1002',81.27,0],['3001',0,81.27]]);
       if (tool==='book_import_incremental') {
-        const append = {source:original.source,batchId:'quarter-preview-append',accountSetId:id,meta:{...meta,start_period:'2025-12'},
+        const append = {source:original.source,batchId:'quarter-preview-append',accountSetId:id,meta,
           texts:{accounts:'code,name,category,direction\n100201,季度备用,资产,debit\n'}};
+        const webPreview = args => fetch(host.apiBase+'/api/import/incremental', {method:'POST',
+          headers:{'content-type':'application/json'},body:JSON.stringify(args)});
+        const preview = await webPreview(append);
+        assert.equal(preview.status,200);
+        assert.equal((await preview.json()).status,'preview');
         assert.equal(typed(await host.call(tool,append)).applied,false);
+        const earlier = {...append,meta:{...meta,start_period:'2025-12'}};
+        const conflict = await webPreview(earlier);
+        assert.equal(conflict.status,409);
+        const reasons = (await conflict.json()).conflicts;
+        assert.deepEqual(reasons.map(row=>[row.code,row.existing,row.incoming]),
+          [['account_set_start_period_mismatch','2026-01','2025-12']]);
+        for (const args of [earlier,{...earlier,mode:'append'}]) {
+          const rejected = await host.call(tool,args);
+          assert.equal(rejected.structuredContent.error.code,'import_conflict',JSON.stringify({mode:args.mode,rejected}));
+        }
       }
     } finally { await host.close(); }
     const reopened = await openQuarterHost(config);
