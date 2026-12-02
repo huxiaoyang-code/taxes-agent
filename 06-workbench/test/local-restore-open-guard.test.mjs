@@ -103,12 +103,44 @@ await suite('explicit directory ancestors are plain before any retained-artifact
   // 也覆盖实际默认打开器：通过目录联接时，无论目标缺失一级还是多级，
   // 扫描、mkdir 及 SQLite 打开都不得触达该目标。
   for(const parts of [['missing-one'],['missing-two','deeper']]){
-   const dir=join(alias,...parts),code=`import assert from 'node:assert/strict';import fs from 'node:fs';import {syncBuiltinESMExports,registerHooks} from 'node:module';let scans=0,mkdirs=0,callbacks=0,instrumented=0;globalThis.__restoreOpenCount=0;const list=fs.readdirSync,mkdir=fs.mkdirSync;
-// Count immediately before the actual constructors; node:sqlite named exports
-// cannot be replaced with syncBuiltinESMExports. Keep all admission code intact.
-const hooks=registerHooks({load(url,context,next){const r=next(url,context);if(url.endsWith('/server/db.mjs')||url.endsWith('/server/local-restore-control.mjs')){let source=String(r.source);for(const expression of ['new DatabaseSync(DB_FILE)','new DatabaseSync(path,{readOnly:true})'])if(source.includes(expression)){source=source.replace(expression,'(globalThis.__restoreOpenCount++, '+expression+')');instrumented++;}return {...r,source};}return r;}});
-fs.readdirSync=function(...v){scans++;return list.apply(fs,v);};fs.mkdirSync=function(...v){mkdirs++;return mkdir.apply(fs,v);};syncBuiltinESMExports();let error;try{const D=await import('./server/db.mjs');callbacks++;D.db.close();}catch(e){error=e.code??e.message;}finally{hooks.deregister();}
-const opens=globalThis.__restoreOpenCount;assert.equal(instrumented,2);assert.equal(error,'restore_target_binding_mismatch');assert.deepEqual({scans,mkdirs,opens,callbacks},{scans:0,mkdirs:0,opens:0,callbacks:0});assert.equal(fs.existsSync(process.env.WORKBENCH_DATA_DIR),false);console.log(JSON.stringify({error,scans,mkdirs,opens,callbacks}));`;
+   const dir=join(alias,...parts),code=`
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import {syncBuiltinESMExports} from 'node:module';
+
+// 在隔离子进程首次导入 SQLite 前监测构造器，失败的开库尝试也会计数。
+let opens = 0;
+const sqlite = process.getBuiltinModule('node:sqlite');
+sqlite.DatabaseSync = class extends sqlite.DatabaseSync {
+  constructor(...args) {
+    opens++;
+    super(...args);
+  }
+};
+const {DatabaseSync} = await import('node:sqlite');
+const control = new DatabaseSync(':memory:');
+try { assert.equal(control.prepare('SELECT 1 AS value').get().value, 1); }
+finally { control.close(); }
+assert.equal(opens, 1, '正常打开内存库应计数一次');
+opens = 0;
+
+let scans = 0, mkdirs = 0, callbacks = 0;
+const list = fs.readdirSync, mkdir = fs.mkdirSync;
+fs.readdirSync = function(...args) { scans++; return list.apply(this, args); };
+fs.mkdirSync = function(...args) { mkdirs++; return mkdir.apply(this, args); };
+syncBuiltinESMExports();
+let error;
+try {
+  const {db} = await import('./server/db.mjs');
+  callbacks++;
+  db.close();
+} catch (e) {
+  error = e.code ?? e.message;
+}
+assert.equal(error, 'restore_target_binding_mismatch');
+assert.deepEqual({scans,mkdirs,opens,callbacks}, {scans:0,mkdirs:0,opens:0,callbacks:0});
+assert.equal(fs.existsSync(process.env.WORKBENCH_DATA_DIR), false);
+console.log(JSON.stringify({error,scans,mkdirs,opens,callbacks}));`;
    const denied=await child(['--input-type=module','-e',code],{env:{WORKBENCH_DATA_DIR:dir}});assert.equal(denied.code,0,denied.out+denied.err);assert.equal(denied.closed,true);assert.equal(fs.existsSync(join(owned,parts[0])),false);
   }
   for(const dir of [owned,join(owned,'nested')])for(const suffix of ['','-wal','-shm','-journal'])assert.equal(fs.existsSync(join(dir,'workbench.db'+suffix)),false);
