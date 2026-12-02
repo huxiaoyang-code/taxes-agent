@@ -18,7 +18,7 @@ import { basename, dirname, join, resolve, isAbsolute, posix } from "node:path";
 import { callBackend, callBuiltinQueryCatalog, callBuiltinRead, callBuiltinWrite, backendInfo, BackendError, ModelTransportError } from "./backend.mjs";
 import { CANONICAL_QUERY_NODES, isModelEnvelope, validateModelEnvelope } from "./finance-model-transport.mjs";
 import { TOOL_BY_NAME, validateArgs, ToolCallError, MODEL_PLAIN_TOOL_NAMES, MODEL_WRITE_TOOL_NAMES } from "./tools.mjs";
-import { assertWorkbenchFile, canRunBuiltinImport, checkWorkbenchBinding, isBuiltinAccountWrite, isBuiltinLedgerQuery, loadFinanceMcpService, readWorkspaceDatabaseBinding, selectBuiltinWriteWorkspace, verifyWorkspaceDatabasePath } from '../../../../06-workbench/server/finance-mcp-facade.mjs';
+import { assertImportArgumentsMatchOwner, assertWorkbenchFile, canRunBuiltinImport, checkWorkbenchBinding, isBuiltinAccountWrite, isBuiltinLedgerQuery, loadFinanceMcpService, readWorkspaceDatabaseBinding, selectBuiltinWriteWorkspace, verifyWorkspaceDatabasePath } from '../../../../06-workbench/server/finance-mcp-facade.mjs';
 import {listDirectTools,directTools} from './direct-tool-catalog.mjs';
 import {FINANCE_MCP_DISCOVERY} from '../../hosts/shared/task-routing.mjs';
 import {boundDatabaseError, loadBusinessHost} from '../../hosts/shared/business-session-binding.mjs';
@@ -287,8 +287,11 @@ async function preflightTool(name,args={}) {
   if (sessionRestartRequired) throw new ToolCallError('finance_memory_session_restart_required', restartMessage);
   const selection = contextQueries.has(name) ? resolveContextAccountSelection(name,args) : undefined;
   const targetArgs = selection ? {...args,accountSetId:selection.accountSetId} : args;
+  const boundImport = Boolean(startupSession && canRunBuiltinImport(name));
+  const boundHttpImport = boundImport && !builtinModelBackend;
   // 和工作区只读核库一样，给并发冷启动时的 SQLite 日志恢复最多一秒。
-  try{assertBusinessSessionToolTarget(name,targetArgs,{allowHistoricalPeriod,startupSession,busyTimeoutMs:builtinModelBackend?1000:0});}
+  try{assertBusinessSessionToolTarget(name,targetArgs,{allowHistoricalPeriod,startupSession,busyTimeoutMs:builtinModelBackend?1000:0,
+    importScopeAtReceiver:boundHttpImport});}
   catch(error){
     if(error.code==='finance_memory_session_required')throw new ToolCallError(error.code,'请先绑定企业账套，再启动宿主查账。');
     if(error.code==='finance_memory_session_restart_required'){
@@ -307,11 +310,10 @@ async function preflightTool(name,args={}) {
   if (builtinModelBackend && isBuiltinAccountWrite(name) && !startupSession) {
     throw new ToolCallError('finance_memory_session_required','请先绑定企业账套，再启动宿主写账。');
   }
-  const boundImport = Boolean(startupSession && canRunBuiltinImport(name));
   if (accountQueries.has(name) || (startupSession && isBuiltinAccountWrite(name)) || boundImport) {
     await assertStartupDatabase(name,args);
   }
-  return {spec, selection, boundImport};
+  return {spec, selection, boundImport, boundHttpImport};
 }
 // 资料工具可以在首次建账前使用；会读取或向计算脚本提供实际账库的入口须核对同一现场。
 function usesWorkspaceDatabase(name, args) {
@@ -325,8 +327,7 @@ function usesWorkspaceDatabase(name, args) {
 }
 
 async function callTool(name, args = {}, executionOptions={}) {
-  const {spec, selection, boundImport}=await preflightTool(name,args);
-  const boundHttpImport = boundImport && !builtinModelBackend;
+  const {spec, selection, boundImport, boundHttpImport}=await preflightTool(name,args);
   const contextTool = selection !== undefined;
   const accountQuery = accountQueries.has(name);
   const boundModelRead = contextTool || isBuiltinLedgerQuery(name);
@@ -445,6 +446,14 @@ async function callTool(name, args = {}, executionOptions={}) {
       workspace:workspaceHost.workspace, databasePath:workspaceHost.databasePath});
   }
   else result = await callBackend(name, payload, CATALOG, executionOptions);
+  if (boundHttpImport && result?.error?.code === 'model_scope_mismatch' && result.applied === false) {
+    // 工作台确认未执行后，显式参数与启动企业不符仍返回原宿主错误；库中批次归属错误沿用模型回包。
+    try { assertImportArgumentsMatchOwner(name,payload,startupSession.scope); }
+    catch (error) {
+      if (error.code !== 'finance_memory_session_conflict') throw error;
+      throw new ToolCallError(error.code,'finance_memory_session_invalid');
+    }
+  }
   if (selection?.failure && result?.ok) return selection.failure;
   if (accountQuery && (result?.ok || boundDirectory && result.scope === 'account_set')) {
     if (result.accountSetId !== startupSession.scope.accountSetId) throw new ToolCallError('model_scope_mismatch','结果不属于当前绑定账套。');

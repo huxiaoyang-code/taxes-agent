@@ -41,15 +41,31 @@ test('已绑定的旧配置和带令牌宿主经原工作台建账、重放与�
         const row={name:req.url.slice('/agent/model-tools/'.length), operation:req.headers['x-workbench-operation-id'],
           account:req.headers['x-workbench-expected-account-set'], accepted, token:credential!==undefined};
         const hash=createHash('sha256');
+        let digest;
+        function record() {
+          if (!digest || !res.writableFinished) return;
+          appendFileSync(process.env.BOUND_IMPORT_TRACE,JSON.stringify({...row,status:res.statusCode,digest})+'\\n');
+          digest=undefined;
+        }
         req.on('data',chunk=>hash.update(chunk));
-        req.on('end',()=>appendFileSync(process.env.BOUND_IMPORT_TRACE,JSON.stringify({...row,digest:hash.digest('hex')})+'\\n'));
-        if (!accepted) {res.writeHead(403).end();return true;}
+        req.on('end',()=>{digest=hash.digest('hex');record();});
+        res.once('finish',record);
+        if (!accepted) {req.on('end',()=>res.writeHead(403).end());return true;}
       }
       return Reflect.apply(emit,this,[event,...args]);
     };`);
   const web = await startServer({root,env:{...env,HOST:'127.0.0.1',WORKBENCH_DATA_DIR:data,FINANCE_DATABASE_PATH:database,
     BOUND_IMPORT_TRACE:trace,NODE_OPTIONS:'--require '+JSON.stringify(auth.replaceAll('\\','/'))}});
   const traceRows = () => readFileSync(trace,'utf8').trim().split('\n').filter(Boolean).map(line=>JSON.parse(line));
+  async function receivedCall(call,name,body,status) {
+    const count = traceRows().length;
+    const reply = await call(name,body);
+    const rows = traceRows();
+    assert.equal(rows.length,count+1,name+' 应到达原工作台一次。'+reply.text);
+    const last = rows.at(-1);
+    assert.deepEqual([last.name,last.status,last.digest],[name,status,digest(body)]);
+    return reply;
+  }
   function host(label, id, {builtin=false, dbPath=database, endpoint=web.base}={}) {
     const cwd = join(root,label);
     const args = ['--host','claude-code','--node',process.execPath,'--database',dbPath,'--api-base',endpoint,'--out',cwd];
@@ -77,6 +93,8 @@ test('已绑定的旧配置和带令牌宿主经原工作台建账、重放与�
     const calleeA = host('token-a',1,{builtin:true}), calleeB = host('legacy-b',2);
     const snapshot = () => JSON.stringify({
       accounts:db.prepare('SELECT id,name FROM account_sets ORDER BY id').all(),
+      enterprises:db.prepare('SELECT * FROM import_enterprise_account_sets ORDER BY account_set_id').all(),
+      openings:db.prepare('SELECT * FROM opening_balances ORDER BY account_set_id,code').all(),
       vouchers:db.prepare('SELECT id,account_set_id,status FROM vouchers ORDER BY id').all(),
       batches:db.prepare('SELECT * FROM import_batches ORDER BY batch_id').all(),
       audit:db.prepare('SELECT operation_id,state FROM audit_operations ORDER BY operation_id,attempt').all(),
@@ -84,9 +102,9 @@ test('已绑定的旧配置和带令牌宿主经原工作台建账、重放与�
 
     // 用原操作号核对已建账结果。正文省略 accountSetId 时不能给导入补上编号，或改变原操作指纹。
     for (const [bound,token,name,body,id] of [[calleeA,'synthetic-import','account_set_create',createA,1],
-        [calleeB,'','legacy_book_import',legacyB,2]]) {
+        [calleeB,'','legacy_book_import',legacyB,2],[calleeB,'synthetic-import','legacy_book_import',legacyB,2]]) {
       await withClient(bound,token,async call=>{
-        const result = await call(name,body);
+        const result = await receivedCall(call,name,body,200);
         assert.equal(result.structured.accountSetId,id,result.text);
         const received = traceRows().at(-1);
         assert.ok(received.account,'已绑定的兼容调用必须向原工作台证明账套');
@@ -130,6 +148,16 @@ test('已绑定的旧配置和带令牌宿主经原工作台建账、重放与�
     assert.ok(attempt,'合成凭证须先留存真正的待审依据');
     const review = savePostingReview(db,1,attempt,{operator:'合成复核会计',reason:'核对合成凭证借贷与日期'},'确认 '+attempt);
     const approved = {...own,operationId:review.approvedOperationId};
+    const crossCompany = {source:{...own.source,...company('B')}};
+    const foreignRequests = [
+      ['account_set_create',{...createA,enterprise:company('C'),operationId:'foreign-create'}],
+      ['legacy_book_import',{...legacyB,enterprise:company('C'),operationId:'foreign-import'}],
+      ['book_import_incremental',{...approved,...crossCompany}],
+      ['book_import_incremental',{...approved,enterprise:company('B')}],
+      ['book_import_incremental',{...original,...crossCompany}],
+      ['book_import_incremental',{...preview,account_set_id:'0002',dryRun:false}],
+    ];
+    const conflictingAliases = {...approved,...crossCompany,account_set_id:'0002'};
     const clone = join(root,'clone.db');
     db.prepare('VACUUM INTO ?').run(clone);
     const otherFile = host('other-file',1,{dbPath:clone});
@@ -159,21 +187,53 @@ test('已绑定的旧配置和带令牌宿主经原工作台建账、重放与�
     });
     await withClient(calleeA,'synthetic-wrong',async call=>{
       for (const [name,args] of [['account_set_create',createA],['legacy_book_import',{...legacyB,enterprise:company('A')}],
-          ['book_import_incremental',approved],['book_import_incremental',{...approved,batchId:foreign.batchId}]]) {
-        const result = await call(name,args);
+          ['book_import_incremental',approved],['book_import_incremental',{...approved,batchId:foreign.batchId}],
+          ...foreignRequests,['book_import_incremental',conflictingAliases]]) {
+        const result = await receivedCall(call,name,args,403);
         assert.equal(result.structured.error,'backend_http_error',result.text);
-        assert.equal(traceRows().at(-1).accepted,false);
       }
     });
-    await withClient(calleeA,'synthetic-import',async call=>{
-      for (const [name,args] of [['account_set_create',{...createA,enterprise:company('C')}],
-          ['legacy_book_import',{...legacyB,enterprise:company('C')}],
-          ['book_import_incremental',{...approved,source:{...approved.source,...company('B')}}]]) {
+    // 三个工具的嵌套企业冲突都在原工作台鉴权、接收原正文和模型快照预算之后判定。
+    for (const [token,status] of [['synthetic-wrong',403],['synthetic-import',200]]) {
+      await withClient(calleeA,token,async call=>{
+        for (const [name,args] of foreignRequests.slice(0,3)) {
+          const body = {...args,note:'x'.repeat(4*1024*1024)};
+          const reply = await receivedCall(call,name,body,status);
+          if (status===403) assert.equal(reply.structured.error,'backend_http_error',reply.text);
+          else {
+            assert.equal(reply.structured.error?.code,'model_arguments_invalid',reply.text);
+            assert.equal(reply.structured.applied,false);
+          }
+        }
+        const bytes = {...original,...crossCompany,operationId:'http-over-before-scope',note:''};
+        const padding = 5_000_001-JSON.stringify(bytes).length;
+        bytes.note = '\t'.repeat(Math.floor(padding/2))+'x'.repeat(padding%2);
+        const over = await receivedCall(call,'book_import_incremental',bytes,status===403?403:400);
+        assert.equal(over.structured.error,'backend_http_error',over.text);
+        // 冻结版的顶层 camelCase 编号冲突仍由通用宿主预检返回。
+        const count = traceRows().length;
+        const conflict = await call('book_import_incremental',{...approved,accountSetId:2});
+        assert.equal(conflict.structured.error,'finance_memory_session_conflict',conflict.text);
+        assert.equal(traceRows().length,count);
+      });
+    }
+    await withClient(calleeA,'',async call=>{
+      const count = traceRows().length;
+      for (const [name,args] of foreignRequests) {
         const denied = await call(name,args);
-        assert.equal(denied.isError,true,denied.text);
-        assert.ok(denied.structured.error==='finance_memory_session_conflict' ||
-          denied.structured.error?.code==='model_scope_mismatch',denied.text);
+        assert.equal(denied.structured.error,'finance_memory_session_conflict',denied.text);
       }
+      assert.equal(traceRows().length,count,'显式内置宿主在本地核对归属');
+    });
+    await withClient(calleeA,'synthetic-import',async call=>{
+      for (const [name,args] of foreignRequests) {
+        const denied = await receivedCall(call,name,args,200);
+        assert.equal(denied.isError,true,denied.text);
+        assert.equal(denied.structured.error,'finance_memory_session_conflict',denied.text);
+      }
+      const invalid = await receivedCall(call,'book_import_incremental',conflictingAliases,200);
+      assert.equal(invalid.structured.error?.code,'account_set_id_conflict',invalid.text);
+      assert.equal(invalid.structured.applied,false);
       for (const dryRun of [true,false]) {
         const args = {...approved,batchId:foreign.batchId,dryRun};
         const denied = await call('book_import_incremental',args);
@@ -214,13 +274,13 @@ test('已绑定的旧配置和带令牌宿主经原工作台建账、重放与�
       for (const [token,reason] of [['synthetic-import','finance_workbench_restart_required'],['wrong','backend_http_error']]) {
         await withClient(previous,token,async call=>{
           for (const [name,args] of [['account_set_create',createA],['legacy_book_import',{...legacyB,enterprise:company('A')}],
-              ['book_import_incremental',approved]]) {
+              ['book_import_incremental',approved],...foreignRequests.slice(0,3)]) {
             const result = await call(name,args);
             assert.equal(result.structured.error,reason,result.text);
           }
         });
       }
-      assert.equal(oldAuth,6);
+      assert.equal(oldAuth,12);
       assert.equal(oldWrites,0);
     } finally {
       release();

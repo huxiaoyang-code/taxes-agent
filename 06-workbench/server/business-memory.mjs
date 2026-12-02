@@ -85,8 +85,8 @@ export function assertBusinessSessionToolTarget(name,args,options={}){
   return;
  }
  const expected=resolveBusinessMemoryTarget({accountSetId:session.scope?.accountSetId,period:session.scope?.period},{...options,dbPath:options.dbPath??process.env.FINANCE_DATABASE_PATH??session.databasePath,sessionPath}).scope;
- // 建账与导入的企业身份位于嵌套参数中，预检和正式导入都沿用启动绑定。
- assertImportArgumentsMatchOwner(name,args,expected);
+ // 兼容导入由工作台鉴权并校验原参数后核对归属。宿主的通用顶层范围仍须预检。
+ if (!options.importScopeAtReceiver) assertImportArgumentsMatchOwner(name,args,expected);
  // 范围来自本进程绑定与实际账库，只核对已登记的业务参数。
  const scopes=[args?.target,args?.scope,args].filter(value=>value&&typeof value==='object');
  for(const scope of scopes){
