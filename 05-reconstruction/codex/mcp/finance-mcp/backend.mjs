@@ -19,7 +19,7 @@ import {
   validateModelEnvelope,
 } from "./finance-model-transport.mjs";
 import { MODEL_PLAIN_TOOL_NAMES, MODEL_WRITE_TOOL_NAMES } from "./tools.mjs";
-import { callBuiltinFinanceQueryCatalog, callBuiltinFinanceContext, callBuiltinFinanceQuery, isBuiltinLedgerQuery, matchesRequestedQuery, loadFinanceMcpCatalog, checkWorkbenchBinding } from '../../../../06-workbench/server/finance-mcp-facade.mjs';
+import { callBuiltinFinanceQueryCatalog, callBuiltinFinanceContext, callBuiltinFinanceQuery, callBuiltinFinanceWrite, isBuiltinLedgerQuery, matchesRequestedQuery, loadFinanceMcpCatalog, checkWorkbenchBinding } from '../../../../06-workbench/server/finance-mcp-facade.mjs';
 const { annotateFinanceCall } = await loadFinanceMcpCatalog();
 
 const API_BASE = String(process.env.FINANCE_API_BASE ?? "http://127.0.0.1:8787").replace(/\/+$/, "");
@@ -111,6 +111,23 @@ export async function callBuiltinRead(name, args, options) {
     throw modelFailure('backend_http_error', false);
   }
   return checkedModelResult(name, args, validateModelEnvelope(result), false, options.expectedScope);
+}
+
+export async function callBuiltinWrite(name, args, options) {
+  let result;
+  try {
+    result = await callBuiltinFinanceWrite(name, args, options);
+  } catch (error) {
+    if (error.code === 'finance_workbench_database_mismatch') {
+      throw new BackendError(error.code, '实际账库与启动时的工作区绑定不符，请核对账库和账套。');
+    }
+    if (error.code === 'finance_target_readonly') throw new BackendError(error.code, '此宿主以只读模式启动。');
+    if (error.code === 'finance_target_unavailable' || [5,6].includes(error.errcode & 255)) {
+      throw new BackendError('finance_target_unavailable', '账库暂时忙，请稍后重试。');
+    }
+    throw modelFailure('backend_http_error', true);
+  }
+  return checkedModelResult(name, args, validateModelEnvelope(result), true);
 }
 
 /**

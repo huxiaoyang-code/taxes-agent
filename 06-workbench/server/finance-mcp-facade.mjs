@@ -8,6 +8,7 @@ export {
 export { PAGE_LIMIT, matchesRequestedQuery, isBuiltinLedgerQuery } from './query-view-contract.mjs';
 export { assertWorkbenchFile, checkWorkbenchBinding } from './workbench-endpoint-binding.mjs';
 export { readWorkspaceDatabaseBinding, verifyWorkspaceDatabasePath } from './workspace-database-identity.mjs';
+export { selectBuiltinWriteWorkspace } from './workbench-database-handle.mjs';
 
 // 旧信封入口也经本门面加载。按需取得目录和恢复合同，保持独立校验的冷启动行为。
 export function loadFinanceMcpCatalog() {
@@ -32,6 +33,20 @@ export async function callBuiltinFinanceContext(name, args, options) {
 export async function callBuiltinFinanceQuery(name, args, options) {
   const { callBuiltinFinanceQuery } = await import('./finance-builtin-queries.mjs');
   return callBuiltinFinanceQuery(name, args, options);
+}
+
+const accountWrites = new Set([
+  'account_create','opening_balance_set','asset_create','asset_update',
+  'auxiliary_entity_create','auxiliary_entity_update','auxiliary_requirement_set','auxiliary_allocate',
+]);
+export function isBuiltinAccountWrite(name) {
+  return accountWrites.has(name);
+}
+
+export async function callBuiltinFinanceWrite(name, args, options) {
+  if (!isBuiltinAccountWrite(name)) throw Error('model_tool_unknown');
+  const { callBuiltinFinanceWrite } = await import('./finance-builtin-writes.mjs');
+  return callBuiltinFinanceWrite(name, args, options);
 }
 
 export async function loadFinanceMcpRecovery() {

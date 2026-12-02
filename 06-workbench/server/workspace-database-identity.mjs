@@ -77,13 +77,14 @@ function publishIdentity(workspace, databasePath, bindings, current) {
   }
 }
 
-export function verifyWorkspaceDatabase(workspace, databasePath, db, {remember = true, expectedInstanceId, creating = false} = {}) {
+export function verifyWorkspaceDatabase(workspace, databasePath, db, {remember = true, expectedInstanceId, expectedScope, creating = false} = {}) {
   // 首次建库的拥有者在正式登记后才释放创建标记。其他进程不能提前接管半成品。
   if (!creating && lstatSync(join(dirname(databasePath), '.local-batch-create'), {throwIfNoEntry:false})) {
     throw Object.assign(new Error('账库尚未完成首次创建，请核对创建结果后再打开。'), {code:'workbench_database_creation_incomplete'});
   }
   const bindings = workspaceBindings(workspace, databasePath);
-  const opened = db.prepare('PRAGMA database_list').all().find(row => row.name === 'main')?.file;
+  // location 直接读取 SQLite 句柄元数据，在受审计的提交回调里也无需放宽 SQL 授权。
+  const opened = db.location();
   if (!samePath(opened, databasePath)) throw mismatch();
   const {dev, ino} = plainRestorePath(resolve(opened));
   let instances;
@@ -100,6 +101,8 @@ export function verifyWorkspaceDatabase(workspace, databasePath, db, {remember =
   const current = {version:1, databasePath:realpathSync.native(databasePath), instanceId:instances[0].instance_id, dev, ino};
   if (expectedInstanceId !== undefined && expectedInstanceId !== current.instanceId) throw mismatch();
   if (bindings.pin) assertPin(bindings.pin, current);
+  if (expectedScope && (!bindings.scope ||
+      ['databaseInstanceId','enterpriseKey','accountSetId','period'].some(key => bindings.scope[key] !== expectedScope[key]))) throw mismatch();
   if (bindings.scope) {
     const {databaseInstanceId, accountSetId, enterpriseKey} = bindings.scope;
     if (databaseInstanceId !== current.instanceId) throw mismatch();

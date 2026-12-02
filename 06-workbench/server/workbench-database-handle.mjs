@@ -6,14 +6,30 @@ import { assertRestoreOpenPath, plainRestorePath, restorePathKey } from './local
 import { openWithoutCreating, readWorkspaceDatabaseBinding, verifyWorkspaceDatabase } from './workspace-database-identity.mjs';
 export { openWithoutCreating };
 const startup = new AsyncLocalStorage();
+let builtinWorkspace;
 
-export function withWorkbenchDatabase(databasePath, db, load, {readSnapshot = false} = {}) {
-  return startup.run({databasePath, db, readSnapshot}, load);
+// 仅由 stdio 在核对启动配置后设置。其他直接业务先加载会计模块时也要使用该现库。
+export function selectBuiltinWriteWorkspace(workspace, databasePath) {
+  if (builtinWorkspace && (workspace !== builtinWorkspace.workspace || databasePath !== builtinWorkspace.databasePath)) mismatch();
+  builtinWorkspace = Object.freeze({workspace, databasePath});
+}
+
+export function currentBuiltinWriteWorkspace() {
+  return startup.getStore() ? null : builtinWorkspace;
+}
+
+export function withWorkbenchDatabase(databasePath, db, load, {readSnapshot = false, existingWrite = false} = {}) {
+  return startup.run({databasePath, db, readSnapshot, existingWrite}, load);
 }
 
 export function workbenchReadSnapshotPath() {
   const target = startup.getStore();
   return target?.readSnapshot ? target.databasePath : null;
+}
+
+export function workbenchExistingWritePath() {
+  const target = startup.getStore();
+  return target?.existingWrite ? target.databasePath : null;
 }
 
 export function currentWorkbenchDatabase(databasePath) {
