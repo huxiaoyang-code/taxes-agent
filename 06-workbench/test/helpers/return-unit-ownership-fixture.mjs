@@ -28,6 +28,15 @@ export function noteUnitCases({enterprise,month,amounts}) {
     sample('上期抬头下只写了无主语的单位',['上期说明','金额单位：元'],2,1,scopeIssue),
     sample('通用文种「本表编制说明」下的本表声明',['本表编制说明',note],2,1),
     sample('已印元后 A3 又声明本表单位待确认',[title,note,'本表单位待确认'],2,1,scopeIssue),
+    ...['上季度增值税申报表','去年同期增值税申报表','第三方报价单','须经审批后方可适用',
+        '用途无法核实的任意标题','另一家器材有限公司增值税申报表',enterprise+'第一分公司增值税申报表',
+        '增值税申报表（2025年9月）'].map(caption=>sample(caption,[caption,note],2,1,scopeIssue)),
+    sample('准确企业及年月均与五笔原文吻合',[enterprise+'增值税申报表（'+month+'）',note],2,1),
+    sample('条件印在独立声明之后',['本期增值税申报表',note,'须经审批后方可适用'],2,1,scopeIssue),
+    sample('左右并列的本期、上季度分别印元和万元，计划只引本期',[
+      '本期增值税申报表,上季度增值税申报表',note+',备注：本表金额均以万元列示'],2,1),
+    sample('同一对表头，引用上季度的万元',[
+      '本期增值税申报表,上季度增值税申报表',note+',备注：本表金额均以万元列示'],2,2,scopeIssue),
   ];
 }
 

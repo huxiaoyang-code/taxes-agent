@@ -217,7 +217,8 @@ function scalarMetadata(label) {
 }
 
 // 只有指向某一期间、对象、栏次或附带条件的抬头才能限定邻格。普通标题和分隔线不产生作用域。
-const otherSection=/上期|上月|上年|前期|往期|历史|原申报|更正前|受托|代理|代办|对方|他方|供应商|客户|[购销](?:买|售)?方|扣缴义务人|示例|样例|样表|范例|举例|例如|演示|附表|(?:另(?:一[份张个]?)?|其他)(?:报|申报)?表/u;
+const otherSection=/(?:上|前|下|往)(?:一|个)?(?:年度?|季度?|月|期)|去年|明年|历史|原申报|更正前|受托|代理|代办|对方|他方|第三方|供应商|客户|[购销](?:买|售)?方|扣缴义务人|示例|样例|样表|范例|举例|例如|演示|附表|(?:另(?:一[份张个]?)?|其他)(?:报|申报)?表/u;
+const conditional=/方可|方能|才(?:能|可|生效)|(?:需|须|尚待|有待).*(?:审批|核准|确认|同意|签章)|(?:批准|审批|核准|签章)后(?:适用|生效)/u;
 const qualification=/仅|只(?:限|供|适用)|不(?:适用|采用|计入|包含|含|属)|除外|以外|例外|假设|如果|若|专用|适用范围|限定|部分|专栏/u;
 const unsettled=/可能|或许|暂定|待(?:核|定|确|明)|未(?:定|知|核|明|确认|确定)|不确定|不一定|另行(?:核|定|确)|(?:需|须|有待)确认|以.+为准/u;
 const basis=/金额|税额|币种|币别|尺度|口径|计量|度量|换算|单位(?!名称|全称|代码|地址|电话|联系人|负责人)/u;
@@ -227,20 +228,47 @@ const tableSubject=/(?:[本全整该此](?:申报|报)?表|主表|表中|表内|
 const separator=/^[\p{Pd}_=*·.…─━]{2,}$/u;
 const documentTitle=/^(?:标题|(?:文件|报表|表单|表格|文档|表)(?:名(?:称)?|标题))$/u;
 const subdivision=/(?:[区组类栏]|组别|类别|栏目|栏位|分部)(?:的?(?:资料|信息|说明|附注|备注|口径))?$/u;
+const formTitle=/增值税(?:及附加税费|纳税)?申报(?:主|原)?表/u;
+const neutralCaption=/^(?:本期|当期|当前|本月|本次|合成|验收用|报送|月度|业务|工作|原始|本表|填写|填表|编表|制表|编制|资料来源|异形)*(?:资料(?:汇总|[甲乙丙丁])?|底表|月报|说明|附注|须知)$/u;
+function printedTitleOwner(title,{name,period}) {
+  let words=title;
+  if (name) words=words.replaceAll(name,'');
+  let otherMonth=false;
+  words=words.replace(/\d{4}[-/.年]\d{1,2}月?/gu,date=>{
+    if (!period || taxMonth(date)!==period) otherMonth=true;
+    return '';
+  });
+  if (otherMonth) return 'external';
+  words=words.replace(/[()《》]/gu,'');
+  if (formTitle.test(words)) {
+    const rest=words.replace(formTitle,'');
+    if (/^(?:本期|当期|当前|本月|本次|合成|验收用|一般纳税人适用|填表说明|附注)*$/u.test(rest)) return;
+  } else {
+    if (!words || neutralCaption.test(words)) return;
+  }
+  if (otherSection.test(words) || /公司|企业|事务所|合作社|营业部|分支机构/u.test(words)) return 'external';
+  // 资料集的短题签只标明分区。单位须另有独立、明示本表的主语；带时期或条件的题签仍待核。
+  const collection=/^(\p{Script=Han}{2,6})(?:资料汇总|材料汇编)$/u.exec(words);
+  if (collection && !/[年月季周期日方须需待限审]/u.test(collection[1])) return 'section';
+  return 'unverified';
+}
 function unresolvedBasis(text) {
   return basis.test(text) && unsettled.test(text) && (!otherSection.test(text) || currentUnsettled.test(text));
 }
 function qualifiesPrevious(part) {
   if (!part) return false;
   const text=noteLabel.test(part.label) ? part.inline ?? '' : part.text;
-  return unresolvedBasis(text) || (backReference.test(text) && (otherSection.test(text) || qualification.test(text))) ||
+  return unresolvedBasis(text) || conditional.test(text) || (backReference.test(text) && (otherSection.test(text) || qualification.test(text))) ||
     /^(?:仅|只)(?:作|供|限|用于|适用于)|^不适用于(?:本表|本期)/u.test(text);
 }
 function declarationOwner({label,field,inline}) {
   if (field==='otherPeriod' || field==='otherParty' && /(?:名称|全称|识别号|税号|代码)$/u.test(label)) return 'externalField';
   if (field==='otherParty') return /(?:金额|税额|货币|计量|计价)单位$/u.test(label) ? undefined : 'external';
   if (field || noteLabel.test(label)) return;
-  const title=inline ? label+':'+inline : label;
+  const title=documentTitle.test(label) ? inline : inline ? label+':'+inline : label;
+  if (!title || separator.test(title)) return;
+  // 具名表可能先于纳税人、所属期印出。等取到同一张表的原文后再定归属。
+  if (formTitle.test(title) && !basis.test(title)) return {title};
   if (otherSection.test(title)) {
     // 另一期间或主体自己已写完的金额声明不接管下一格的新声明。
     if (basis.test(title) && (unsettled.test(title) || /列示|填列|列报|折算为|换算为/u.test(title))) return;
@@ -248,9 +276,10 @@ function declarationOwner({label,field,inline}) {
   }
   const role=amountRole(label);
   if (amounts.includes(role)) return role;
-  if (role || qualification.test(title) ||
+  if (role || qualification.test(title) || conditional.test(title) ||
       (unsettled.test(title) && (basis.test(title) || /适用|归属|条件|主体|期间|范围/u.test(title)))) return 'unverified';
   if (subdivision.test(label) && unitColumnScope(label)!=='table') return 'section';
+  return {title};
 }
 
 // 同格的姓名、税期和独立声明可以分别印出。声明后的条件和主语保留在原句，不从长句中截取“金额单位”。
@@ -326,14 +355,7 @@ function readScopeMetadata(rows,scope,money,context,{planned=false,margin=false}
     const exception=[valuePart.right,below(valuePart)].some(qualifiesPrevious);
     if (!owners.size && !exception) return readMoneyStatement(text,location,context,money);
     return readMoneyStatement(text,location,context,{measure(value,scope,at,options) {
-      // 他方名称、历史日期各有自己的取值。邻格若明示本表或具体金额栏，可独立取证。
-      const explicit=scope!=='table' || tableSubject.test(text);
-      const applicable=[...owners].filter(owner=>!explicit || (owner!=='externalField' && owner!=='section'));
-      if (exception || applicable.length>1 || applicable.includes('unverified') || applicable.includes('section')) throw amountScopeError(at);
-      const [owner]=applicable;
-      if (owner==='external' || owner==='externalField') return;
-      if (owner && explicit && owner!==scope) throw amountScopeError(at);
-      money.measure(value,owner ?? scope,at,options);
+      context.declarations.push({value,scope,at,options,owners,exception,explicit:scope!=='table' || tableSubject.test(text)});
     }});
   }
   function rowBelow(part) {
@@ -376,7 +398,7 @@ function readScopeMetadata(rows,scope,money,context,{planned=false,margin=false}
           throw locatedError('vat_form_scope_unverified',location);
         if (planned && !separator.test(text)) {
           captionColumns.add(location.column);
-          if (!owner && !documentTitle.test(label)) unclaimed.push(part);
+          if ((!owner || owner.title) && !documentTitle.test(label)) unclaimed.push(part);
         }
         continue;
       }
@@ -425,8 +447,30 @@ function readScopeMetadata(rows,scope,money,context,{planned=false,margin=false}
       scope[field]=value;
     }
     // 表头之前可有一个独立标题。其余未解释的列、数值和键值数据不能随选定表头而跳过。
-    const unexpected=unclaimed.find(p=>p.inline || !/\p{L}/u.test(p.text) || captionColumns.size>1);
-    if (unexpected) throw locatedError('source_read_plan_skipped_data',unexpected.location);
+    for (const part of unclaimed) if (part.inline || !/\p{L}/u.test(part.text) || captionColumns.size>1)
+      context.unclaimed.push(part);
+  }
+}
+
+function resolvePrintedTitles({declarations,unclaimed},rows,money) {
+  const first=rows[0]?.row;
+  const name=rows.every(({row})=>row.taxpayerName===first.taxpayerName) ? first?.taxpayerName : undefined;
+  const period=rows.every(({row})=>row.period===first.period) ? first?.period : undefined;
+  const original={name,period};
+  for (const part of unclaimed) if (printedTitleOwner(part.text,original)==='unverified')
+    throw locatedError('source_read_plan_skipped_data',part.location);
+  for (const {value,scope,at,options,owners,exception,explicit} of declarations) {
+    const applicable=new Set();
+    for (const caption of owners) {
+      const owner=caption.title ? printedTitleOwner(caption.title,original) : caption;
+      // 具名的他方身份字段有自己的值，紧邻的独立本表声明可以另行取证。
+      if (owner && !(explicit && (owner==='externalField' || owner==='section'))) applicable.add(owner);
+    }
+    if (exception || applicable.size>1 || applicable.has('unverified') || applicable.has('section')) throw amountScopeError(at);
+    const [owner]=applicable;
+    if (owner==='external' || owner==='externalField') continue;
+    if (owner && explicit && owner!==scope) throw amountScopeError(at);
+    money.measure(value,owner ?? scope,at,options);
   }
 }
 
@@ -451,7 +495,7 @@ function readRows(tables,readPlan) {
   const known=cells.map(classify);
   const columns=readPlan?.columns ?? Object.fromEntries(known.flatMap((field,i)=>fields.includes(field)?[[field,i+1]]:[]));
   const scope={}, money=returnMoneyEvidence(readPlan?.moneyUnits,amounts.filter(field=>columns[field]));
-  const body={table:selection.table,area:'body',local:true,page:table.page,selectedPage:table.page};
+  const body={table:selection.table,area:'body',local:true,page:table.page,selectedPage:table.page,declarations:[],unclaimed:[]};
   for (const [i,other] of tables.entries()) {
     const context={...body,table:i+1,page:other.page,local:other===table};
     if (other.metadata) readScopeMetadata(other.metadata,scope,money,{...context,area:'metadata'},{margin:true});
@@ -546,6 +590,7 @@ function readRows(tables,readPlan) {
     result.taxIdPrinted=Boolean(columns.taxpayerId || scope.taxpayerId);
     rowsWithUnits.push({row:result,rowUnits});
   }
+  resolvePrintedTitles(body,rowsWithUnits,money);
   const unitsForRow=money.finish();
   const rows=rowsWithUnits.map(({row,rowUnits})=>({...row,unitDigits:unitsForRow(rowUnits)}));
   // 合并导出的多份申报须各自成表，不能丢下异主体或异期间的零散栏次后签出其余数字。

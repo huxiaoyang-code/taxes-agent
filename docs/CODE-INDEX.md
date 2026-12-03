@@ -9,7 +9,7 @@
 | 银行结单 | [结单读取](../06-workbench/server/bank-statement-source.mjs)、[账号归属](../06-workbench/server/bank-statement-account.mjs)、[离线账前资料](../06-workbench/server/bank-material-read-plan.mjs) | [字段与错位](../06-workbench/test/bank-statement-read-plan.test.mjs)、[终端导入和账库读回](../06-workbench/test/bank-statement-cli.test.mjs) |
 | 发票票头与明细 | [发票字段](../06-workbench/server/invoice-read-plan.mjs)、[离线资料](../06-workbench/server/offline-material-adapters.mjs)、[交付复核](../06-workbench/server/delivery-stock-invoices.mjs) | [原件、金额与归属](../06-workbench/test/invoice-read-plan.test.mjs)、[逐行复核](../06-workbench/test/delivery-invoice-read-plan.test.mjs) |
 | 旧账 | [旧账字段、固定计划与导入](../06-workbench/server/legacy-read-plan.mjs) | [原件、宿主导入与实际分录](../06-workbench/test/legacy-read-plan.test.mjs) |
-| 一般纳税人增值税申报表 | [原表物理坐标、空格及合并范围](../06-workbench/server/return-read-plan.mjs)、[每笔金额的单位依据与整数分换算](../06-workbench/server/return-money-units.mjs)、[逐栏账面差额与缺证待核](../06-workbench/server/delivery-vat-review.mjs) | [表名与声明归属、同一金额的单位冲突](../06-workbench/test/return-read-plan.test.mjs)、[制单、复核与归档](../06-workbench/test/period-delivery.test.mjs) |
+| 一般纳税人增值税申报表 | [原表坐标、合并范围、表名与纳税人和所属期核对](../06-workbench/server/return-read-plan.mjs)、[每笔金额的单位依据与整数分换算](../06-workbench/server/return-money-units.mjs)、[逐栏账面差额与缺证待核](../06-workbench/server/delivery-vat-review.mjs) | [平行表头、声明归属与单位冲突](../06-workbench/test/return-read-plan.test.mjs)、[制单、复核与归档](../06-workbench/test/period-delivery.test.mjs) |
 
 在 `06-workbench` 运行 `node --test test/finance-mcp-builtin-auxiliary-queries.test.mjs`，可对照工作台与宿主的核算对象、分录、余额及往来，核验原回执与最新查询各自的金额。[四项辅助查询专项](../06-workbench/test/finance-mcp-builtin-auxiliary-queries.test.mjs)
 
