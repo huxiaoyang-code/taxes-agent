@@ -67,7 +67,9 @@ test('已绑定宿主停用全部银行 MCP 工具，工作台仍可消费原草
         NODE_OPTIONS:'--import=' + pathToFileURL(observer).href, BANK_TEST_TRACE:trace,
       }}).start();
       try {
-        await endpoint.initialize();
+        const handshake = await endpoint.initialize();
+        assert.match(handshake.result.instructions, /bank_\* 是工作台操作/);
+        assert.match(handshake.result.instructions, /draftRef 由签发草稿的工作台消费/);
         const listed = (await endpoint.rpc('tools/list')).result.tools.map(tool => tool.name);
         const expected = [...active].filter(name => discovery !== 'canonical' || name !== 'ledger_query');
         assert.deepEqual(listed.sort(), expected.sort(), label);
