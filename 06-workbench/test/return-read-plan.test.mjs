@@ -9,6 +9,7 @@ import {fileURLToPath} from 'node:url';
 import {reviewDeliveryVat} from '../server/delivery-vat-review.mjs';
 import {inspectReturnSource,readReturnOriginal,returnValues} from '../server/return-read-plan.mjs';
 import {name,period,paper,vatLedger,items,formWithPreparer,preparerFormColumns} from './helpers/return-read-fixture.mjs';
+import {noteUnitCases,rowUnitCases,mergedUnitCases,renderReturnPdf} from './helpers/return-unit-ownership-fixture.mjs';
 
 const digest=bytes=>createHash('sha256').update(bytes).digest('hex');
 const taxpayerId='SYNTHETICVAT9001', expectedValues={24:'2000',25:'-100',26:'0',27:'2000',32:'-100'};
@@ -27,8 +28,8 @@ function withPlan(source,plan) {
   const bytes=Buffer.from(JSON.stringify(plan));
   return [source,{name:source.name+'.read-plan.json',bytes,sha256:digest(bytes)}];
 }
-function review(sources,files=[{name:'税费底稿.csv',bytes:Buffer.from(paper)}],ledger=vatLedger) {
-  return reviewDeliveryVat({period,enterpriseName:name,taxpayerId,vatLedger:ledger,sources,files});
+function review(sources,files=[{name:'税费底稿.csv',bytes:Buffer.from(paper)}],ledger=vatLedger,enterpriseName=name) {
+  return reviewDeliveryVat({period,enterpriseName,taxpayerId,vatLedger:ledger,sources,files});
 }
 const codes=result=>result.issues.map(i=>i.code);
 
@@ -53,9 +54,9 @@ test('CSV 计划按原物理行与重排列重读，布局回执保留字段类�
 function vatCli(t) {
   const dir=mkdtempSync(join(tmpdir(),'synthetic-vat-reader-'));
   t.after(()=>rmSync(dir,{recursive:true,force:true}));
-  const sourcePath=join(dir,'合成税表.csv'), planPath=sourcePath+'.read-plan.json';
   const entry=fileURLToPath(new URL('../server/source-read.mjs',import.meta.url)), db=join(dir,'unused.sqlite');
-  return {db,read(bytes,plan) {
+  return {db,read(bytes,plan,extension='.csv') {
+    const sourcePath=join(dir,'合成税表'+extension), planPath=sourcePath+'.read-plan.json';
     writeFileSync(sourcePath,bytes);
     const args=[entry,'--kind','vat','--source',sourcePath,'--limit','2'];
     if (plan!==undefined) {
@@ -105,13 +106,13 @@ function unitPlan(source,...positions) {
   return {...planFor(source,unitColumns,1),moneyUnits:positions};
 }
 // 底稿把四个栏次各自与账簿对平。只有重开原表取数才能辨别两本账哪本正确。
-function reconcileLedger(sources,ledger) {
+function reconcileLedger(sources,ledger,enterpriseName=name) {
   const rows=[['本期应纳',24,'currentMinor'],['期初未缴',25,'openingMinor'],['本期已缴',27,'paidMinor'],['期末未缴',32,'closingMinor']];
   const workpaper=[paper.split('\n')[0],...rows.map(([label,line,key])=>{
     const amount=(Number(ledger[key])/100).toFixed(2);
     return ['增值税',label,line,amount,label,amount].join(',');
   })].join('\n');
-  return review(sources,[{name:'合成账税核对.csv',bytes:Buffer.from(workpaper)}],ledger);
+  return review(sources,[{name:'合成账税核对.csv',bytes:Buffer.from(workpaper)}],ledger,enterpriseName);
 }
 
 const missingUnit='vat_form_amount_unit_missing';
@@ -205,6 +206,44 @@ test('同样印着元，备注可以约束本表，受托方和历史所属期�
     assert.throws(()=>inspectReturnSource(other,{readPlan:mapping}),{code:'vat_form_amount_scope_unverified'});
     assert(codes(reconcileLedger(withPlan(other,mapping),yuanLedger)).includes('vat_form_amount_scope_unverified'));
   }
+});
+
+const ownershipForm={enterprise:'合成青禾器材有限公司',month:period,taxpayerId,amounts:['18.64','4.37','0.00','7.20','15.81']};
+function verifyUnitSources(t,samples) {
+  const cli=vatCli(t);
+  for (const sample of samples) {
+    const source=original(sample.bytes,sample.extension);
+    const plan={...planFor(source,sample.columns,sample.headerRow),moneyUnits:sample.moneyUnits};
+    const check=cli.read(source.bytes,plan,sample.extension);
+    const result=reconcileLedger(withPlan(source,plan),yuanLedger,ownershipForm.enterprise);
+    if (sample.issue) {
+      assert.equal(check.status,3,sample.label+' '+check.stdout);
+      const error=JSON.parse(check.stderr);
+      assert.equal(error.code,sample.issue,sample.label+' '+check.stderr);
+      assert(error.location.row>0 && error.location.column>0,sample.label);
+      if (sample.extension==='.pdf') assert.equal(error.location.page,1,sample.label);
+      const position='第'+error.location.row+'行第'+error.location.column+'列';
+      assert(result.issues.some(i=>i.code===sample.issue && i.location.includes(position)),sample.label+' '+JSON.stringify(result));
+    } else {
+      assert.equal(check.status,0,sample.label+' '+check.stderr);
+      const receipt=JSON.parse(check.stdout);
+      assert.deepEqual([receipt.planValidated,receipt.sourceSha256],[true,source.sha256],sample.label);
+      const amounts=returnValues(readReturnOriginal(source,{readPlan:plan}));
+      assert.deepEqual(amounts,{values:{24:'1864',25:'437',26:'0',27:'720',32:'1581'},findings:[]},sample.label);
+      assert.deepEqual(result,{issues:[],coverage:{originals:1,originalLines:5,workpapers:1,ledgerRows:4}},sample.label);
+    }
+  }
+  assert(!existsSync(cli.db));
+}
+
+test('中性标题旁的本表声明独立取证，移动位置后仍与外方和上期的声明区分',t=>{
+  const samples=noteUnitCases(ownershipForm);
+  assert.equal(digest(samples[0].bytes),'d751d53e8ade77ac399edaa5c8105d3bc6283131ae155803f4ebcb7b554a2bc8');
+  verifyUnitSources(t,samples);
+});
+
+test('两列逐笔计量按金额栏和物理行核实，冲突不受引用次序、漏引或表头影响',t=>{
+  verifyUnitSources(t,rowUnitCases(ownershipForm));
 });
 
 test('空白即退本月无需折算，印有零的即退本月仍要独立证明其单位',()=>{
@@ -422,12 +461,12 @@ test('逐份原件、计划及当前账套和所属期独立复核，两版原�
 const pdfColumns={item:1,line:3,refundCurrent:4,refundYtd:5,generalYtd:6,generalCurrent:7};
 const pdfRows=items.map(([line,item,amount],i)=>['税款',item,line,'0',String(80+i),String(170+i),amount]);
 function pdfSource(pages) {
-  const python=process.env.FINANCE_PYTHON_PATH || (process.platform==='win32'?'python':'python3');
-  const fixture=fileURLToPath(new URL('./helpers/return-read-pdf-fixture.py',import.meta.url));
-  const run=spawnSync(python,['-E','-P',fixture],{input:Buffer.from(JSON.stringify(pages)),windowsHide:true});
-  assert.equal(run.status,0,run.stderr.toString());
-  return original(run.stdout,'.pdf');
+  return original(renderReturnPdf(pages),'.pdf');
 }
+
+test('两个实际纵向合并单位格只有一行相交时仍须一致，结束后一行独立取数',t=>{
+  verifyUnitSources(t,mergedUnitCases(ownershipForm));
+});
 
 test('PDF 按原页实际合并范围继承单位，纵向合并结束后的空格及另一个列组均须独立有据',()=>{
   const page={name,id:taxpayerId,rows:pdfRows};

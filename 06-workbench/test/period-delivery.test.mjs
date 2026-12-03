@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {copyFileSync,mkdirSync,mkdtempSync,readFileSync,writeFileSync,existsSync} from 'node:fs';
+import {copyFileSync,mkdirSync,mkdtempSync,readdirSync,readFileSync,renameSync,writeFileSync,existsSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {createHash} from 'node:crypto';
 import {DatabaseSync} from 'node:sqlite';
@@ -13,6 +13,7 @@ import {prepareBoundBusinessSession} from '../../05-reconstruction/codex/hosts/s
 import {McpStdioClient} from '../../05-reconstruction/codex/mcp/finance-mcp/mcp-stdio-client.mjs';
 import {createSyntheticFixture} from './helpers/business-memory-e2e-fixture.mjs';
 import {formWithPreparer,preparerFormColumns} from './helpers/return-read-fixture.mjs';
+import {noteUnitCases,rowUnitCases,mergedUnitCases} from './helpers/return-unit-ownership-fixture.mjs';
 
 test('独立 stdio 按版本、角色和页复核；大量相同问题仍只交一次摘要',async()=>{
   const stage=mkdtempSync(join(tmpdir(),'period-delivery-mcp-'));
@@ -296,5 +297,75 @@ test('正常 Direct 制单人提交 15B、复核人按同版签出；原表错�
     const proof=await review(verifier,{version:checked.version,evidence:true});
     for (const suffix of ['','.read-plan.json'])
       assert.deepEqual(readFileSync(join(workspace,proof.evidenceDirectory,'sources','增值税申报原表.csv'+suffix)),readFileSync(original+suffix));
+
+    // 逐版核对两个进程的回执、历史库的原件与账库对象，以及复核人实际签出的归档。
+    assert.notEqual(maker.child.pid,verifier.child.pid);
+    const historyRoot=join(data,'.finance-delivery'),names=readdirSync(historyRoot);
+    assert.equal(names.length,1);
+    const history=new DatabaseSync(join(historyRoot,names[0],'history.sqlite'),{readOnly:true});
+    try {
+      const readVersion=history.prepare('SELECT report,manifest,checksum FROM versions WHERE version=?');
+      const readObject=history.prepare('SELECT bytes FROM objects WHERE sha=?');
+      const input={enterprise:name,month:period,amounts,taxpayerId:'SYNTHETICVAT9001'};
+      const samples=[...noteUnitCases(input),...rowUnitCases(input),...mergedUnitCases(input)];
+      let active=original;
+      for (const sample of samples) {
+        const filename='增值税申报原表'+sample.extension, destination=join(sources,filename);
+        if (destination!==active) {
+          renameSync(active,destination);
+          renameSync(active+'.read-plan.json',destination+'.read-plan.json');
+          active=destination;
+        }
+        const mapping=Buffer.from(JSON.stringify({kind:'vat',sourceSha256:hash(sample.bytes),table:1,headerRow:sample.headerRow,
+          columns:sample.columns,moneyUnits:sample.moneyUnits}));
+        writeFileSync(active,sample.bytes);
+        writeFileSync(active+'.read-plan.json',mapping);
+        const submitted=await review(maker,{});
+        const result=await review(verifier,{reviewVersion:submitted.version});
+        assert.equal(result.version,submitted.version,sample.label);
+        const row=readVersion.get(result.version);
+        assert.equal(hash(row.report),row.checksum,sample.label);
+        const report=JSON.parse(row.report),captured=JSON.parse(row.manifest);
+        assert.equal(report.version,result.version,sample.label);
+        assert.deepEqual([captured.scope.accountSetId,captured.scope.period],[set.id,period],sample.label);
+        for (const [file,bytes] of [[filename,sample.bytes],[filename+'.read-plan.json',mapping]]) {
+          const reference=captured.sources.find(f=>f.name===file);
+          assert.equal(reference?.sha256,hash(bytes),sample.label+' '+file);
+          assert.deepEqual(Buffer.from(readObject.get(reference.sha256).bytes),bytes,sample.label+' '+file);
+        }
+        let bookBytes=Buffer.from(readObject.get(captured.book).bytes);
+        assert.equal(hash(bookBytes),captured.book,sample.label);
+        const release=join(workspace,'reviewed',result.version);
+        if (sample.issue) {
+          assert.deepEqual([submitted.status,result.status],['blocked','blocked'],sample.label+' '+JSON.stringify(result));
+          assert.equal(report.reviewedBy,undefined,sample.label);
+          assert.equal(report.package,undefined,sample.label);
+          assert(!existsSync(release),sample.label);
+          const detail=await review(verifier,{version:result.version,issue:sample.issue});
+          assert.equal(detail.role,'accountant',sample.label);
+          assert(detail.evidence.some(e=>e.location.includes(filename) && /第\d+行第\d+列/u.test(e.location)),sample.label+' '+JSON.stringify(detail));
+        } else {
+          assert.deepEqual([submitted.status,result.status,result.outstanding],['awaiting_independent_review','ready_for_accountant',0],sample.label);
+          assert.equal(report.reviewedBy,'delivery_reviewer',sample.label);
+          assert.equal(report.package,'reviewed/'+result.version,sample.label);
+          assert.equal(result.package,report.package,sample.label);
+          const manifest=JSON.parse(readFileSync(join(release,'manifest.json'),'utf8'));
+          assert.deepEqual([manifest.version,manifest.ledger.sha256],[result.version,captured.book],sample.label);
+          const archived=readFileSync(join(release,manifest.ledger.path));
+          assert.deepEqual(archived,bookBytes,sample.label);
+          bookBytes=archived;
+        }
+        const copy=join(stage,'账库读回-'+result.version+'.sqlite');
+        writeFileSync(copy,bookBytes);
+        const book=new DatabaseSync(copy,{readOnly:true});
+        try {
+          const opening=book.prepare("SELECT credit FROM opening_balances WHERE account_set_id=? AND code='222101'").get(set.id);
+          const postings=book.prepare("SELECT v.number,e.debit,e.credit FROM vouchers v JOIN voucher_entries e ON v.id=e.voucher_id "+
+            "WHERE v.account_set_id=? AND v.period=? AND v.status='posted' AND e.code='222101' ORDER BY v.number").all(set.id,period);
+          assert.equal(opening.credit,3,sample.label);
+          assert.deepEqual(postings.map(v=>[v.number,v.debit,v.credit]),[[1,0,5],[2,0,13.64]],sample.label);
+        } finally {book.close();}
+      }
+    } finally {history.close();}
   }finally{await Promise.all([verifier?.close(),maker.close()]);}
 });

@@ -114,6 +114,10 @@ function belongsToReturn(subject,{local,page,selectedPage}) {
 
 // 一条声明可以位于实际值格、金额表头或表外说明。数值所在位置不能代替单位所在位置。
 const address=p=>[p.table,p.area,p.row ?? p.line,p.column].join('/');
+function agreeingUnit(first,next) {
+  if (first && next && first.digits!==next.digits) throw amountScopeError(next.location);
+  return first ?? next;
+}
 export function returnMoneyEvidence(references,fields) {
   const hasUnitPlan=references!==undefined;
   const pending=new Set(references);
@@ -123,14 +127,14 @@ export function returnMoneyEvidence(references,fields) {
     if (!byAddress.has(key)) byAddress.set(key,[]);
     byAddress.get(key).push(ref);
   }
-  const facts=new Map(),rowFacts=new Map(),verified=new Set(),citedRowScopes=new Set();
+  const facts=new Map(),unitColumns=new Map(),verified=new Set(),citedRowScopes=new Set();
   const currencies=new Set(),missingCurrencies=new Map();
   function record(scope,digits,location,{rowOnly=false,belongs=true}={}) {
     if (digits===null) return false;
     if (!scope || !belongs || (scope!=='table' && !fields.includes(scope))) throw amountScopeError(location);
-    const group=rowOnly?rowFacts:facts;
-    if (group.has(scope) && group.get(scope).digits!==digits) throw amountScopeError(location);
-    if (!group.has(scope)) group.set(scope,{digits,location});
+    // 单个单位列混印尺度仍须待核。不同列的逐行声明在实际覆盖同一金额时互核。
+    const group=rowOnly?unitColumns:facts, key=rowOnly?location.column:scope;
+    group.set(key,agreeingUnit(group.get(key),{digits,location}));
     let cited=false;
     for (const ref of byAddress.get(address(location)) ?? []) if (ref.appliesTo===scope) {
       pending.delete(ref);
@@ -143,7 +147,7 @@ export function returnMoneyEvidence(references,fields) {
     const digits=denomination(value,location,options);
     const cited=record(scope,digits,location,options);
     if (options.currencyOnly && !options.rowOnly && options.belongs!==false) currencies.add(scope);
-    if (options.rowOnly && digits!==null) return {scope,digits,cited};
+    if (options.rowOnly && digits!==null) return {scope,digits,cited,location};
   }
   function requireCurrency(scope,location) {
     if (!missingCurrencies.has(scope)) missingCurrencies.set(scope,location);
@@ -154,29 +158,32 @@ export function returnMoneyEvidence(references,fields) {
       if (!currencies.has('table') && !(scope==='table' ? fields.every(f=>currencies.has(f)) : currencies.has(scope)))
         throw amountScopeError(location);
     }
-    const scales={};
+    const common={}, usableFields=new Set();
     const table=facts.get('table');
     for (const field of fields) {
-      const column=facts.get(field);
-      if (table && column && table.digits!==column.digits) throw amountScopeError(column.location);
-      const fact=column ?? table;
+      const fact=agreeingUnit(table,facts.get(field));
+      if (!fact) continue;
+      common[field]=fact;
       const cited=verified.has(field) || verified.has('table');
       const yearTotal=field==='generalYtd' || field==='refundYtd';
-      if (fact && fact.digits!==yuanDigits && !cited && (!hasUnitPlan || yearTotal))
+      if (fact.digits!==yuanDigits && !cited && (!hasUnitPlan || yearTotal))
         throw amountScopeError(fact.location);
-      for (const scope of ['table',field]) {
-        const local=rowFacts.get(scope);
-        if (local && (fact ? local.digits!==fact.digits : local.digits!==yuanDigits && !citedRowScopes.has(scope)))
-          throw amountScopeError(local.location);
-      }
-      // 旧计划可采用原件明示的元。有单位计划时，一栏的引用只能证明其实际适用范围。
-      if (fact && (cited || (!hasUnitPlan && fact.digits===yuanDigits))) scales[field]=fact.digits;
+      if (cited || (!hasUnitPlan && fact.digits===yuanDigits)) usableFields.add(field);
     }
     return rowUnits=>{
-      const result={...scales};
-      for (const {scope,digits,cited} of rowUnits) {
-        // 逐行引用只覆盖该格的物理行。旧式单位列仍逐笔实读原件明示的元。
-        if (cited || (digits===yuanDigits && !citedRowScopes.has(scope))) result[scope]=digits;
+      const result={};
+      for (const field of fields) {
+        let printed=common[field], canUse=usableFields.has(field), uncitedNonYuan;
+        for (const unit of rowUnits) {
+          if (unit.scope!=='table' && unit.scope!==field) continue;
+          // 先核对同一金额实受的所有声明，再判断依据是否齐全。漏引也不能掩盖冲突。
+          printed=agreeingUnit(printed,unit);
+          const usesReferences=citedRowScopes.has(unit.scope);
+          if (unit.cited || (!usesReferences && unit.digits===yuanDigits)) canUse=true;
+          if (!usesReferences && unit.digits!==yuanDigits) uncitedNonYuan=unit;
+        }
+        if (canUse) result[field]=printed.digits;
+        else if (!common[field] && uncitedNonYuan) throw amountScopeError(uncitedNonYuan.location);
       }
       return result;
     };

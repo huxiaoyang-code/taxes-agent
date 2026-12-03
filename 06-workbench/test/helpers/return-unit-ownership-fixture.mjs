@@ -1,0 +1,109 @@
+import assert from 'node:assert/strict';
+import {spawnSync} from 'node:child_process';
+import {fileURLToPath} from 'node:url';
+import {items,preparerFormColumns} from './return-read-fixture.mjs';
+
+const scopeIssue='vat_form_amount_scope_unverified';
+const position=(row,column,appliesTo)=>({table:1,area:'body',row,column,appliesTo});
+const asCsv=rows=>Buffer.from(rows.join('\r\n')+'\r\n');
+const inWan=yuan=>(Number(yuan)/10000).toFixed(6);
+
+export function noteUnitCases({enterprise,month,amounts}) {
+  const columns={taxpayerName:1,period:2,generalCurrent:3,item:4,refundCurrent:5,refundYtd:6,line:7,generalYtd:8};
+  const printed=['纳税人名称,税款所属期,一般项目本月数,项目,即征即退项目本月数,即征即退项目本年累计,栏次,一般项目本年累计,币种',
+    ...items.map(([line,item],i)=>[enterprise,month,amounts[i],item,'0.00',line+'.30',line,'8'+line+'.91','人民币'].join(','))];
+  const title='合成验收用增值税申报表', note='备注：本表金额均以人民币元列示，列至角分';
+  function sample(label,preamble,row,column,issue) {
+    return {label,extension:'.csv',bytes:asCsv([...preamble,'',...printed]),columns,headerRow:preamble.length+2,
+      moneyUnits:[position(row,column,'table')],issue};
+  }
+  return [
+    sample('冻结样式 A1 标题、A2 完整本表声明',[title,note],2,1),
+    sample('只更换 A1 的中性标题',['合成青禾资料汇总',note],2,1),
+    sample('相邻抬头和完整本表声明移至 C2、C3',['',',,'+title,',,'+note],3,3),
+    sample('不同措辞的完整本表声明',[title,'附注：本申报表金额均以元填列'],2,1),
+    sample('受托方声明位于中性标题后',[title,'备注：受托方金额单位为元'],2,1,scopeIssue),
+    sample('上期声明位于中性标题后',[title,'备注：上期金额单位为元'],2,1,scopeIssue),
+    sample('受托方抬头下只写了无主语的单位',['受托方说明','金额单位：元'],2,1,scopeIssue),
+    sample('上期抬头下只写了无主语的单位',['上期说明','金额单位：元'],2,1,scopeIssue),
+    sample('通用文种「本表编制说明」下的本表声明',['本表编制说明',note],2,1),
+    sample('已印元后 A3 又声明本表单位待确认',[title,note,'本表单位待确认'],2,1,scopeIssue),
+  ];
+}
+
+export function rowUnitCases({enterprise,month,amounts}) {
+  const header=['栏次','一般项目本年累计','项目','一般项目本月数','即征即退项目本月数','即征即退项目本年累计','纳税人名称','税款所属期','币种'];
+  function column(label,scope,value) {
+    return {label,scope,values:Array.isArray(value)?value:items.map(()=>value)};
+  }
+  const allWan=column('各栏金额单位','table','万元'), allYuan=column('各栏金额单位','table','元');
+  const currentYuan=column('一般项目本月数金额单位','generalCurrent','元');
+  const currentWan=column('一般项目本月数金额单位','generalCurrent','万元');
+  const refs=(col,number)=>col.values.flatMap((value,i)=>value?[position(i+2,number,col.scope)]:[]);
+  function sample(label,left,right,{citation='both',heading,referenceHeading=true,printed=amounts,refund,issue}={}) {
+    const labels=[...header,left.label,right.label];
+    const j=refs(left,10),k=refs(right,11);
+    const references={both:[...j,...k],reversed:[...j,...k].reverse(),left:j,right:k};
+    const moneyUnits=[...references[citation]];
+    if (heading) {
+      const n=preparerFormColumns[heading];
+      labels[n-1]+='（元）';
+      if (referenceHeading) moneyUnits.push(position(1,n,heading));
+    }
+    const rows=items.map(([line,item],i)=>[line,'8'+line+'.91',item,printed[i],refund?refund[i]:'0.00',line+'.30',
+      enterprise,month,'人民币',left.values[i],right.values[i]].join(','));
+    return {label,bytes:asCsv([labels.join(','),...rows]),extension:'.csv',headerRow:1,columns:preparerFormColumns,moneyUnits,issue};
+  }
+  const firstAll=column('各栏金额单位','table',['万元','','','','']);
+  const remainingCurrent=column('一般项目本月数金额单位','generalCurrent',['','元','元','元','元']);
+  const sameField=values=>column('一般项目本月数金额单位','generalCurrent',values);
+  const lastThree=sameField(['','','元','元','元']);
+  const splitAmounts=[...amounts.slice(0,2).map(inWan),...amounts.slice(2)];
+  return [
+    sample('同一行 J 各栏万元、K 一般本月元均已引用',allWan,currentYuan,{issue:scopeIssue}),
+    sample('打乱两列的引用顺序',allWan,currentYuan,{citation:'reversed',issue:scopeIssue}),
+    sample('交换两种单位列的物理顺序',currentYuan,allWan,{issue:scopeIssue}),
+    sample('只引用 J 的万元',allWan,currentYuan,{citation:'left',issue:scopeIssue}),
+    sample('只引用 K 的元',allWan,currentYuan,{citation:'right',issue:scopeIssue}),
+    sample('D1 另印元且也被引用',allWan,currentYuan,{heading:'generalCurrent',issue:scopeIssue}),
+    sample('D1 另印元但未引用',allWan,currentYuan,{heading:'generalCurrent',referenceHeading:false,issue:scopeIssue}),
+    sample('两个逐行单位均为元',allYuan,currentYuan),
+    sample('两个逐行单位和金额表头均为元',allYuan,currentYuan,{heading:'generalCurrent'}),
+    sample('两个逐行单位均为万元且原数已换算',allWan,currentWan,{printed:amounts.map(inWan)}),
+    sample('同一行的一般累计万元和一般本月元各有列名',column('一般项目本年累计金额单位','generalYtd','万元'),currentYuan,{heading:'refundCurrent'}),
+    sample('J 只管第一笔，K 只管其余四笔',firstAll,remainingCurrent,{
+      printed:[inWan(amounts[0]),...amounts.slice(1)],refund:['0.00','','','','']}),
+    sample('同属一般本月的两个单位列分别管辖前两笔和后三笔',sameField(['万元','万元','','','']),lastThree,
+      {heading:'refundCurrent',printed:splitAmounts}),
+    sample('同属一般本月的两个单位列在第三笔零值上相交',sameField(['万元','万元','万元','','']),lastThree,
+      {heading:'refundCurrent',printed:splitAmounts,issue:scopeIssue}),
+  ];
+}
+
+export function renderReturnPdf(pages) {
+  const python=process.env.FINANCE_PYTHON_PATH || (process.platform==='win32'?'python':'python3');
+  const script=fileURLToPath(new URL('./return-read-pdf-fixture.py',import.meta.url));
+  const run=spawnSync(python,['-E','-P',script],{input:Buffer.from(JSON.stringify(pages)),windowsHide:true});
+  assert.equal(run.status,0,run.stderr?.toString() ?? run.error?.message);
+  return run.stdout;
+}
+
+export function mergedUnitCases({enterprise,amounts,taxpayerId}) {
+  const columns={item:1,line:3,refundCurrent:4,refundYtd:5,generalYtd:6,generalCurrent:7};
+  const moneyUnits=[position(3,8,'table'),position(5,9,'generalCurrent')];
+  function sample(label,end,unit,issue) {
+    const rows=items.map(([line,item],i)=>['税款',item,line,i<2?'0.00':'',line+'.30','8'+line+'.91',
+      i<2 && unit==='万元'?inWan(amounts[i]):amounts[i]]);
+    const unitColumns=[
+      {label:'各栏金额单位',values:[unit,'','','',''],span:[3,end]},
+      {label:'一般项目本月数金额单位',values:['','','元','',''],span:[5,7],width:112},
+    ];
+    return {label,bytes:renderReturnPdf([{name:enterprise,id:taxpayerId,rows,unitColumns}]),extension:'.pdf',
+      headerRow:2,columns,moneyUnits,issue};
+  }
+  return [
+    sample('H3:H5 与 I5:I7 只在第 5 行的零值上冲突',5,'万元',scopeIssue),
+    sample('缩短 H3:H4 后与 I5:I7 没有共同行',4,'万元'),
+    sample('H3:H5 与 I5:I7 的交点均为元',5,'元'),
+  ];
+}

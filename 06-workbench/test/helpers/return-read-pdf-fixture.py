@@ -41,16 +41,20 @@ for page in fixture:
         ("SPAN", (0, 0), (1, 1)), ("SPAN", (2, 0), (2, 1)),
         ("SPAN", (3, 0), (4, 0)), ("SPAN", (5, 0), (6, 0)),
     ]
+    unit_columns = list(page.get("unitColumns", []))
     if "rowUnits" in page:
-        widths.append(90)
-        rows[0].append("金额计量单位")
+        unit_columns.insert(0, {"label": "金额计量单位", "values": page["rowUnits"], "span": page.get("unitSpan")})
+    for unit_column in unit_columns:
+        column = len(widths)
+        widths.append(unit_column.get("width", 90))
+        rows[0].append(unit_column["label"])
         rows[1].append("")
         for index, data in enumerate(rows[2:]):
-            data.append(page["rowUnits"][index])
-        style.append(("SPAN", (7, 0), (7, 1)))
-        if "unitSpan" in page:
-            first, last = page["unitSpan"]
-            style.append(("SPAN", (7, first - 1), (7, last - 1)))
+            data.append(unit_column["values"][index])
+        style.append(("SPAN", (column, 0), (column, 1)))
+        if unit_column.get("span"):
+            first, last = unit_column["span"]
+            style.append(("SPAN", (column, first - 1), (column, last - 1)))
     original = Table(rows, colWidths=widths, rowHeights=23)
     original.setStyle(TableStyle(style))
     _, height = original.wrap(780, 450)
