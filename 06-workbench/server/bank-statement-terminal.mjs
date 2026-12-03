@@ -15,6 +15,11 @@ const reviewHints = {
   statement_bank_account_mismatch:'原件所列本方银行账号与所选银行账户的登记号码不符，请核对账户。',
   statement_bank_account_unverified:'请核对原件及银行账户登记中的完整本方账号，确保前导零可辨。',
   statement_ocr_amount_review:'OCR 的小数位不明确，办理导入时须对照原件输入金额。',
+  bank_statement_ocr_disagreement:'同一行的两次识别结果不同，请核对所列位置并换用清晰原件。',
+  bank_statement_image_metadata_unread:'页边图片仍有无法辨认的印字，请提供能读清页眉或页脚的结单。',
+  bank_statement_image_metadata_unclear:'页边图片中的字段或数值无法核实，请核对原位置。',
+  bank_statement_image_metadata_uncertain:'页边图片的识别结果不一致，请提供清晰原件。',
+  statement_excel_formula:'此处显示公式结果，请核对银行出具的原始值或使用同一结单的 PDF。',
 };
 const moneyNames = {debit:'收入', credit:'支出', amount:'金额', balance:'余额'};
 const safely = value => JSON.stringify(String(value ?? '')).replace(/[\u007f-\u009f\u202a-\u202e\u2066-\u2069]/gu, '�');

@@ -80,9 +80,81 @@ test('只带发行的 ESM 模块也能读取文本 PDF 与照片', async () => {
   }
   const reader = await import(pathToFileURL(join(cold, 'bank-statement-visual.mjs')));
   for (const file of ['statement.pdf', 'statement.jpg']) {
-    const result = reader.readBankVisualTables(readFileSync(join(root, file)), extname(file));
+    const result = reader.readBankVisualTables(readFileSync(join(root, file)), extname(file),
+      {windowsOcr:'exit 23', mapping:{windowsOcr:'exit 23'}});
     assert.deepEqual(result.issues, []);
     assert.deepEqual(result.tables[0].rows.slice(1).map(r => r.cells), datesAsPrinted(file.endsWith('.jpg')));
+  }
+});
+
+test('文字 PDF 末笔后的完整说明按原文核对计量单位', () => {
+  for (const [name, scale] of [['yuan','yuan'], ['cents','cents'], ['usd','US dollars'], ['unknown','widgets']]) {
+    const result = read('tail-' + name + '.pdf');
+    assert.deepEqual(result.issues, []);
+    const note = result.tables[0].rows.at(-1);
+    assert.deepEqual(note.cells, ['Note: This statement shows amounts and balances in ' + scale + '.']);
+    assert.deepEqual(note.location, {page:1,line:5,bbox:[28,192.31,note.location.bbox[2],208.31],unit:'pt',ocr:false});
+    const projected = projectStatementTables(result, {period:'2026-01'});
+    assert.equal(projected.accountNumbers[0].digest, statementAccountDigest('006058971234'));
+    if (name === 'yuan') {
+      assert.deepEqual(projected.errors, []);
+      assert.deepEqual(projected.unitLocation, note.location);
+      assert.equal(projected.locations[0].line, 4);
+      assert.match(projected.csvText, /"819\.00","P53",[^\n]*"2019\.00"/);
+    } else {
+      assert.ok(projected.errors.some(issue => issue.code === 'statement_currency_or_unit_unsupported' &&
+        issue.location.line === 5));
+      assert.deepEqual(projected.locations, []);
+    }
+  }
+  const numbered = projectStatementTables(read('tail-page-number.pdf'), {period:'2026-01'});
+  assert.deepEqual(numbered.errors, []);
+  assert.equal(numbered.unitLocation.line, 5);
+});
+
+test('末行有日期、金额或落在右侧交易栏的残行继续逐列待核', () => {
+  for (const name of ['amount','date','summary-only']) {
+    const result = read('tail-' + name + '.pdf');
+    const row = result.tables[0].rows.at(-1);
+    assert.equal(row.cells.length, 5);
+    const check = projectStatementTables(result, {period:'2026-01'});
+    assert.ok(check.errors.some(issue => issue.location.line === 5), name);
+  }
+});
+
+test('照片和扫描 PDF 的尾注通过双读后按同一规则核对人民币元与分', () => {
+  for (const [kind, ext] of [['photo','png'], ['scan','pdf']]) {
+    for (const scale of ['yuan','cents']) {
+      const result = read('tail-' + kind + '-' + scale + '.' + ext);
+      const note = result.tables[0].rows.at(-1);
+      const printed = result.tables[0].rows[0].cells.includes('交易日期')
+        ? '本表收支金额均以' + (scale === 'yuan' ? '人民币元' : '分') + '为单位'
+        : 'Amounts are in ' + scale;
+      assert.deepEqual(note.cells, [printed]);
+      assert.equal(note.location.page, 1);
+      assert.equal(note.location.line, 4);
+      assert.equal(note.location.ocr, true);
+      assert.ok(note.location.bbox[1] > (kind === 'photo' ? 340 : 170));
+      const projected = projectStatementTables(result, {period:'2026-01'});
+      if (scale === 'yuan') {
+        assert.deepEqual(projected.errors, []);
+        assert.equal(projected.locations.length, 2);
+      } else {
+        assert.ok(projected.errors.some(issue => issue.code === 'statement_currency_or_unit_unsupported' &&
+          issue.location.line === 4));
+        assert.deepEqual(projected.locations, []);
+      }
+    }
+  }
+});
+
+test('扫描附注漏识短词时仍在原位置阻断', () => {
+  for (const name of ['tail-photo-short-word.png', 'tail-scan-short-word.pdf']) {
+    const result = read(name);
+    if (result.tables[0].rows.at(-1).cells[0] !== 'All amounts are shown in yuan') {
+      assert.ok(result.issues.some(issue => issue.location.line === 4 &&
+        ['bank_statement_ocr_unread','bank_statement_image_metadata_unread','bank_statement_ocr_disagreement'].includes(issue.code)));
+    }
   }
 });
 

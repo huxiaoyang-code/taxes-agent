@@ -161,12 +161,17 @@ def assign_cells(groups, layout):
     return [cell_text(col) if col else "" for col in cols], uncertain
 
 
+def text_only(cells):
+    return len(cells) == 1 and any(c.isalpha() for c in cells[0]) and not any(c.isnumeric() for c in cells[0])
+
+
 def table_page(words, page_no, unit, ocr, hints, rules, previous, size):
     rows, issues = [], []
     layout = None
     date_headers = DATE_HEADERS | {normalized(str((hints.get("columns") or {}).get("date", "")))}
     requested = hints.get("headerRow")
     previous = previous if previous and previous["size"] == size and previous["unit"] == unit else None
+    last_dated, paragraphs = 0, []
     for line_no, line in enumerate(visual_lines(words), 1):
         groups = cell_groups(line)
         raw_cells = [cell_text(g) for g in groups]
@@ -184,13 +189,26 @@ def table_page(words, page_no, unit, ocr, hints, rules, previous, size):
                 rows.append({"cells": layout["cells"], "location": layout["location"], "carriedHeader": True})
             if layout:
                 cells, uncertain = assign_cells(groups, layout)
-                if uncertain:
+                if text_only(raw_cells) and line[0]["x0"] < layout["cuts"][0]:
+                    paragraphs.append((len(rows), raw_cells, uncertain))
+                elif uncertain:
                     issues.append({"code": "bank_statement_column_unclear", "location": loc})
             else:
                 cells = raw_cells
-        rows.append({"cells": [ocr_cell(c) for c in cells] if ocr else cells, "location": loc})
+        cells = [ocr_cell(c) for c in cells] if ocr else cells
+        rows.append({"cells": cells, "location": loc})
+        # 原图往往把日期拆成 2026 / 01 / 08；在实际日期栏归组后判定末笔，页码和账号不参与。
+        if layout and any(normalized(label) in date_headers and re.match(r"^\d{4}(?:[-/.年]\d|\d{4}$)", cells[i])
+                          for i, label in enumerate(layout["cells"])):
+            last_dated = line_no
         if any(w.get("confidence", 100) < 45 for w in line):
             issues.append({"code": "bank_statement_ocr_uncertain", "location": loc})
+    for index, raw_cells, uncertain in paragraphs:
+        row = rows[index]
+        if 0 < last_dated < row["location"]["line"]:
+            row["cells"] = [ocr_cell(c) for c in raw_cells] if ocr else raw_cells
+        elif uncertain:
+            issues.append({"code": "bank_statement_column_unclear", "location": row["location"]})
     if not layout:
         loc = rows[0]["location"] if rows else at(page_no, 1, [0, 0, *size], unit, ocr)
         issues.append({"code": "bank_statement_table_header_unclear", "location": loc})
@@ -295,17 +313,18 @@ def scale_words(words, sx, sy):
 
 
 def differing_rows(first, second):
-    # 坐标以同一原页计。复读多出、缺少或内容不同的交易行都要能回到原件。
-    def numbered(rows):
-        return [row for row in rows if any(any(c.isdigit() for c in cell) for cell in row["cells"])]
-    a, b = numbered(first), numbered(second)
+    # 两次识别都要读回相同的表头、交易及说明。单段文字仅允许大小写和排版空白差别。
+    def content(row):
+        cells = row["cells"]
+        return [" ".join(c.split()).casefold() for c in cells] if not any(c.isnumeric() for v in cells for c in v) else cells
+    a, b = first, second
     i = j = 0
     while i < len(a) and j < len(b):
         left, right = a[i]["location"], b[j]["location"]
         y = left["bbox"][1]
         dy = right["bbox"][1] - y
         if abs(dy) <= .5 * max(1, left["bbox"][3] - y):
-            if a[i]["cells"] != b[j]["cells"]:
+            if content(a[i]) != content(b[j]):
                 yield left
             i += 1
             j += 1
@@ -418,17 +437,20 @@ def margin_content(image):
                   for line in visual_lines(words)]
         return result, words, angle
 
+    def evidence(cells, compare=False):
+        return declaration_values(cells, compare) or (("text", " ".join(cells[0].split()).casefold()) if text_only(cells) else None)
+
     all_pixels = [0, 0, *image.size]
     try:
         rows, words, angle = read_lines(image)
         other, _, angle2 = read_lines(image.filter(ImageFilter.SHARPEN))
-        comparison = [[declaration_values(cells, True) for cells, _ in variant] for variant in (rows, other)]
-        if rows and (any(not declaration_values(cells) for cells, _ in rows) or comparison[0] != comparison[1]):
+        comparison = [[evidence(cells, True) for cells, _ in variant] for variant in (rows, other)]
+        if rows and (any(not evidence(cells) for cells, _ in rows) or comparison[0] != comparison[1]):
             # 调整抽样后须仍读出完全相同的每个业务值，只采纳真实识别且标签完整的版本。
             scaled = image.resize((max(1, round(image.width*.9)), max(1, round(image.height*.9))), Image.Resampling.LANCZOS)
             third, word3, angle3 = read_lines(scaled)
-            comparison.append([declaration_values(cells, True) for cells, _ in third])
-            if all(comparison[0] == c for c in comparison) and all(declaration_values(cells) for cells, _ in third):
+            comparison.append([evidence(cells, True) for cells, _ in third])
+            if all(comparison[0] == c for c in comparison) and all(evidence(cells) for cells, _ in third):
                 rows, words, angle = third, word3, max(abs(angle), abs(angle3))
     except (ReadError, subprocess.TimeoutExpired):
         return [], [("bank_statement_image_metadata_unread", all_pixels)]
@@ -438,7 +460,7 @@ def margin_content(image):
     if not all(comparison[0] == c for c in comparison):
         problems.append(("bank_statement_image_metadata_uncertain", all_pixels))
     for cells, box in rows:
-        if not declaration_values(cells):
+        if not evidence(cells):
             problems.append(("bank_statement_image_metadata_unclear", box))
     if any(w.get("confidence", 100) < 45 for w in words):
         problems.append(("bank_statement_image_metadata_uncertain", all_pixels))
@@ -474,7 +496,7 @@ def margin_evidence(page_view, page_no, band, images, native_words, cache):
     view = page_view.original.convert("RGB")
     x0, y0, x1, y1 = page_view.bbox
     sx, sy = view.width / (x1-x0), view.height / (y1-y0)
-    metadata, issues = [], []
+    metadata, notes, issues = [], [], []
     left_pics = [p for p in images if p["x1"] <= band[2]]
     right_pics = [p for p in images if p["x0"] >= band[3]]
     middle = [p for p in images if p["x1"] > band[2] and p["x0"] < band[3]]
@@ -512,9 +534,17 @@ def margin_evidence(page_view, page_no, band, images, native_words, cache):
         def location(box):
             return at(page_no, 1, [x0+(left+box[0])/sx, y0+(up+box[1])/sy,
                                    x0+(left+box[2])/sx, y0+(up+box[3])/sy], "pt", True)
-        metadata.extend({"cells": cells, "location": location(box)} for cells, box in rows)
+        for cells, box in rows:
+            row = {"cells": cells, "location": location(box)}
+            if not declaration_values(cells) and text_only(cells):
+                if row["location"]["bbox"][1] >= band[1]:
+                    notes.append(row)
+                else:
+                    issues.append({"code": "bank_statement_image_metadata_unclear", "location": row["location"]})
+            else:
+                metadata.append(row)
         issues.extend({"code": code, "location": location(box)} for code, box in problems)
-    return metadata, issues
+    return metadata, notes, issues
 
 
 def number_metadata(table, issues):
@@ -602,8 +632,18 @@ def read(raw, extension, hints):
                         table["rows"].sort(key=lambda r: (r["location"]["page"], r["location"]["bbox"][1]))
                     band = transaction_band(table, page.page_number)
                 if band and page.images:
-                    metadata, problems = margin_evidence(page_view, page.page_number, band, page.images, words, margin_cache)
-                    if metadata or problems:
+                    metadata, notes, problems = margin_evidence(page_view, page.page_number, band, page.images, words, margin_cache)
+                    if metadata or notes or problems:
+                        # 一张扫描图中整页和页脚裁片可能同时读到说明；位置相同而原字不同必须待核。
+                        for note in notes:
+                            here = note["location"]
+                            same = [r for r in table["rows"] if r["location"]["page"] == here["page"] and
+                                    r["location"]["bbox"][1] < (here["bbox"][1]+here["bbox"][3])/2 < r["location"]["bbox"][3]]
+                            if not same:
+                                table["rows"].append(note)
+                            elif not any(r["cells"] == note["cells"] for r in same):
+                                problems.append({"code": "bank_statement_ocr_disagreement", "location": here})
+                        table["rows"].sort(key=lambda r: (r["location"]["page"], r["location"]["bbox"][1]))
                         table["metadata"] = metadata
                         found.extend(problems)
                         number_metadata(table, found)
@@ -616,12 +656,12 @@ def read(raw, extension, hints):
 
 if __name__ == "__main__":
     try:
-        options = json.loads(sys.stdin.buffer.readline(65536))
+        options = json.loads(sys.stdin.buffer.readline(72 * 1024))
         # 冷包携带固定的读取器代码。临时目录只含受信 PS 源；原件与结果均留在管道内。
         if os.name == "nt":
             with tempfile.TemporaryDirectory(prefix="finance-bank-ocr-") as temp:
                 ocr_script = Path(temp) / "bank-ocr.ps1"
-                ocr_script.write_text(sys.argv[2], encoding="utf-8-sig")
+                ocr_script.write_text(options.pop("windowsOcr"), encoding="utf-8-sig")
                 output = read(sys.stdin.buffer.read(), sys.argv[1], options)
         else:
             output = read(sys.stdin.buffer.read(), sys.argv[1], options)

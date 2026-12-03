@@ -12,9 +12,11 @@ export function readBankVisualTables(bytes, extension, options = {}) {
   if (!formats.has(extension)) fail('bank_statement_format_unsupported');
   if (!Buffer.isBuffer(bytes) || !bytes.length) fail('bank_statement_document_invalid');
   if (bytes.length > 24 * 1024 * 1024) fail('bank_statement_source_too_large');
-  const layout = { columns: options.columns ?? options.mapping?.columns, headerRow: options.headerRow };
+  // Windows 的命令行长度有限。固定 OCR 源随首行配置传入，后续字节只含原件。
+  const layout = { columns: options.columns ?? options.mapping?.columns, headerRow: options.headerRow,
+    windowsOcr: process.platform === 'win32' ? windowsOcr : undefined };
   const python = process.env.FINANCE_PYTHON_PATH || (process.platform === 'win32' ? 'python' : 'python3');
-  const result = spawnSync(python, ['-E', '-P', '-c', pythonReader, extension, windowsOcr], {
+  const result = spawnSync(python, ['-E', '-P', '-c', pythonReader, extension], {
     input: Buffer.concat([Buffer.from(JSON.stringify(layout) + '\n'), bytes]),
     encoding: 'utf8', windowsHide: true, maxBuffer: 8 * 1024 * 1024, timeout: 120_000,
   });

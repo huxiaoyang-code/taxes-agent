@@ -83,6 +83,36 @@ c = canvas.Canvas(str(root / "statement-scan.pdf"), pagesize=(690, 175))
 c.drawImage(ImageReader(image), 0, 0, 690, 175)
 c.save()
 
+# 独审用的 53 号排版。只改最后一行，金额、余额和账号保持相同。
+tail_title = "Note: This statement shows amounts and balances in "
+for suffix, tail in [
+    ("yuan", [tail_title + "yuan."]), ("page-number", [tail_title + "yuan."]), ("cents", [tail_title + "cents."]),
+    ("usd", [tail_title + "US dollars."]), ("unknown", [tail_title + "widgets."]),
+    ("amount", ["", "58.31"]), ("date", ["2026-01-14", "", "", "", "P54"]),
+    ("summary-only", ["", "", "", "", "Amounts in yuan"]),
+]:
+    c = canvas.Canvas(str(root / ("tail-" + suffix + ".pdf")), pagesize=(735, 360), invariant=1)
+    for i, row in enumerate([["Bank Statement"], ["Account No: 006058971234"],
+                             ["Date", "Inflow", "Outflow", "Balance", "Ref"],
+                             ["2026-01-13", "819.00", "", "2019.00", "P53"], tail]):
+        c.setFont("Helvetica", 16 if len(row) == 1 else 18)
+        for x, value in zip([28, 221, 345, 479, 636], row):
+            c.drawString(x, 327-43*i, value)
+    if suffix == "page-number":
+        c.drawString(28, 112, "Page 1 of 1")
+    c.save()
+
+for suffix, note in [("yuan", "本表收支金额均以人民币元为单位" if chinese else "Amounts are in yuan"),
+                     ("cents", "本表收支金额均以分为单位" if chinese else "Amounts are in cents"),
+                     ("short-word", "All amounts are shown in yuan")]:
+    footer_image = Image.new("RGB", (image.width, image.height + 105), "white")
+    footer_image.paste(image)
+    ImageDraw.Draw(footer_image).text((48, 348), note, font=digit_font if suffix == "short-word" else head_font, fill="black")
+    footer_image.save(root / ("tail-photo-" + suffix + ".png"))
+    c = canvas.Canvas(str(root / ("tail-scan-" + suffix + ".pdf")), pagesize=(690, footer_image.height/2))
+    c.drawImage(ImageReader(footer_image), 0, 0, 690, footer_image.height/2)
+    c.save()
+
 # 表体始终是可选文字，图像页眉与页尾独立于表内金额。沿用独审反例的尺寸和字体。
 def margin_banner(title, damage=False):
     from PIL import ImageFilter
