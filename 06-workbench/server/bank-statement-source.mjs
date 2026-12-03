@@ -229,12 +229,46 @@ function observeAccount(value, numeric, location, accounts, errors) {
   }
 }
 
+function transactionAccountRoles(row) {
+  const ranges = [...(row.accountHeaderRanges ?? [])];
+  for (const [first,cell] of (row.accountLabels ?? row.cells).entries()) {
+    if (row.accountHeaderAnchors?.has(first)) continue;
+    const role = statementAccountRole(cell);
+    const last = row.mergedColumnEnds?.[first] ?? first;
+    if (role && (role === 'own' || row.location.sheet !== undefined)) ranges.push({first,last,role});
+    else if (row.location.sheet !== undefined && unitText(row.cells[first])) ranges.push({first,last,role:'field'});
+  }
+  return ranges.some(range => range.role !== 'field') ? ranges.sort((a,b) => a.first-b.first) : [];
+}
+
+// 按原值覆盖的列核账号。一个原值同时落在本方账号与流水号等独立字段时，也无法单独证明本方号。
+function transactionAccounts(row, ranges, accounts, errors) {
+  if (!ranges.length) return;
+  let cursor = 0;
+  for (const [first,value] of row.cells.entries()) {
+    if (!unitText(value)) continue;
+    const last = row.mergedColumnEnds?.[first] ?? first;
+    while (cursor < ranges.length && ranges[cursor].last < first) cursor++;
+    let role, hasOtherField = false;
+    for (let i = cursor; i < ranges.length && ranges[i].first <= last; i++) {
+      const span = ranges[i];
+      if (span.last < first) continue;
+      if (span.role === 'field') hasOtherField = true;
+      else if (role && role !== span.role) role = 'unclear';
+      else role = span.role;
+    }
+    if (role === 'unclear' || role === 'own' && hasOtherField) errors.push({code:'statement_bank_account_unverified',location:row.location});
+    else if (role === 'own') observeAccount(value,row.numericColumns?.includes(first),row.location,accounts,errors);
+  }
+}
+
 function headerAccounts(row, isTableHeader, accounts, errors) {
   if (!isTableHeader) for (const field of row.precedingAccounts ?? []) {
     if (field.role === 'own') observeAccount(field.value, field.numeric, field.location, accounts, errors);
     else errors.push({code:'statement_bank_account_unverified', location:field.location});
   }
   for (const [i, original] of (row.accountLabels ?? row.cells).entries()) {
+    if (row.accountHeaderAnchors?.has(i)) continue;
     const role = statementAccountRole(original);
     for (const field of statementAccountDeclarations(original)) {
       if (field.role === 'own') observeAccount(field.value, false, row.location, accounts, errors);
@@ -377,7 +411,7 @@ export function projectStatementTables({ tables, issues = [] }, { period, mappin
     manual = checked.mapping;
   }
   const annotated = tables.map(original => {
-    const t = scopeStatementAccountFields(original, cells => Boolean(layoutFor(cells, manual)), metadataHeading);
+    const t = scopeStatementAccountFields(original, (_cells,row) => layoutFor(statementFields(row), manual), metadataHeading);
     const headers = new Map();
     t.rows.forEach((row, i) => {
       if (headerRow !== undefined && row.location.row !== headerRow) return;
@@ -394,8 +428,7 @@ export function projectStatementTables({ tables, issues = [] }, { period, mappin
           const label = fieldLabel(fields[index]);
           return requiresConversionValue(label) ? [[index,label]] : [];
         });
-        layout.accountColumns = (row.accountLabels ?? row.cells).flatMap((cell, index) =>
-          statementAccountRole(cell) === 'own' ? [[index,row.mergedColumnEnds?.[index] ?? index]] : []);
+        layout.accountRoles = transactionAccountRoles(row);
         layout.directionColumns = fields.flatMap((cell, index) => knownHeadings.get(standardHeading(cell)) === 'direction' ? [index] : []);
         headers.set(i, layout);
       }
@@ -458,7 +491,7 @@ export function projectStatementTables({ tables, issues = [] }, { period, mappin
         }
         continue;
       }
-      if (!row.mergedAccountNeighbors?.[column] && statementAccountRole(row.accountLabels?.[column] ?? label) === 'own') {
+      if (!row.accountHeaderAnchors?.has(column) && !row.mergedAccountNeighbors?.[column] && statementAccountRole(row.accountLabels?.[column] ?? label) === 'own') {
         observeAccount(value, below.numericColumns?.includes(column), next, accounts, errors);
       }
       if (isUnitHeading(label)) {
@@ -545,7 +578,11 @@ export function projectStatementTables({ tables, issues = [] }, { period, mappin
         if (headerUnitInvalid) errors.push({code:'statement_currency_or_unit_unsupported', location:row.location});
         continue;
       }
-      if (!layout) {
+      // 重复表头上方也可能印有跨行列名。若同一原行有交易日期或金额，仍按交易解析，不能把它当作表头略过。
+      const upperHeader = row.accountHeaderFor !== undefined && table.headers.has(row.accountHeaderFor) &&
+        !row.numericColumns?.length && !row.cells.some(cell => /^\d{4}-\d{2}-\d{2}$/u.test(normalizedDate(cell))) &&
+        !monetaryFields.some(field => /^[+\-(¥￥]?[\d.,]/u.test(unitText(row.cells[layout?.indices?.get(field)])));
+      if (!layout || upperHeader) {
         if (inspectMetadata(row,table.headers.has(i+1) ? undefined : table.rows[i+1])) titleUnitInvalid = true;
         // 页眉可包含打印日期。若页眉区出现独立交易日期和金额，必须人工复核。
         if (looksLikeTransaction(row.cells)) {
@@ -555,11 +592,7 @@ export function projectStatementTables({ tables, issues = [] }, { period, mappin
       }
       if (titleUnitInvalid || headerUnitInvalid || layout.problem || isFooter(row.cells)) continue;
       const cells = [...row.cells];
-      for (const [first,last] of layout.accountColumns) {
-        for (let index = first; index <= last && index < cells.length; index++) {
-          observeAccount(cells[index], row.numericColumns?.includes(index), row.location, accounts, errors);
-        }
-      }
+      transactionAccounts(row,layout.accountRoles,accounts,errors);
       const units = layout.unitColumns.map(index => joinUnitParts(unitText(cells[index]))).filter(Boolean);
       if (units.some(unit => !statedInYuan(unit)) ||
           layout.conversionColumns.some(([index,label]) => statementConversionUnit(label + ': ' + unitText(cells[index])) !== 'CNY')) {

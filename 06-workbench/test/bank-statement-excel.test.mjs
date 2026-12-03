@@ -92,6 +92,175 @@ test('合并的本方和对手列各自使用印出的终点，对手余额不�
   assert.ok(conflict.errors.some(e => e.code === 'statement_currency_or_unit_unsupported' && e.location.row === 4));
 });
 
+const tierOwn = '007110235799', tierOther = '004522708166';
+const tierHead = ['日期','收入','支出','流水号','余额'];
+function accountTiers(page, top, first = '本方账号', second = '对方账号') {
+  page.getRow(top).values = ['交易明细',null,null,null,null,first,null,second];
+  page.getRow(top+1).values = tierHead;
+  page.mergeCells(`A${top}:E${top}`);
+  page.mergeCells(`F${top}:G${top+1}`);
+  page.mergeCells(`H${top}:I${top+1}`);
+}
+const tierProof = (number,row) => ({digest:statementAccountDigest(number),location:{sheet:'明细',row}});
+async function tierResult(book,options = {}) {
+  return extractBankStatement({bytes:Buffer.from(await book.xlsx.writeBuffer()),extension:'.xlsx'}, {period:'2026-01',...options});
+}
+
+test('跨行表头的本方账号按原物理列逐笔核对，后笔异号、掩码、数值和真空白各自取证', async () => {
+  const book = new ExcelJS.Workbook(), page = book.addWorksheet('明细');
+  page.addRow(['金额单位','人民币元']);
+  accountTiers(page,2);
+  page.getRow(4).values=['2026-01-12',83.74,null,'TIER-1',1083.74,null,tierOwn,tierOther];
+  page.getRow(5).values=['2026-01-13',null,319.86,'TIER-2',763.88,tierOther,null,null,'****5799'];
+  const different = await tierResult(book);
+  assert.deepEqual(different.errors,[]);
+  assert.deepEqual(different.statement.accountNumbers,[tierProof(tierOwn,4),tierProof(tierOther,5)]);
+  for (const invalid of ['****5799',7110235799]) {
+    page.getCell('F5').value=invalid;
+    const masked=await tierResult(book);
+    assert.ok(masked.errors.some(e => e.code==='statement_bank_account_unverified' && e.location.row===5));
+    assert.deepEqual(masked.statement.accountNumbers,[tierProof(tierOwn,4)]);
+  }
+  page.getCell('G4').value=null;
+  page.getCell('F5').value=tierOther;
+  const sparse=await tierResult(book);
+  assert.deepEqual(sparse.errors,[]);
+  assert.deepEqual(sparse.statement.accountNumbers,[tierProof(tierOther,5)]);
+  page.getCell('F5').value=null;
+  const missing=await tierResult(book);
+  assert.deepEqual(missing.errors,[]);
+  assert.equal(missing.statement.accountNumbers,undefined);
+  page.getCell('F2').value='关联方账号';
+  page.getCell('G5').value=tierOther;
+  const unclear=await tierResult(book);
+  assert.ok(unclear.errors.some(e => e.code==='statement_bank_account_unverified' && e.location.row===5));
+  assert.equal(unclear.statement.accountNumbers,undefined);
+});
+
+test('重复的双行表头按新的本方与对手列重建，普通表头终止前一段的账号列',async () => {
+  const book=new ExcelJS.Workbook(),page=book.addWorksheet('明细');
+  page.addRow(['金额单位','人民币元']);
+  accountTiers(page,2);
+  page.getRow(4).values=['2026-01-12',83.74,null,'PART-1',1083.74,null,tierOwn,tierOther];
+  accountTiers(page,6,'对方账号','本方账号');
+  page.getRow(8).values=['2026-01-13',null,319.86,'PART-2',763.88,'****8166',null,null,tierOther];
+  page.getRow(9).values=[...tierHead,'对方账号'];
+  page.getRow(10).values=['2026-01-14',1.25,null,'PART-3',765.13,'****8166',null,null,'****5799'];
+  const result=await tierResult(book);
+  assert.deepEqual(result.errors,[]);
+  assert.deepEqual(result.statement.accountNumbers,[tierProof(tierOwn,4),tierProof(tierOther,8)]);
+  assert.deepEqual(result.statement.locations.map(loc=>loc.row),[4,8,10]);
+});
+
+test('同一印刷矩形覆盖到的每个表头都核对该列，选择后一个表头也不能跳过本方号',async () => {
+  const book=new ExcelJS.Workbook(), cover=book.addWorksheet('封面'), page=book.addWorksheet('明细');
+  cover.getCell('F1').value='本方账号';
+  cover.mergeCells('F1:G4');
+  page.getRow(1).values=['金额单位','人民币元'];
+  page.getCell('F2').value='本方账号';
+  page.getRow(3).values=tierHead;
+  page.getRow(5).values=tierHead;
+  page.getRow(7).values=['2026-01-13',null,319.86,'SECOND',763.88,'****8166',tierOther];
+  page.mergeCells('F2:F6');
+  const raw=await readBankExcelTables(Buffer.from(await book.xlsx.writeBuffer()),'.xlsx',{sheet:'明细'});
+  assert.deepEqual(raw.tables[0].rows.find(row=>row.location.row===2).mergedRowEnds,{5:6});
+  for (const options of [{sheet:'明细'},{sheet:'明细',headerRow:5}]) {
+    page.getCell('F7').value='****8166';
+    const masked=await tierResult(book,options);
+    assert.ok(masked.errors.some(e=>e.code==='statement_bank_account_unverified' && e.location.row===7));
+    page.getCell('F7').value=tierOther;
+    const different=await tierResult(book,options);
+    assert.deepEqual(different.errors,[]);
+    assert.deepEqual(different.statement.accountNumbers,[tierProof(tierOther,7)]);
+    page.getCell('F7').value=null;
+    page.getCell('G7').value='****8166';
+    const outside=await tierResult(book,options);
+    assert.deepEqual(outside.errors,[]);
+    assert.equal(outside.statement.accountNumbers,undefined);
+  }
+});
+
+test('交易原值横向合并时完整本方格正常取证，同一格跨本方和对手时两种左右顺序都拒绝',async () => {
+  for (const otherFirst of [false,true]) {
+    const book=new ExcelJS.Workbook(),page=book.addWorksheet('明细');
+    page.addRow(['金额单位','人民币元']);
+    accountTiers(page,2,otherFirst?'对方账号':'本方账号',otherFirst?'本方账号':'对方账号');
+    page.getRow(4).values=['2026-01-12',83.74,null,'MERGE-1',1083.74];
+    page.getRow(5).values=['2026-01-13',null,319.86,'MERGE-2',763.88];
+    page.getCell(otherFirst?'H4':'F4').value=tierOwn;
+    page.mergeCells(otherFirst?'H4:I4':'F4:G4');
+    page.mergeCells('G5:H5');
+    const normal=await tierResult(book);
+    assert.deepEqual(normal.errors,[]);
+    assert.deepEqual(normal.statement.accountNumbers,[tierProof(tierOwn,4)]);
+    for (const value of [tierOther,'****8166']) {
+      page.getCell('G5').value=value;
+      const result=await tierResult(book);
+      assert.ok(result.errors.some(e=>e.code==='statement_bank_account_unverified' && e.location.row===5));
+      assert.deepEqual(result.statement.accountNumbers,[tierProof(tierOwn,4)]);
+    }
+  }
+});
+
+test('跨行的通用账号只采用同列印刷的本方、对手或待定分组',async () => {
+  const book=new ExcelJS.Workbook(),page=book.addWorksheet('明细');
+  page.addRow(['金额单位','人民币元']);
+  page.getCell('A2').value='户名';
+  page.getCell('B2').value='合成甲公司';
+  page.getCell('F2').value='对手方信息';
+  page.getCell('A3').value='交易明细';
+  page.getCell('F3').value='账号';
+  page.getRow(4).values=tierHead;
+  page.getRow(5).values=['2026-01-13',null,319.86,'GROUP',763.88,null,tierOther];
+  page.mergeCells('F2:G2');
+  page.mergeCells('A3:E3');
+  page.mergeCells('F3:G4');
+  const raw=await readBankExcelTables(Buffer.from(await book.xlsx.writeBuffer()),'.xlsx');
+  assert.deepEqual(raw.tables[0].rows.find(row=>row.location.row===3).mergedRowEnds,{5:4});
+  const other=await tierResult(book);
+  assert.deepEqual(other.errors,[]);
+  assert.equal(other.statement.accountNumbers,undefined);
+  page.getCell('F2').value='本方信息';
+  const own=await tierResult(book);
+  assert.deepEqual(own.errors,[]);
+  assert.deepEqual(own.statement.accountNumbers,[tierProof(tierOther,5)]);
+  page.getCell('F2').value='关联方信息';
+  const unclear=await tierResult(book);
+  assert.ok(unclear.errors.some(e=>e.code==='statement_bank_account_unverified' && e.location.row===5));
+  assert.equal(unclear.statement.accountNumbers,undefined);
+  page.unMergeCells('F2:G2');
+  page.getCell('F2').value='对手方信息';
+  const uncovered=await tierResult(book);
+  assert.ok(uncovered.errors.some(e=>e.code==='statement_bank_account_unverified' && e.location.row===5));
+  assert.equal(uncovered.statement.accountNumbers,undefined);
+  page.getCell('F2').value='本方信息';
+  page.getCell('G2').value='对手方信息';
+  page.getCell('F5').value=tierOwn;
+  const both=await tierResult(book);
+  assert.deepEqual(both.errors,[]);
+  assert.deepEqual(both.statement.accountNumbers,[tierProof(tierOwn,5)]);
+});
+
+test('流水号与本方账号共用交易原值时拒绝，其他独立业务列的合并仍可读取',async () => {
+  const book=new ExcelJS.Workbook(),page=book.addWorksheet('明细');
+  page.getRow(1).values=['金额单位','人民币元'];
+  page.getCell('F2').value='本方账号';
+  page.getRow(3).values=['日期','收入','支出','余额','流水号',null,'摘要','渠道名称'];
+  page.getRow(4).values=['2026-01-12',83.74,null,1083.74,'TX-1',tierOwn,'合成摘要'];
+  page.getRow(5).values=['2026-01-13',null,319.86,763.88,tierOwn];
+  page.mergeCells('F2:F3');
+  page.mergeCells('G4:H4');
+  page.mergeCells('E5:F5');
+  const crossed=await tierResult(book);
+  assert.ok(crossed.errors.some(e=>e.code==='statement_bank_account_unverified' && e.location.row===5));
+  assert.deepEqual(crossed.statement.accountNumbers,[tierProof(tierOwn,4)]);
+  page.unMergeCells('E5:F5');
+  const separate=await tierResult(book);
+  assert.deepEqual(separate.errors,[]);
+  assert.deepEqual(separate.statement.accountNumbers,[tierProof(tierOwn,4)]);
+  assert.deepEqual(separate.statement.locations.map(loc=>loc.row),[4,5]);
+});
+
 test('纵向矩形角色分别覆盖自己的资料行和右侧字段，账号及外币原值均不复制', async () => {
   const book = new ExcelJS.Workbook(), page = book.addWorksheet('矩形资料');
   page.addRows([['银行流水'],['本表金额单位','人民币元'],

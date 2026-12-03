@@ -279,6 +279,61 @@ test('反向印刷的合并账号仍能找到值的主格，交易表头按本�
   }
 });
 
+test('本方栏与下行的对方栏分别配对，空白、掩码与完整号保留各自结论', () => {
+  for (const printed of ['',own,'******0287']) {
+    const rows = rowsOf([['户名','','合成甲公司','本方账号','',printed],['','对方账号','',other],
+      ['金额单位','人民币元'],head,transaction]);
+    rows[0].mergedColumnEnds = {0:1,3:4,5:6};
+    rows[1].mergedColumnEnds = {1:2,3:4};
+    const doc = project(rows);
+    assert.deepEqual(doc.accountNumbers,printed === own ? [proof(own,1)] : []);
+    assert.deepEqual(doc.errors,printed.startsWith('*') ? [{code:'statement_bank_account_unverified',location:at(1)}] : []);
+  }
+});
+
+test('反向打印的完整账号只受相邻字段约束，同行已配对的户名不占用它', () => {
+  for (const printed of [own,'******0287']) {
+    const rows = rowsOf([['户名','','合成甲公司','',printed,'','本方账号'],head,transaction]);
+    rows[0].mergedColumnEnds = {0:1,2:3,4:5,6:7};
+    const doc = project(rows);
+    assert.deepEqual(doc.accountNumbers,printed === own ? [proof(own,1)] : []);
+    assert.deepEqual(doc.errors,printed === own ? [] : [{code:'statement_bank_account_unverified',location:at(1)}]);
+  }
+});
+
+test('两个角色争用同一原值且没有独立值栏，不能选作本方证明', () => {
+  const side = rowsOf([['','','','本方账号'],['','对方账号','',other],head,transaction]);
+  side[0].mergedColumnEnds = {3:4};
+  side[1].mergedColumnEnds = {1:2,3:4};
+  const reverse = rowsOf([['申报编号','',other,'','本方账号'],head,transaction]);
+  reverse[0].mergedColumnEnds = {0:1,2:3,4:5};
+  for (const [rows,valueRow] of [[side,2],[reverse,1]]) {
+    const doc = project(rows);
+    assert.deepEqual(doc.errors,[{code:'statement_bank_account_unverified',location:at(valueRow)}]);
+    assert.deepEqual(doc.accountNumbers,[]);
+  }
+});
+
+test('纵排本方值栏整行留白，横向相邻的对方账号仍只属于对方', async () => {
+  const book = new ExcelJS.Workbook(), tab = book.addWorksheet(sheet);
+  for (const range of ['A1:A2','B2:B3','A4:A5','B4:B5','A6:A7']) tab.mergeCells(range);
+  tab.getCell('A1').value = '户名';
+  tab.getCell('A3').value = '合成甲公司';
+  tab.getCell('A4').value = '本方账号';
+  tab.getCell('B2').value = '对方账号';
+  tab.getCell('B4').value = other;
+  tab.getCell('A9').value = '金额单位：人民币元';
+  tab.getRow(10).values = head;
+  tab.getRow(11).values = transaction;
+  for (const value of [null,own]) {
+    tab.getCell('A6').value = value;
+    const result = await extractBankStatement({bytes:Buffer.from(await book.xlsx.writeBuffer()),extension:'.xlsx'},
+      {sheet,period:'2026-01'});
+    assert.deepEqual(result.errors,[]);
+    assert.deepEqual(result.statement.accountNumbers ?? [],value ? [proof(own,6)] : []);
+  }
+});
+
 test('遮挡、尾号、数值单元格和无法判定归属的字段必须回看原件', () => {
   for (const metadata of [[['本方卡号：005631****509']], [['账号尾号', '0509']], [['关联方账户', other]],
     [['本方通道卡识别码', other]], [['Account suffix number', '0509']], [['第三方资料'], ['卡号', other]],

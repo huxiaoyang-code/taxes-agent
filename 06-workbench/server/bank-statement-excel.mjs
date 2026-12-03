@@ -148,6 +148,7 @@ function tableFor(sheet, issues) {
       rows.push({ cells, numericColumns: row.numericColumns, ...boundaries.get(row.number),
         ...(nonMoneyColumns.length ? { nonMoneyColumns } : {}),
         ...(yuanColumns.length ? {yuanColumns} : {}), location });
+      boundaries.delete(row.number);
     }
   }
   const metadata = [];
@@ -155,7 +156,9 @@ function tableFor(sheet, issues) {
     const cells = printCells(text, sheet.name);
     if (cells.length) metadata.push({ cells, location: { sheet: sheet.name, section, variant } });
   }
-  return { sheet: sheet.name, rows, metadata };
+  // 空值栏的主格可能独占一行。只保留它的原始边界供字段配对，不把空行送进交易解析。
+  const emptyMergedRows = Array.from(boundaries, ([row,bounds]) => ({cells:[],location:{sheet:sheet.name,row},...bounds}));
+  return {sheet:sheet.name, rows, metadata, ...(emptyMergedRows.length && {emptyMergedRows})};
 }
 
 function readXlsx(bytes, selectedSheet) {

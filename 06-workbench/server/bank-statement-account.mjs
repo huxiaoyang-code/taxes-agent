@@ -113,12 +113,12 @@ const numberLike = /^[\d*x●•×#\s\u2010-]{4,}$/iu;
 // Excel 只在合并区左上格保存原值。按列索引互不重叠的区间，不填充空行，也不复制编号。
 function worksheetAccountCells(rows) {
   const byRow = new Map(rows.map(row => [row.location.row,row]));
-  const width = rows.reduce((max,row) => Math.max(max,row.cells.length),0);
+  const width = rows.reduce((max,row) => Math.max(max,row.cells.length,
+    ...Object.keys({...row.mergedColumnEnds,...row.mergedRowEnds}).map(key => Number(key)+1)),0);
   const spans = Array.from({length:width}, () => []);
   for (const row of rows) {
     for (const key of Object.keys({...row.mergedColumnEnds, ...row.mergedRowEnds})) {
       const column = Number(key);
-      if (!row.cells[column]) continue;
       const span = {row,column,bottom:row.mergedRowEnds?.[key] ?? row.location.row};
       const right = Math.min(row.mergedColumnEnds?.[key] ?? column,width-1);
       for (let x = column; x <= right; x++) spans[x].push(span);
@@ -141,12 +141,14 @@ function worksheetAccountCells(rows) {
   return {at,width,lastRow:rows.at(-1).location.row};
 }
 
-function mergedAccountFields(rows, headers, isFieldHeading) {
-  if (!rows.some(row => row.mergedColumnEnds || row.mergedRowEnds)) return rows;
-  const grid = worksheetAccountCells(rows);
+function mergedAccountFields(rows, headers, isFieldHeading, emptyMergedRows) {
+  if (!emptyMergedRows?.length && !rows.some(row => row.mergedColumnEnds || row.mergedRowEnds)) return rows;
+  const grid = worksheetAccountCells(emptyMergedRows?.length
+    ? [...rows,...emptyMergedRows].sort((a,b) => a.location.row-b.location.row) : rows);
   const headingRows = new Set([...headers].map(index => rows[index].location.row));
   const merged = cell => cell && (cell.row.mergedColumnEnds?.[cell.column] !== undefined || cell.row.mergedRowEnds?.[cell.column] !== undefined);
-  const roleOf = cell => cell && statementAccountRole((cell.row.accountLabels ?? cell.row.cells)[cell.column]);
+  const fieldHeading = text => isFieldHeading(text.split(/[:=]/u,1)[0]) ||
+    /^(?:\p{Script=Han}{1,16}(?:编号|代码|序号|单号|证号|识别码)|(?:source|customer|reference) (?:id|code|number))$/iu.test(text);
   // 只沿紧贴标签的边查找。下一字段的标题、交易表头都终止这条边；带入的是实际原值所在的行和列。
   function edge(y, x, end, down) {
     const cells = [];
@@ -158,43 +160,92 @@ function mergedAccountFields(rows, headers, isFieldHeading) {
       const previous = cells.at(-1);
       if (previous?.row === cell.row && previous.column === cell.column) continue;
       const text = accountText(cell.row.cells[cell.column]);
-      if (headingRows.has(cell.row.location.row) || isFieldHeading(text.split(/[:=]/u,1)[0]) ||
+      if (headingRows.has(cell.row.location.row) || cell.row.accountHeaderAnchors?.has(cell.column) || fieldHeading(text) ||
         sectionRole(text) || tableTitle(text) || statementAccountDeclarations(text).length) break;
       cells.push(cell);
     }
     return cells;
   }
-  return rows.map((row,index) => {
-    if (headers.has(index)) return row;
-    let neighbors, predecessors, labels = row.accountLabels;
-    for (const [column,original] of (labels ?? row.cells).entries()) {
+  // 一个原值可能同时挨着两个标签。先记录哪些字段紧邻同一个格，再判定归属。
+  const byCell = new Map();
+  const fields = rows.map((row,index) => {
+    const found = [];
+    if (headers.has(index)) return found;
+    for (const [column,original] of (row.accountLabels ?? row.cells).entries()) {
+      if (row.accountHeaderAnchors?.has(column)) continue;
       const label = accountText(original).replace(/:$/u,'').trim();
-      if (!hasIdentifier.test(label)) continue;
+      if (!/\p{L}/u.test(label) || /[:=]/u.test(label)) continue;
       const accountClass = isAccountClass(label);
-      if (!accountClass && !statementAccountRole(label)) continue;
+      const role = accountClass ? row.fieldRoles?.[column] ?? 'own' : statementAccountRole(label);
+      if (!role && !fieldHeading(label)) continue;
       const top = row.location.row, right = row.mergedColumnEnds?.[column] ?? column;
       const bottom = row.mergedRowEnds?.[column] ?? top;
       const maxY = Math.min(bottom,grid.lastRow), maxX = Math.min(right,grid.width-1);
-      const forward = [...edge(top,right+1,maxY,true), ...edge(bottom+1,column,maxX,false)];
-      const left = edge(top,column-1,maxY,true), above = edge(top-1,column,maxX,false);
-      if (!merged({row,column}) && ![...forward,...left,...above].some(merged)) continue;
-      const values = forward.map(({row:source,column:x}) => ({value:source.cells[x], numeric:source.numericColumns?.includes(x),
-        location:source.location, role:source.fieldRoles?.[x]}));
-      (neighbors ??= [])[column] = values;
-      (predecessors ??= [])[column] = [...left,...above].map((cell,i) => {
-        const {row:source,column:x} = cell;
-        const y = source.location.row;
-        const neighborRole = roleOf(grid.at(y,x-1)) || roleOf(grid.at(y-1,x));
-        const occupied = source.cells.some((v,j) => v && (i < left.length ? j < x : j !== x));
-        return [source,x,neighborRole,occupied];
-      });
-      if (accountClass && [...forward,...left,...above].some(cell => numberLike.test(accountText(cell.row.cells[cell.column])))) {
+      const field = {column,role,accountClass,hasMerge:merged({row,column}),links:[],axes:new Set()};
+      function link(cells, axis, reverse = false) {
+        for (const cell of cells) {
+          const source = cell.row, x = cell.column;
+          const text = accountText(source.cells[x]), printed = Boolean(text), identifier = numberLike.test(text);
+          if (reverse && !identifier) continue;
+          // 空白只有在原件明确画出相邻合并值栏时才可用来辨认排版方向，不作为账号证据。
+          const aligned = axis === 'row'
+            ? source.location.row === top && (source.mergedRowEnds?.[x] ?? source.location.row) === bottom
+            : x === column && (source.mergedColumnEnds?.[x] ?? x) === right;
+          if (!printed && !(merged(cell) && aligned)) continue;
+          const key = source.location.row + '/' + x;
+          const claim = {field,cell,axis,printed,identifier,reverse};
+          const claims = byCell.get(key) ?? [];
+          claims.push(claim);
+          byCell.set(key,claims);
+          field.links.push(claim);
+          if (merged(cell)) field.hasMerge = true;
+        }
+      }
+      link(edge(top,right+1,maxY,true),'row');
+      link(edge(bottom+1,column,maxX,false),'column');
+      if (role && !field.links.some(c => c.identifier || !c.printed)) {
+        link(edge(top,column-1,maxY,true),'row',true);
+        link(edge(top-1,column,maxX,false),'column',true);
+      }
+      found.push(field);
+    }
+    return found;
+  });
+
+  // 独立的编号格或明确空栏可以证明排版方向。账号是否完整另行核验；每个独立声明的原值都保留。
+  for (const claims of byCell.values()) {
+    if (claims.length !== 1) continue;
+    const [claim] = claims;
+    if (!claim.reverse && (claim.identifier || !claim.printed || !claim.field.role)) claim.field.axes.add(claim.axis);
+  }
+  for (const claims of byCell.values()) {
+    const preferred = claims.filter(claim => !claim.field.axes.size || claim.field.axes.has(claim.axis));
+    const owners = preferred.length ? preferred : claims;
+    const ambiguous = owners.some(claim => claim.field.role !== owners[0].field.role);
+    if (claims.length > 1) for (const claim of claims) claim.field.resolveMerged = true;
+    for (const owner of owners) {
+      owner.accepted = true;
+      owner.ambiguous = ambiguous;
+    }
+  }
+  return rows.map((row,index) => {
+    let neighbors, labels = row.accountLabels;
+    for (const field of fields[index]) {
+      if (!field.role || (!field.hasMerge && !field.resolveMerged)) continue;
+      const values = [];
+      for (const link of field.links) {
+        if (!link.printed || !link.accepted) continue;
+        const {row:source,column:x} = link.cell;
+        values.push({value:source.cells[x], numeric:source.numericColumns?.includes(x), location:source.location,
+          role:link.ambiguous ? 'unclear' : source.fieldRoles?.[x]});
+      }
+      (neighbors ??= [])[field.column] = values;
+      if (field.accountClass && values.some(v => numberLike.test(accountText(v.value)))) {
         if (labels === row.accountLabels) labels = [...(labels ?? row.cells)];
-        labels[column] = sectionPrefixes[row.fieldRoles?.[column] ?? 'own'] + '账号';
+        labels[field.column] = sectionPrefixes[field.role] + '账号';
       }
     }
-    return neighbors ? {...row, mergedAccountNeighbors:neighbors, mergedAccountPredecessors:predecessors,
-      ...(labels && {accountLabels:labels})} : row;
+    return neighbors ? {...row, mergedAccountNeighbors:neighbors, ...(labels && {accountLabels:labels})} : row;
   });
 }
 function reverseAccountFields(rows) {
@@ -207,11 +258,10 @@ function reverseAccountFields(rows) {
     for (const [i, label] of (row.accountLabels ?? row.cells).entries()) {
       if (!hasIdentifier.test(label)) continue;
       const role = roleAt(row,i);
-      const merged = row.mergedAccountNeighbors?.[i];
-      if (!role || (merged ? merged.some(field => numberLike.test(accountText(field.value))) :
-        numberLike.test(accountText(row.cells[i+1])) || numberLike.test(accountText(next?.cells[i])))) continue;
+      if (!role || row.accountHeaderAnchors?.has(i) || row.mergedAccountNeighbors?.[i] ||
+        numberLike.test(accountText(row.cells[i+1])) || numberLike.test(accountText(next?.cells[i]))) continue;
       // 正向没有值时，检查紧邻左侧或上一行的编号。编号已贴着另一个角色或字段时不能替本方作证。
-      for (const [source,column,neighborRole,occupied] of row.mergedAccountPredecessors?.[i] ?? [
+      for (const [source,column,neighborRole,occupied] of [
         [row, i-1, roleAt(row,i-2) || roleAt(prior,i-1), row.cells.slice(0,Math.max(i-1,0)).some(Boolean)],
         [prior, i, roleAt(priorPrior,i) || roleAt(prior,i-1), prior?.cells.some((cell,j) => cell && j !== i)],
       ]) {
@@ -282,7 +332,72 @@ function tableTitle(text) {
 }
 
 const sectionPrefixes = {own:'本方', other:'对方', unclear:'归属未明'};
-function scopeRows(rows, isHeader, isFieldHeading) {
+
+function accountHeaderColumns(row, grid, first, previousHeaderRow) {
+  const last = row.mergedColumnEnds?.[first] ?? first;
+  const role = statementAccountRole((row.accountLabels ?? row.cells)[first]);
+  if (!role) return [];
+  const ordinary = [{first,last,role}];
+  if (role === 'unclear' || declaredSubject(accountText(row.cells[first]))) return ordinary;
+  // 只取紧贴该通用账号上边缘的分组。其他列的户名或单位不能改变本列的主体。
+  const ranges = [];
+  let position = first;
+  for (let x = first; x <= last && x < grid.width; x++) {
+    const parent = grid.at(row.location.row-1,x);
+    if (!parent || parent.row.location.sheet !== row.location.sheet || parent.row.location.row <= previousHeaderRow) continue;
+    const subject = sectionRole(accountText(parent.row.cells[parent.column]));
+    if (!subject) continue;
+    if (position < x) ranges.push({first:position,last:x-1,role:'unclear'});
+    const end = Math.min(parent.row.mergedColumnEnds?.[parent.column] ?? x,last);
+    ranges.push({first:x,last:end,role:subject});
+    position = end+1;
+    x = end;
+  }
+  if (!ranges.length) return ordinary;
+  if (position <= last) ranges.push({first:position,last,role:'unclear'});
+  return ranges;
+}
+
+// 纵跨交易表头的账号主格约束原列上的每笔明细。每道实际覆盖的交易表头独立取得列范围。
+function transactionAccountHeaders(rows, headers, isHeader) {
+  if (!headers.size || !rows.some(row => row.mergedRowEnds)) return rows;
+  const result = [...rows], anchors = new Map();
+  const grid = worksheetAccountCells(rows);
+  let active = [], lastHeader = -1;
+  for (const [i,row] of rows.entries()) {
+    const previous = rows[i-1];
+    if (!row.location.sheet || previous?.location.sheet !== row.location.sheet) {
+      active = [];
+      lastHeader = i-1;
+    }
+    if (!row.location.row) continue;
+    active = active.filter(span => span.bottom >= row.location.row);
+    for (const [key,bottom] of Object.entries(row.mergedRowEnds ?? {})) {
+      const first = Number(key);
+      const boundary = rows[lastHeader]?.location;
+      const columns = accountHeaderColumns(row,grid,first,boundary?.sheet === row.location.sheet ? boundary.row : 0);
+      if (columns.length) active.push({start:i,first,bottom,columns});
+    }
+    if (!headers.has(i)) continue;
+    const layout = active.length && isHeader(row.cells,row,i);
+    if (layout && !layout.problem) {
+      let bandStart = i;
+      for (const span of active) {
+        const marked = anchors.get(span.start) ?? new Set();
+        if (!marked.has(span.first)) bandStart = Math.min(bandStart,Math.max(span.start,lastHeader+1));
+        marked.add(span.first);
+        anchors.set(span.start,marked);
+      }
+      for (let n = bandStart; n < i; n++) result[n] = {...result[n],accountHeaderFor:i};
+      result[i] = {...result[i],accountHeaderRanges:active.flatMap(span => span.columns)};
+    }
+    lastHeader = i;
+  }
+  for (const [i,columns] of anchors) result[i] = {...result[i],accountHeaderAnchors:columns};
+  return result;
+}
+
+function scopeRows(rows, isHeader, isFieldHeading, emptyMergedRows) {
   let previous, groups = [], groupsAt = -2, below = [], transactionRoles;
   const vertical = new Map();
   const headers = new Set();
@@ -378,12 +493,12 @@ function scopeRows(rows, isHeader, isFieldHeading) {
     }
     return roles.length || labels ? {...row, ...(roles.length && {fieldRoles:roles}), ...(labels && {accountLabels:labels})} : row;
   });
-  return reverseAccountFields(mergedAccountFields(scoped, headers, isFieldHeading));
+  return reverseAccountFields(mergedAccountFields(transactionAccountHeaders(scoped,headers,isHeader), headers, isFieldHeading, emptyMergedRows));
 }
 
 // 页眉页脚、工作表和 PDF 各页分别判定。角色数组和原单元格同下标；空位沿用整张结单的判断。
 export function scopeStatementAccountFields(table, isTransactionHeader = defaultHeader, isFieldHeading = statementAccountRole) {
-  return {...table, rows:scopeRows(table.rows,isTransactionHeader,isFieldHeading),
+  return {...table, rows:scopeRows(table.rows,isTransactionHeader,isFieldHeading,table.emptyMergedRows),
     ...(table.metadata && {metadata:scopeRows(table.metadata,() => false,isFieldHeading)})};
 }
 
