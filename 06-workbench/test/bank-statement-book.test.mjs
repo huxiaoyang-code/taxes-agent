@@ -185,6 +185,97 @@ test('原件金额核验记录限制字段、长度和小数位，变更已核�
   }
 });
 
+test('Excel 打印页眉页脚的账号定位原样留存，流水仍须具备真实工作表行号', () => {
+  const request = item('account-print', ['2026-01-27,31.06,out,SYN-PRINT']);
+  request.statement.format = 'xlsx';
+  request.statement.locations = [{sheet: '银行明细', row: 8}];
+  for (const section of ['printHeader', 'printFooter']) {
+    for (const variant of ['odd', 'even', 'first', 'all']) {
+      const location = {sheet: '银行明细', section, variant};
+      request.statement.accountNumbers = [{digest: sha(otherNumber), location}];
+      const view = previewStatementBook(db, request);
+      assert.deepEqual(view.errors, [{code: 'statement_bank_account_mismatch', location}]);
+      assert.equal(view.confirmDigest, null);
+    }
+  }
+  const location = {sheet: '银行明细', section: 'printFooter', variant: 'even'};
+  request.statement.accountNumbers = [{digest: sha(accountNumber), location}];
+  const accepted = previewStatementBook(db, request);
+  assert.equal(accepted.ok, true);
+  const result = importStatementBook(db, {...request, confirmDigest: accepted.confirmDigest});
+  assert.deepEqual(result.batch.result.statement.accountNumbers[0].location, location);
+  for (const invalid of [{...location, variant: 'last'}, {...location, section: 'footer'}, {...location, row: 2}]) {
+    request.statement.accountNumbers[0].location = invalid;
+    assert.throws(() => previewStatementBook(db, request), {code: 'bank_statement_location_invalid'});
+  }
+  request.statement.accountNumbers[0].location = location;
+  for (const invalid of [location, {...location, row: 8}]) {
+    request.statement.locations = [invalid];
+    assert.throws(() => previewStatementBook(db, request), {code: 'bank_statement_location_invalid'});
+  }
+});
+
+test('同一原件换批后的两行歧义可分次裁定，所有回放都追到同一流水，旧回执只读复查', () => {
+  function submit(q) {
+    const view = previewStatementBook(db, q);
+    assert.equal(view.ok, true);
+    return importStatementBook(db, {...q, confirmDigest: view.confirmDigest});
+  }
+  const seed = item('retry-seed', ['2026-01-28,12.86,in,', '2026-01-29,21.40,out,']);
+  const initial = count('bank_transactions');
+  const original = submit(seed);
+  const claim = item('retry-claim', ['2026-01-28,12.86,in,SYN-RETRY-A', '2026-01-29,21.40,out,SYN-RETRY-B']);
+  const aliases = ['retry-receipt-a', 'retry-receipt-b'].map(batchId => ({...claim, batchId}));
+  for (const q of [claim, ...aliases]) assert.equal(submit(q).batch.status, 'pending_review');
+  const scope = [setId, bankAccountId];
+  const claims = db.prepare('SELECT id FROM bank_ambiguities WHERE account_set_id=? AND bank_account_id=? AND batch_id=? ORDER BY row_index')
+    .all(...scope, claim.batchId);
+  const receiptSnapshots = () => db.prepare("SELECT batch_id,result_json FROM bank_batches WHERE account_set_id=? AND bank_account_id=? AND batch_id LIKE 'retry-%' ORDER BY batch_id")
+    .all(...scope);
+  const live = () => listBatchesView(db, claim).filter(b => [claim, ...aliases].some(q => q.batchId === b.batchId))
+    .map(b => [b.status, b.pendingAmbiguities]);
+  const physicalLinks = () => db.prepare('SELECT transaction_id FROM bank_batch_rows WHERE account_set_id=? AND bank_account_id=? AND batch_id=? ORDER BY row_index')
+    .all(...scope, aliases[0].batchId).map(row => row.transaction_id);
+  const receiptBefore = receiptSnapshots();
+  const pendingBefore = live();
+  function resolve(index, decision) {
+    return resolveAmbiguity(db, {accountSetId: setId, bankAccountId, ambiguityId: claims[index].id,
+      decision, reason: '合成对照单复核', ...(decision === 'same' && {transactionId: original.transactionIds[index]})}).transactionId;
+  }
+  const first = resolve(0, 'same');
+  const partial = live();
+  assert.deepEqual(physicalLinks(), [first, null]);
+  for (const q of aliases) assert.deepEqual(previewStatementBook(db, q).rows.map(r => r.status), ['duplicate', 'suspected']);
+  const second = resolve(1, 'distinct');
+  assert.deepEqual(pendingBefore, Array(3).fill(['pending_review', 2]));
+  assert.deepEqual(partial, Array(3).fill(['pending_review', 1]));
+  assert.deepEqual(live(), Array(3).fill(['completed', 0]));
+  assert.deepEqual(receiptSnapshots(), receiptBefore);
+  assert.deepEqual(physicalLinks(), [first, second]);
+  assert.equal(count('bank_transactions'), initial + 3);
+  assert.notEqual(second, original.transactionIds[1]);
+  const persisted = db.prepare('SELECT status FROM bank_batches WHERE account_set_id=? AND bank_account_id=? AND batch_id=?');
+  for (const q of aliases) assert.equal(persisted.get(...scope, q.batchId).status, 'completed');
+
+  // 模拟上版遗留的回放行与批次，真实裁定和原始审计保留。让下次选到这份历史回执。
+  const legacy = aliases[0];
+  db.prepare('UPDATE bank_batch_rows SET transaction_id=NULL WHERE account_set_id=? AND bank_account_id=? AND batch_id=?').run(...scope, legacy.batchId);
+  db.prepare("UPDATE bank_batches SET status='pending_review',created_at='2000-01-01' WHERE account_set_id=? AND bank_account_id=? AND batch_id=?")
+    .run(...scope, legacy.batchId);
+  const changes = () => db.prepare('SELECT total_changes() n').get().n;
+  const priorChanges = changes();
+  for (const q of [claim, ...aliases]) {
+    assert.deepEqual(previewStatementBook(db, q).rows.map(row => [row.status, row.transactionId]), [['duplicate', first], ['duplicate', second]]);
+  }
+  assert.deepEqual(live(), Array(3).fill(['completed', 0]));
+  assert.deepEqual(receiptSnapshots(), receiptBefore);
+  assert.equal(changes(), priorChanges);
+  const later = submit({...claim, batchId: 'retry-later'});
+  assert.equal(later.batch.result.replayOfBatchId, legacy.batchId);
+  assert.deepEqual([later.batch.status, later.batch.reusedRows, later.batch.ambiguousRows], ['completed', 2, 0]);
+  assert.equal(count('bank_transactions'), initial + 3);
+});
+
 test('两笔无稳定号的同文件相似行保留给人确认；不同原件相同特征进入原有歧义队列', () => {
   const lines = Array(2).fill('2026-01-08,6.54,in,');
   const request = item('two-lines', lines);

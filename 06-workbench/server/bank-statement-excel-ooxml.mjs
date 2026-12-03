@@ -1,4 +1,4 @@
-// 读取常规银行工作簿的字面单元格。页眉保护、打印设置和绘图等版式不参与取数。
+// 读取银行工作簿的字面单元格和实际打印页眉页脚，保留各自的位置。
 import { unzipSync } from 'fflate';
 import { SaxesParser } from 'saxes';
 
@@ -111,14 +111,20 @@ function readFormats(bytes) {
   return formats.map(id => codes.get(id) ?? id);
 }
 
-function readRows(bytes, formats, strings) {
-  const rows = [];
+function readWorksheet(bytes, formats, strings) {
+  const rows = [], printFields = [];
+  const printPath = 'worksheet/headerFooter/';
+  let useEven = false, useFirst = false, printText = '';
   let row, cell, lastRow = 0, lastColumn = -1;
   const dataPath = 'worksheet/sheetData/row', cellPath = dataPath + '/c';
   visit(bytes, main, {
     open(path, { attributes }) {
       const key = path.join('/');
       const parent = path.slice(0, -1).join('/');
+      if (key === 'worksheet/headerFooter') {
+        useEven = ['1', 'true'].includes(attributes.differentOddEven?.value);
+        useFirst = ['1', 'true'].includes(attributes.differentFirst?.value);
+      } else if (parent === 'worksheet/headerFooter') printText = '';
       if (parent === 'worksheet/sheetData') requireXml(key === dataPath);
       if (parent === dataPath) requireXml(key === cellPath);
       if (key === dataPath) {
@@ -141,6 +147,10 @@ function readRows(bytes, formats, strings) {
     },
     text(path, chunk) {
       const key = path.join('/');
+      if (path.length === 3 && key.startsWith(printPath)) {
+        printText += chunk;
+        requireXml(printText.length <= 4096);
+      }
       if (key === cellPath + '/v' || key === cellPath + '/is/t' || key === cellPath + '/is/r/t') {
         cell.value += chunk;
         requireXml(cell.value.length <= 4096);
@@ -148,6 +158,13 @@ function readRows(bytes, formats, strings) {
     },
     close(path) {
       const key = path.join('/');
+      if (path.length === 3 && key.startsWith(printPath)) {
+        const slot = /^(odd|even|first)(Header|Footer)$/.exec(path[2]);
+        if (slot && printText && (slot[1] === 'odd' || (slot[1] === 'even' ? useEven : useFirst))) {
+          const text = printText.replace(/_x([\da-f]{4})_/giu, (_, digits) => String.fromCharCode(parseInt(digits, 16)));
+          printFields.push({ section: 'print' + slot[2], variant: slot[1], text });
+        }
+      }
       if (key === cellPath) {
         const { column, type, style, value, formula } = cell;
         while (row.cells.length <= column) row.cells.push('');
@@ -174,7 +191,7 @@ function readRows(bytes, formats, strings) {
       } else if (key === dataPath) rows.push(row);
     },
   });
-  return rows;
+  return { rows, printFields };
 }
 
 // 原读取器先验证 ZIP 实际解压量；在同一份字节上取银行字段、原始数值类型和确切位置。
@@ -190,5 +207,5 @@ export function readBankSpreadsheetParts(bytes, selectedSheet) {
   const book = metadata(parts);
   const formats = readFormats(book.styles), strings = readStrings(book.strings);
   return book.sheets.filter(sheet => sheet.visible && (selectedSheet === undefined || selectedSheet === sheet.name))
-    .map(sheet => ({ name: sheet.name, date1904: book.date1904, rows: readRows(parts[sheet.file], formats, strings) }));
+    .map(sheet => ({ name: sheet.name, date1904: book.date1904, ...readWorksheet(parts[sheet.file], formats, strings) }));
 }

@@ -29,6 +29,11 @@ for i, row in enumerate([headers, *records]):
 image.save(root / "statement.png")
 image.save(root / "statement.jpg", quality=92)
 
+foreign = Image.new("RGB", (image.width, image.height + 95), "white")
+foreign.paste(image, (0, 95))
+ImageDraw.Draw(foreign).text((48, 8), "Currency USD", fill="black", font=head_font)
+foreign.save(root / "currency-title.png")
+
 # 首轮中文 OCR 实际出现日期横线/汉字一、流水号 1/I 分歧的原始排版，保留作反例。
 ambiguous = Image.new("RGB", image.size, "white")
 pen = ImageDraw.Draw(ambiguous)
@@ -67,6 +72,11 @@ def page(c, head=True, only=None):
 
 
 c = canvas.Canvas(str(root / "statement.pdf"), pagesize=page_size)
+page(c)
+c.save()
+c = canvas.Canvas(str(root / "currency-title.pdf"), pagesize=(690, 250))
+c.setFont("Helvetica", 19)
+c.drawString(24, 215, "Bank Statement (USD)")
 page(c)
 c.save()
 c = canvas.Canvas(str(root / "statement-scan.pdf"), pagesize=(690, 175))

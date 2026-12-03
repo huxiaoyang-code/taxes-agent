@@ -72,6 +72,29 @@ function excelDate(raw, date1904) {
   return iso[0] === '+' ? null : iso.slice(0, 10);
 }
 
+// Excel 将同一对齐区域的片段按出现顺序拼接。字体、字号、颜色只影响字形；
+// 不能拿运行时的页码、文件名或图片猜账单单位和账号。
+function printCells(value, sheet) {
+  const zones = { L: '', C: '', R: '' };
+  let zone = 'C';
+  const tokens = value.match(/&&|&"[^"]*"|&K(?:\d{2}\.?[+-]\d{3}|[\da-f]{6})|&\d+|&[PN][+-]\d+|&\[[^\]]+\]|&.|[^&]+|&/gisu) ?? [];
+  for (const token of tokens) {
+    const code = token.toUpperCase();
+    if (['&L', '&C', '&R'].includes(code)) zone = code[1];
+    else if (token === '&&') zones[zone] += '&';
+    else if (!token.startsWith('&')) zones[zone] += token;
+    else if (/^&(?:[BIUESXYOH]$|"[^"]*"$|K(?:\d{2}\.?[+-]\d{3}|[\da-f]{6})$|\d{1,3}$)/iu.test(token)) continue;
+    else if (code === '&A' || code === '&[TAB]') zones[zone] += sheet;
+    else if (/^&(?:P(?:[+-]\d+)?|\[PAGE\])$/iu.test(token)) zones[zone] += '〔页码〕';
+    else if (/^&(?:N(?:[+-]\d+)?|\[PAGES\])$/iu.test(token)) zones[zone] += '〔总页数〕';
+    else zones[zone] += '〔未取得的打印字段〕';
+  }
+  return Object.values(zones).flatMap(text => text
+    .replace(/(?:\bpage\s*〔页码〕(?:\s*(?:of|\/)\s*〔总页数〕)?|(?:第\s*)?〔页码〕\s*页(?:\s*[/，,]?\s*(?:共\s*)?〔总页数〕\s*页)?)/giu, '\n')
+    .split(/[\r\n]+/u).map(cell => cell.trim())
+    .filter(cell => cell && !/^(?:〔页码〕|〔总页数〕)(?:\s*\/\s*〔总页数〕)?$/u.test(cell)));
+}
+
 function tableFor(sheet, issues) {
   const rows = [];
   for (const row of sheet.rows) {
@@ -94,7 +117,12 @@ function tableFor(sheet, issues) {
       rows.push({ cells, numericColumns: row.numericColumns, ...(nonMoneyColumns.length ? { nonMoneyColumns } : {}), location });
     }
   }
-  return { sheet: sheet.name, rows };
+  const metadata = [];
+  for (const { section, variant, text } of sheet.printFields ?? []) {
+    const cells = printCells(text, sheet.name);
+    if (cells.length) metadata.push({ cells, location: { sheet: sheet.name, section, variant } });
+  }
+  return { sheet: sheet.name, rows, metadata };
 }
 
 function readXlsx(bytes, selectedSheet) {

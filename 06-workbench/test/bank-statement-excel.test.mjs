@@ -149,3 +149,95 @@ test('同一笔 93.27 元的原件预检区分人民币、地区排版、外币�
   assert.deepEqual(result.statement.locations.map(item => item.row), accept.map((_, i) => review.length + i + 2));
   assert.equal(result.csvText.split('"93.27"').length - 1, accept.length);
 });
+
+function printLocation(sheet, section, variant) {
+  return { sheet, section, variant };
+}
+
+async function xlsxWithPrintSettings(headerFooter) {
+  const workbook = new ExcelJS.Workbook();
+  const table = workbook.addWorksheet('打印测试');
+  table.headerFooter = headerFooter;
+  table.addRow(['日期', '收入', '支出', '流水号']);
+  table.addRow(['2026-01-09', 5.89, null, 'SYN-PRINT']);
+  return Buffer.from(await workbook.xlsx.writeBuffer());
+}
+
+test('XLSX 从真正的打印页眉页脚核对币种、账号与三个分页版本', async () => {
+  const sheet = '打印测试';
+  const bytes = await xlsxWithPrintSettings({
+    differentOddEven: true, differentFirst: true,
+    oddHeader: '&L合成&&银行&C金&B额单位：万&KFF0000元&RPage &P of &N',
+    oddFooter: '&L本方账号：9999&U8888&U7777',
+    evenHeader: '&L金额单位：&C人民币元', evenFooter: '&L次页企业',
+    firstHeader: '&"Arial,Bold"首页企业', firstFooter: '&C本方账号：&G',
+  });
+  const [{ metadata }] = (await readBankExcelTables(bytes, '.xlsx')).tables;
+  const entry = (section, variant, cells) => ({ cells, location: printLocation(sheet, section, variant) });
+  assert.deepEqual(metadata, [
+    entry('printHeader', 'odd', ['合成&银行', '金额单位：万元']),
+    entry('printFooter', 'odd', ['本方账号：999988887777']),
+    entry('printHeader', 'even', ['金额单位：', '人民币元']),
+    entry('printFooter', 'even', ['次页企业']), entry('printHeader', 'first', ['首页企业']),
+    entry('printFooter', 'first', ['本方账号：〔未取得的打印字段〕']),
+  ]);
+  const result = await extractBankStatement({ bytes, extension: '.xlsx' }, { period: '2026-01' });
+  assert.deepEqual(result.errors, [
+    { code: 'statement_currency_or_unit_unsupported', location: printLocation(sheet, 'printHeader', 'odd') },
+    { code: 'statement_bank_account_unverified', location: printLocation(sheet, 'printFooter', 'first') },
+  ]);
+  assert.deepEqual(result.statement.locations, []);
+  assert.deepEqual(result.statement.accountNumbers[0].location, printLocation(sheet, 'printFooter', 'odd'));
+
+  // 未启用分版时，Excel 只打印常规版，留下的偶数页/首页文字不能成为当前账单声明。
+  const benign = await xlsxWithPrintSettings({
+    oddHeader: '&L合成企业&C金额单位：人民币元', oddFooter: '&R第 &P 页/共 &N 页',
+    evenHeader: '&L金额单位：万元', firstFooter: '&C本方账号：999988887777',
+  });
+  const normal = await extractBankStatement({ bytes: benign, extension: '.xlsx' }, { period: '2026-01' });
+  assert.deepEqual(normal.errors, []);
+  assert.deepEqual(normal.statement.locations, [{ sheet, row: 2 }]);
+  assert.equal(normal.statement.accountNumbers, undefined);
+  assert.match(normal.csvText, /"5\.89".*"CNY"/u);
+});
+
+test('BIFF8 打印记录保留准确位置、分版及动态字段，不将公司和页码当作声明', async t => {
+  // 静态原件由 xlwt 生成，异常单位和账号只写在 HEADER/FOOTER，分版表另带 0x089C 扩展记录。
+  const bytes = readFileSync(new URL('./helpers/bank-statement-excel-print.xls', import.meta.url));
+  let tables;
+  try {
+    ({ tables } = await readBankExcelTables(bytes, '.xls'));
+  } catch (error) {
+    if (error.code !== 'statement_xls_reader_unavailable') throw error;
+    return t.skip('本机没有安装 .xls 可选依赖 xlrd');
+  }
+  const location = (sheet, section, variant = 'all') => printLocation(sheet, section, variant);
+  assert.deepEqual(tables[0].metadata, [
+    { cells: ['合成银行', '金额单位：万元'], location: location('异常', 'printHeader') },
+    { cells: ['本方账号：999988887777'], location: location('异常', 'printFooter') },
+  ]);
+  assert.deepEqual(tables[3].metadata.map(row => [row.location.variant, row.location.section, row.cells[0]]), [
+    ['odd', 'printHeader', '合成银行'], ['even', 'printHeader', '金额单位：万元'],
+    ['even', 'printFooter', '本方账号：999988887777'], ['first', 'printHeader', '金额单位：人民币元'],
+    ['first', 'printFooter', '本方账号：000011112222'],
+  ]);
+  assert.deepEqual(tables[4].metadata, [
+    { cells: ['合成银行'], location: location('仅首页', 'printHeader') },
+    { cells: ['本方账号：000011112222'], location: location('仅首页', 'printFooter', 'first') },
+  ]);
+  const extract = sheet => extractBankStatement({ bytes, extension: '.xls' }, { period: '2026-01', sheet });
+  const unsafe = await extract('异常');
+  assert.deepEqual(unsafe.errors, [{ code: 'statement_currency_or_unit_unsupported', location: location('异常', 'printHeader') }]);
+  assert.deepEqual(unsafe.statement.accountNumbers[0].location, location('异常', 'printFooter'));
+  assert.deepEqual(unsafe.statement.locations, []);
+  const dynamic = await extract('动态');
+  assert.deepEqual(dynamic.errors, [
+    { code: 'statement_currency_or_unit_unsupported', location: location('动态', 'printHeader') },
+    { code: 'statement_bank_account_unverified', location: location('动态', 'printFooter') },
+  ]);
+  const normal = await extract('普通');
+  assert.deepEqual(normal.errors, []);
+  assert.deepEqual(normal.statement.locations, [{ sheet: '普通', row: 2 }]);
+  assert.equal(normal.statement.accountNumbers, undefined);
+  assert.match(normal.csvText, /"5\.89".*"CNY"/u);
+});

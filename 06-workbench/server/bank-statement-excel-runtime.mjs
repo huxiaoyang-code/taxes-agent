@@ -18,11 +18,22 @@ class LimitExceeded(Exception):
     pass
 
 
-def formula_cells(book, sheet):
-    # xlrd 对公式公开的是缓存值。只扫描各记录的类型和坐标，将公式交给预检提示复核。
+def unicode_field(data, offset, count):
+    if offset + 3 > len(data) or struct.unpack_from("<H", data, offset)[0] != count:
+        raise ValueError()
+    wide = data[offset + 2]
+    end = offset + 3 + count * (wide + 1)
+    if wide not in (0, 1) or end > len(data):
+        raise ValueError()
+    return data[offset + 3:end].decode("utf-16le" if wide else "latin1"), end
+
+
+def sheet_records(book, sheet):
+    # xlrd 只公开公式缓存，且不公开打印文本。读取当前工作表的记录，跳过内嵌图表及自定义视图。
     pos = sheet._position
     depth = 1
-    result = set()
+    formulas, fields = set(), []
+    custom_view = different_even = False
     while depth:
         opcode, length = struct.unpack_from("<HH", book.mem, pos)
         pos += 4
@@ -32,18 +43,54 @@ def formula_cells(book, sheet):
             depth += 1
         elif opcode == XL_EOF:
             depth -= 1
+        elif depth == 1 and opcode in (0x01AA, 0x01AB):
+            custom_view = opcode == 0x01AA
         elif depth == 1 and opcode in XL_FORMULA_OPCODES:
             if length < 4:
                 raise ValueError()
-            result.add(struct.unpack_from("<HH", book.mem, pos))
+            formulas.add(struct.unpack_from("<HH", book.mem, pos))
+        elif depth == 1 and not custom_view and length and opcode in (0x0014, 0x0015):
+            data = book.mem[pos:pos + length]
+            if book.biff_version == 80:
+                count = struct.unpack_from("<H", data)[0]
+                text = unicode_field(data, 0, count)[0] if count else ""
+            else:
+                if len(data) < 1 + data[0]:
+                    raise ValueError()
+                text = data[1:1 + data[0]].decode(book.encoding or "cp1252")
+            fields.append({"section": "printHeader" if opcode == 0x0014 else "printFooter",
+                           "variant": "all", "text": text})
+        elif depth == 1 and not custom_view and opcode == 0x089C:
+            data = book.mem[pos:pos + length]
+            if len(data) < 38:
+                raise ValueError()
+            if data[12:28] == bytes(16):
+                flags, *sizes = struct.unpack_from("<5H", data, 28)
+                different_even = bool(flags & 1)
+                offset = 38
+                for index, size in enumerate(sizes):
+                    if not size:
+                        # 空版式有的写成空 XLUnicodeString，有的省略；下一段非空字符串的长度不会为零。
+                        if data[offset:offset + 3] in (b"\0\0\0", b"\0\0\1"):
+                            offset += 3
+                        continue
+                    text, offset = unicode_field(data, offset, size)
+                    active = flags & (1 if index < 2 else 2)
+                    if active:
+                        fields.append({"section": "printFooter" if index % 2 else "printHeader",
+                                       "variant": "even" if index < 2 else "first", "text": text})
         pos += length
-    return result
+    if different_even:
+        for field in fields:
+            if field["variant"] == "all":
+                field["variant"] = "odd"
+    return formulas, fields
 
 
 def read_sheet(book, sheet):
     if sheet.nrows > 10000 or sheet.ncols > 256:
         raise LimitExceeded()
-    formulas = formula_cells(book, sheet)
+    formulas, print_fields = sheet_records(book, sheet)
     rows = []
     for row_index in range(sheet.nrows):
         values, numeric, invalid, formats = [], [], [], {}
@@ -71,7 +118,7 @@ def read_sheet(book, sheet):
         if any(values) or invalid:
             rows.append({"number": row_index + 1, "cells": values, "numericColumns": numeric,
                          "formats": formats, "invalidCells": invalid})
-    return {"name": sheet.name, "date1904": bool(book.datemode), "rows": rows}
+    return {"name": sheet.name, "date1904": bool(book.datemode), "rows": rows, "printFields": print_fields}
 
 
 def main():

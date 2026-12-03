@@ -6,6 +6,7 @@ const statusNames = {new:'新增', duplicate:'已存在', suspected:'疑似重�
 const reviewHints = {
   statement_header_missing:'未找到明确的流水表头。请核对本页或提供列映射。',
   statement_header_ambiguous:'无法确定日期、金额和收支的对应列，请提供列映射。',
+  statement_direction_conflict:'原件另列的收支标记与金额列无法相互印证，请核对原行。',
   statement_numeric_reference:'流水号存成了数值，请核对原始文本及前导零。',
   statement_excel_date_format:'日期是未声明日历格式的数值，请核对原件。',
   statement_excel_amount_format:'单元格的显示单位与货币金额不符。',
@@ -19,6 +20,10 @@ const safely = value => JSON.stringify(String(value ?? '')).replace(/[\u007f-\u0
 
 function position(where = {}) {
   if (!where || Object.keys(where).length === 0) return '整批';
+  if (where.section === 'printHeader' || where.section === 'printFooter') {
+    const pages = {odd:'默认或奇数页', even:'偶数页', first:'首页', all:'各页'};
+    return `工作表 ${safely(where.sheet)} ${pages[where.variant] ?? ''}打印${where.section === 'printHeader' ? '页眉' : '页脚'}`;
+  }
   if (where.sheet !== undefined) return `工作表 ${safely(where.sheet)} 第 ${where.row ?? '?'} 行`;
   return `第 ${where.page ?? '?'} 页 第 ${where.line ?? '?'} 行`;
 }

@@ -71,6 +71,14 @@ test('币种和计量单位按原件标题、表头及每一行核对', () => {
     [[['金额单位：人民币（万元）'], headers, row], 1],
     [[['金额单位：（万元）'], headers, row], 1],
     [[['金额单位：人民币 万元'], headers, row], 1],
+    [[['中国银行交易明细（万元）'], headers, row], 1],
+    [[['本期交易明细 万元'], headers, row], 1],
+    [[['金额单位为万元'], headers, row], 1],
+    [[['金额单位万元'], headers, row], 1],
+    [[['币种 USD'], headers, row], 1],
+    [[['Currency CAD'], headers, row], 1],
+    [[['Bank Statement (AED)'], headers, row], 1],
+    [[['交易明细（TWD）'], headers, row], 1],
     [[['银行结单 币种：美元'], headers, row], 1],
     [[[...headers,'单位：万元'], row], 1],
     [[[...headers,'金额单位'], [...row,'万元']], 2],
@@ -89,7 +97,26 @@ test('币种和计量单位按原件标题、表头及每一行核对', () => {
     {period:'2026-01',mapping:{columns:{date:'日期', debit:'收入（万元）', credit:'支出（万元）'},amountMode:'debit_credit',currency:'CNY'}});
   assert.equal(mapped.errors[0].code, 'statement_currency_or_unit_unsupported');
   assert.deepEqual(mapped.locations, []);
+  for (const currencyHeader of ['交易币种','币种代码','货币代码','CCY','Currency Code']) {
+    const custom = projectStatementTables({tables:[{sheet:'流水',rows:rowsOf([['时点','增加','减少',currencyHeader],[...row,'USD']])}]},
+      {period:'2026-01', mapping:{columns:{date:'时点',debit:'增加',credit:'减少'},amountMode:'debit_credit',currency:'CNY'}});
+    assert.deepEqual(custom.locations,[]);
+    assert.equal(custom.errors[0].code,'statement_currency_or_unit_unsupported');
+    assert.equal(custom.errors[0].location.row,2);
+  }
+  const repeated = parse([headers,row,[...headers,'（万元）'],row]);
+  assert.equal(repeated.errors[0].location.row,3);
+  assert.deepEqual(repeated.locations,[{sheet:'流水',row:2}]);
+  const bare = parse([['现金管理明细（人民币元）'],['单位名称：合成企业'],['单笔超过10万元需提供附单'],headers,row]);
+  assert.deepEqual(bare.errors,[]);
+  assert.deepEqual(bare.locations,[{sheet:'流水',row:5}]);
   assert.equal(parse([[...headers,'收支方向'],[...row,'收入']]).errors[0].code, 'statement_header_ambiguous');
+  assert.equal(parse([[...headers,'借贷标志'],[...row,'借']]).errors[0].code, 'statement_header_ambiguous');
+  for (const label of ['收入','支出','借']) {
+    const extraDirection = projectStatementTables({tables:[{sheet:'流水',rows:rowsOf([['日期','收入','支出','方向'],[...row,label]])}]},
+      {period:'2026-01',mapping:{columns:{date:'日期',debit:'收入',credit:'支出'},amountMode:'debit_credit',currency:'CNY'}});
+    assert.deepEqual(extraDirection.errors.map(issue => issue.code), label === '收入' ? [] : ['statement_direction_conflict']);
+  }
 });
 
 test('图片小数点缺失、分段或小数位不足都需要对照原件输入，保留原读数', () => {
@@ -142,29 +169,57 @@ test('同一合成流水的 Excel、PDF 和照片经真实入口预览、确认�
     const input = file => [...args,'--period','2026-01','--statement',join(root,file)];
     const headers = ['日期','收入','支出','流水号'];
     const transaction = ['2026-01-08',93.27,null,'A1001'];
-    async function workbookPreview(name, rows, expectedCode, moneyFormat) {
+    async function workbookPreview(name, rows, expectedCode, moneyFormat, {cover, selected, headerFooter, expectedSection, expectedSheet = '原始流水'} = {}) {
       const workbook = new ExcelJS.Workbook();
+      if (cover) workbook.addWorksheet('首页').addRows(cover);
       const worksheet = workbook.addWorksheet('原始流水');
       worksheet.addRows(rows);
+      if (headerFooter) Object.assign(worksheet.headerFooter, headerFooter);
       if (moneyFormat) worksheet.getCell('B2').numFmt = moneyFormat;
       await workbook.xlsx.writeFile(join(root,name));
-      const review = json(['import-preview',...input(name)],expectedCode ? 3 : 0);
+      const review = json(['import-preview',...input(name),...(selected ? ['--sheet',selected] : [])],expectedCode ? 3 : 0);
       if (expectedCode) {
         assert.equal(review.ok,false,name);
         assert.equal(review.confirmDigest,null,name);
-        assert.ok(review.errors.some(error => error.code === expectedCode && error.location.sheet === '原始流水'),name);
+        assert.ok(review.errors.some(error => error.code === expectedCode && error.location.sheet === expectedSheet &&
+          (!expectedSection || error.location.section === expectedSection)),name);
       } else {
         assert.equal(review.ok,true,name);
         assert.equal(review.rows[0].amountCents,9327,name);
       }
     }
     await workbookPreview('万元标题.xlsx',[['银行交易明细（金额单位：万元）'],headers,transaction],'statement_currency_or_unit_unsupported');
+    await workbookPreview('标题仅万元.xlsx',[['中国银行交易明细（万元）'],headers,transaction],'statement_currency_or_unit_unsupported');
+    await workbookPreview('表头省略冒号.xlsx',[['币种 USD'],headers,transaction],'statement_currency_or_unit_unsupported');
+    await workbookPreview('第二段单位.xlsx',[headers,transaction,[...headers,'（万元）'],['2026-01-09',null,1.25,'A1002']],'statement_currency_or_unit_unsupported');
     await workbookPreview('万元逐行.xlsx',[[...headers,'金额单位'],[...transaction,'万元']],'statement_currency_or_unit_unsupported');
     await workbookPreview('美元格式.xlsx',[headers,transaction],'statement_excel_amount_format','"$"#,##0.00');
     await workbookPreview('本方账号不符.xlsx',[['账号：999988887777'],headers,transaction],'statement_bank_account_mismatch');
+    await workbookPreview('本方账号省略冒号.xlsx',[['银行账号 9999-8888-7777'],headers,transaction],'statement_bank_account_mismatch');
+    await workbookPreview('银行账户标题.xlsx',[['银行账户：999988887777'],headers,transaction],'statement_bank_account_mismatch');
     await workbookPreview('本方账号遮挡.xlsx',[['账号：********1234'],headers,transaction],'statement_bank_account_unverified');
     await workbookPreview('本方分列.xlsx',[[...headers,'本方银行账号'],[...transaction,'999988887777']],'statement_bank_account_mismatch');
-    await workbookPreview('本方账号相符.xlsx',[['本方账号：００１１-４５６７-１２３４'],[...headers,'对方账号','金额单位'],[...transaction,'999988887777','元']]);
+    await workbookPreview('本方账号相符.xlsx',[['本方账号：００１１-４５６７-１２３４'],['Counterparty Bank Account Number 999988887777'],[...headers,'对方账号','金额单位'],[...transaction,'999988887777','元']]);
+    await workbookPreview('打印页眉万元.xlsx',[headers,transaction],'statement_currency_or_unit_unsupported',undefined,
+      {headerFooter:{oddHeader:'&L金额单位：万元&R第&P页'},expectedSection:'printHeader'});
+    await workbookPreview('打印页脚错账号.xlsx',[headers,transaction],'statement_bank_account_mismatch',undefined,
+      {headerFooter:{oddFooter:'&L本方账号：999988887777&R第&P页'},expectedSection:'printFooter'});
+    await workbookPreview('打印页脚相符.xlsx',[headers,transaction],null,undefined,
+      {headerFooter:{oddHeader:'&C金额单位：人民币元',oddFooter:'&L本方账号：001145671234&R第&P页'}});
+    for (const selected of [undefined,'原始流水']) {
+      const suffix = selected ? '选表.xlsx' : '默认.xlsx';
+      await workbookPreview('封面万元'+suffix,[headers,transaction],'statement_currency_or_unit_unsupported',undefined,
+        {cover:[['银行流水（万元）']],selected,expectedSheet:'首页'});
+      await workbookPreview('封面账号'+suffix,[headers,transaction],'statement_bank_account_mismatch',undefined,
+        {cover:[['本方账号','999988887777']],selected,expectedSheet:'首页'});
+      await workbookPreview('封面相符'+suffix,[headers,transaction],null,undefined,
+        {cover:[['银行流水（人民币元）'],['账号','001145671234']],selected});
+    }
+    for (const file of ['currency-title.pdf','currency-title.png']) {
+      const result = json(['import-preview',...input(file)], 3);
+      assert.equal(result.confirmDigest, null);
+      assert.ok(result.errors.some(issue => issue.code === 'statement_currency_or_unit_unsupported' && issue.location.page === 1),file);
+    }
     assert.deepEqual(snapshot(dbPath),baseline);
     const tty = (file, answer, status = 0) => {
       const result = run(python, [join(helpers,'bank-statement-terminal.py'),answer,process.execPath,cli,'import',...input(file)]);

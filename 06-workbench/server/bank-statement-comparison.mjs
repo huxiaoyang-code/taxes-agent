@@ -3,7 +3,8 @@ import { readAuditDatabasePath } from './local-audit-storage.mjs';
 import { isRestoreUuid, plainRestorePath, restorePathKey } from './local-restore-control.mjs';
 import { BANK_CSV_LIMITS } from './bank-import.mjs';
 import { statementAccountDigest } from './bank-statement-account.mjs';
-import { bankError, findBatchByFile, findTransactionByRefId, getBatch, getTransaction, listBatchRows } from './bank-storage.mjs';
+import { statementBatchRows } from './bank-statement-replay.mjs';
+import { bankError, findBatchByFile, findTransactionByRefId, getBatch, getTransaction } from './bank-storage.mjs';
 
 const digestPattern = /^[a-f0-9]{64}$/;
 const excelFormats = new Set(['xls', 'xlsx']);
@@ -26,10 +27,13 @@ function verifiedAmountEvidence(entries) {
   });
 }
 
-function sourceLocation(location, excel) {
+function sourceLocation(location, excel, allowPrintSection = false) {
   if (excel && typeof location?.sheet === 'string' && location.sheet.trim() &&
-      location.sheet.length <= 128 && positiveIndex(location.row)) {
-    return {sheet: location.sheet, row: location.row};
+      location.sheet.length <= 128) {
+    const {sheet, row, section, variant} = location;
+    if (section === undefined && variant === undefined && positiveIndex(row)) return {sheet, row};
+    if (allowPrintSection && row === undefined && ['printHeader', 'printFooter'].includes(section) &&
+        ['odd', 'even', 'first', 'all'].includes(variant)) return {sheet, section, variant};
   }
   if (!excel && positiveIndex(location?.page) && positiveIndex(location.line)) {
     const {page, line, bbox, unit, ocr, verifiedAmounts} = location;
@@ -71,7 +75,7 @@ function originOf(statement) {
       if (typeof entry?.digest !== 'string' || !digestPattern.test(entry.digest)) {
         throw bankError('bank_statement_origin_invalid', '原件的本方账号核验记录无效');
       }
-      const location = sourceLocation(entry.location, excel);
+      const location = sourceLocation(entry.location, excel, true);
       if (!accounts.has(entry.digest)) accounts.set(entry.digest, {digest: entry.digest, location});
     }
     if (accounts.size) origin.accountNumbers = [...accounts.values()];
@@ -214,7 +218,7 @@ function findPrevious(db, options, origin, mappingFingerprint) {
 function classify(db, options, rows, previous) {
   if (previous.error) return rows.map(() => ({status: 'conflict'}));
   if (previous.batch) {
-    const history = listBatchRows(db, {...options, batchId: previous.batch.batch_id});
+    const history = statementBatchRows(db, previous.batch);
     if (history.length !== rows.length || history.some((stored, i) => stored.row_index !== rows[i].rowNumber)) {
       throw bankError('replay_row_mismatch', '批次回执的来源行不完整');
     }

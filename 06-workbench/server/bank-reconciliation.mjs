@@ -4,6 +4,7 @@ import { runDomainOperation,operationErrorEvidence,copyDomainRequest,currentDoma
 import { auditCanonicalDigest } from './local-audit.mjs';
 import { compareStatementRows, findBankImportReference, requireStatementConfirmation, statementAmbiguityFields,
   statementReferenceIndex, verifyStatementResolution } from './bank-statement-comparison.mjs';
+import { pendingStatementReplayRows, resolveStatementReplayRows, statementBatchRows } from './bank-statement-replay.mjs';
 // bank-reconciliation.mjs — LOCAL-04 银行流水落库、持久对账、人工匹配与余额调节领域逻辑。
 //
 // 关键边界：
@@ -660,7 +661,8 @@ function replayFileBatch(db, {
 }) {
   const setId = scope.setId;
   const accountId = scope.account.bank_account_id;
-  const earlierRows = listBatchRows(db, { accountSetId: setId, bankAccountId: accountId, batchId: earlier.batch_id });
+  const earlierRows = reviewed ? statementBatchRows(db, earlier) :
+    listBatchRows(db, { accountSetId: setId, bankAccountId: accountId, batchId: earlier.batch_id });
   if (earlierRows.length !== preview.rows.length) {
     throw bankError("replay_row_mismatch",
       "同内容文件的历史批次行数与当前规范化行数不一致，拒绝回放", {
@@ -700,14 +702,16 @@ function replayFileBatch(db, {
       ambiguityId: priorRow.ambiguity_id === null ? null : Number(priorRow.ambiguity_id),
       note: `replay:${earlier.batch_id}`,
     });
-    if (priorRow.status === "ambiguity_pending" || priorRow.status === "ambiguity_resolved_same"
-      || priorRow.status === "ambiguity_resolved_distinct") {
+    const ambiguous = reviewed ? priorRow.ambiguity_id !== null && priorRow.transaction_id === null :
+      ["ambiguity_pending", "ambiguity_resolved_same", "ambiguity_resolved_distinct"].includes(priorRow.status);
+    if (ambiguous) {
       ambiguousRows += 1;
     } else {
       reusedRows += 1;
     }
   }
-  const status = earlier.status === "pending_review" ? "pending_review" : "completed";
+  const pending = reviewed ? ambiguousRows > 0 : earlier.status === "pending_review";
+  const status = pending ? "pending_review" : "completed";
   const updated = updateBatch(db, {
     accountSetId: setId, bankAccountId: accountId, batchId,
     status, rowCount: preview.rows.length, importedRows: 0, reusedRows, ambiguousRows,
@@ -743,6 +747,11 @@ function replayFileBatch(db, {
 
 function batchView(db, batch) {
   if (!batch) return null;
+  const result = parseJson(batch.result_json, {});
+  const statementReplay = batch.replay_of_batch && result?.statement && ["completed", "pending_review"].includes(batch.status);
+  const pendingAmbiguities = statementReplay ? pendingStatementReplayRows(db, batch) : countPendingAmbiguities(db, {
+    accountSetId: Number(batch.account_set_id), bankAccountId: batch.bank_account_id, batchId: batch.batch_id,
+  });
   return {
     accountSetId: Number(batch.account_set_id),
     bankAccountId: batch.bank_account_id,
@@ -750,22 +759,18 @@ function batchView(db, batch) {
     sourceId: batch.source_id,
     currency: batch.currency,
     period: batch.period,
-    status: batch.status,
+    status: statementReplay ? (pendingAmbiguities ? "pending_review" : "completed") : batch.status,
     rowCount: Number(batch.row_count),
     importedRows: Number(batch.imported_rows),
     reusedRows: Number(batch.reused_rows),
     ambiguousRows: Number(batch.ambiguous_rows),
-    pendingAmbiguities: countPendingAmbiguities(db, {
-      accountSetId: Number(batch.account_set_id),
-      bankAccountId: batch.bank_account_id,
-      batchId: batch.batch_id,
-    }),
+    pendingAmbiguities,
     attempts: Number(batch.attempts),
     replayOfBatch: batch.replay_of_batch ?? null,
     contentSha256: batch.content_sha256,
     mappingFingerprint: batch.mapping_fingerprint,
     normalizationVersion: batch.normalization_version,
-    result: parseJson(batch.result_json, {}),
+    result,
     errorCode: batch.error_code ?? null,
     errorMessage: batch.error_message ?? null,
     createdAt: batch.created_at,
@@ -1508,6 +1513,7 @@ function resolveAmbiguityBody(db, options = {}) {
                  WHERE account_set_id=? AND bank_account_id=? AND batch_id=? AND row_index=?`)
       .run(rowStatus, transactionId, `ambiguity:${decision}:${reason}`.slice(0, 500),
         scope.setId, scope.account.bank_account_id, ambiguity.batch_id, Number(ambiguity.row_index));
+    if (originalFields) resolveStatementReplayRows(db, updated);
     const pending = countPendingAmbiguities(db, {
       accountSetId: scope.setId,
       bankAccountId: scope.account.bank_account_id,
