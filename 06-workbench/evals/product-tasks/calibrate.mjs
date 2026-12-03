@@ -7,12 +7,17 @@ import {once} from 'node:events';
 import {fileURLToPath} from 'node:url';
 import {createInterface} from 'node:readline';
 import {read} from './fixture.mjs';
+import {directTools} from '../../../05-reconstruction/codex/mcp/finance-mcp/direct-tool-catalog.mjs';
 
 const scripts=fileURLToPath(new URL('.',import.meta.url));
 if(!process.argv[2])throw Error('用法：node calibrate.mjs <全新合成目录> [Python可执行文件]');
 const output=resolve(process.argv[2]),python=process.argv[3]??'python';
 mkdirSync(output);
 for(const task of ['bank','vat-selection','handoff']){
+  if(task==='bank' && !directTools.some(tool=>tool.name==='bank_import')){
+    console.log(JSON.stringify({task,status:'disabled',reason:'银行 MCP 工具已暂停',modelInvoked:false}));
+    continue;
+  }
   const root=join(output,task),reviewer=join(root,'reviewer');
   const service=spawn(process.execPath,[join(scripts,'seed.mjs'),task,root,'--keep-backend'],{stdio:['ignore','pipe','inherit'],windowsHide:true});
   const stopped=once(service,'exit');

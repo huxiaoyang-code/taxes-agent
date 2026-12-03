@@ -128,7 +128,8 @@ test('内置目录由工作区和启动配置共同选择，自定义端点仍�
       const previousRoot = join(dir, 'previous-install');
       for (const file of ['05-reconstruction/codex/hosts/shared/business-session.mjs',
         '05-reconstruction/codex/hosts/shared/business-session-binding.mjs',
-        '06-workbench/server/direct-finance-target.mjs', '06-workbench/server/local-restore-control.mjs']) {
+        '06-workbench/server/direct-finance-target.mjs', '06-workbench/server/local-restore-control.mjs',
+        '06-workbench/server/quarter-workspace-config.mjs']) {
         const destination = join(previousRoot, file);
         mkdirSync(dirname(destination), {recursive:true});
         copyFileSync(join(builtin.repoRoot, file), destination);
@@ -138,6 +139,7 @@ test('内置目录由工作区和启动配置共同选择，自定义端点仍�
       writeBundle(old, buildConfig(old));
       const processOnly = {FINANCE_MODEL_BACKEND:'builtin'};
       await check(old, processOnly, 'absent');
+      await check(old, {...processOnly, FINANCE_API_TOKEN:acceptedToken}, 'accepted');
       bind(old);
       await check(old, processOnly, 'absent');
       await check(old, {...processOnly, FINANCE_API_TOKEN:acceptedToken}, 'accepted');

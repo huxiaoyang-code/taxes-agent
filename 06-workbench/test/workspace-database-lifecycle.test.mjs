@@ -8,6 +8,8 @@ import {tmpdir} from 'node:os';
 import {dirname, join} from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
 import test from 'node:test';
+import {Worker} from 'node:worker_threads';
+import {loadBoundBusinessSession} from '../../05-reconstruction/codex/hosts/shared/business-session.mjs';
 import {McpStdioClient} from '../../05-reconstruction/codex/mcp/finance-mcp/mcp-stdio-client.mjs';
 import {writePrebookFixture} from './helpers/prebook-fixture.mjs';
 import {syntheticVoucherEvidence} from './helpers/synthetic-posting-evidence.mjs';
@@ -456,4 +458,61 @@ test('同一新工作区的两个宿主并发做首次建账预检，只登记�
   } finally {
     await Promise.all([left.close(),right.close()]);
   }
+});
+
+test('宿主绑账等候恢复与账套读取的短锁，持续占锁时拒绝启动', async t => {
+  const site = await workspace(t, '绑账读锁');
+  await runWeb(site, {args:createDatabase, ready:web => createSet(web, '合成锁检企业', '2026-04')});
+  const bound = bind(site, '2026-04');
+  assert.equal(bound.status, 0, bound.stderr);
+  const session = readFileSync(site.session);
+  const expected = ledger(site.file);
+  // 回滚日志模式下另一连接的独占事务必定挡住读者，便于分别重放两个核验点。
+  const db = new DatabaseSync(site.file);
+  try { assert.equal(db.prepare('PRAGMA journal_mode=DELETE').get().journal_mode, 'delete'); }
+  finally { db.close(); }
+
+  for (const [name, query] of [
+    ['恢复准入', "lower(name) GLOB 'restore_control_*'"],
+    ['账套身份', 'SELECT instance_id FROM audit_database_instances'],
+  ]) for (const release of [true, false]) await t.test(name + (release ? '短锁' : '持续占锁'), async check => {
+    const gate = new Int32Array(new SharedArrayBuffer(4));
+    const locker = new Worker(`
+      const {parentPort, workerData} = require('node:worker_threads');
+      const {DatabaseSync} = require('node:sqlite');
+      parentPort.once('message', () => {
+        const owner = new DatabaseSync(workerData.file);
+        try {
+          owner.exec('BEGIN EXCLUSIVE');
+          Atomics.store(workerData.gate, 0, 1);
+          Atomics.notify(workerData.gate, 0);
+          Atomics.wait(workerData.gate, 0, 1, workerData.releaseAfter);
+          owner.exec('ROLLBACK');
+        } finally { owner.close(); }
+      });
+    `, {eval:true, workerData:{file:site.file, gate, releaseAfter:release ? 150 : 15000}});
+    const closed = once(locker, 'exit');
+    const prepare = DatabaseSync.prototype.prepare;
+    let observed = false;
+    check.mock.method(DatabaseSync.prototype, 'prepare', function(sql, ...args) {
+      if (!observed && sql.includes(query)) {
+        observed = true;
+        locker.postMessage('lock');
+        assert.notEqual(Atomics.wait(gate, 0, 0, 10000), 'timed-out');
+      }
+      return prepare.call(this, sql, ...args);
+    });
+    try {
+      if (release) assert.deepEqual(loadBoundBusinessSession(site.cwd).session.scope, JSON.parse(session).scope);
+      else assert.throws(() => loadBoundBusinessSession(site.cwd), error => ((error.cause ?? error).errcode & 255) === 5);
+      assert.equal(observed, true);
+    } finally {
+      Atomics.store(gate, 0, 2);
+      Atomics.notify(gate, 0);
+      if (!observed) await locker.terminate();
+      else assert.deepEqual(await closed, [0]);
+    }
+  });
+  assert.deepEqual(readFileSync(site.session), session);
+  assert.deepEqual(ledger(site.file), expected);
 });

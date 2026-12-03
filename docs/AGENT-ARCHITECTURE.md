@@ -8,7 +8,9 @@
 
 从宿主查询辅助核算时，按已绑定账套查询核算对象、分录、余额或往来。工作台从自己的 HTTP 接口按相同账套与业务编号重查；两边都能看到另一边已提交的记账结果。需要核对某次查询当时的明细时，由签发该 `localRef` 的原进程读取。[查询清单](../06-workbench/server/query-view-contract.mjs) · [双入口对账](../06-workbench/test/finance-mcp-builtin-auxiliary-queries.test.mjs)
 
-显式选择内置后端并绑定账套后，宿主用已核实的 SQLite 连接维护科目、期初、资产、辅助核算、凭证和期末状态。写入沿用原业务的操作号、事务和审计，工作台下次查账即可读到结果。工作台签发的银行 `draftRef` 继续由签发进程验证和消费。银行 CLI 可独立导入本机资料，两端按流水编号核对已入库的结果。[宿主写入](../06-workbench/server/finance-builtin-writes.mjs) · [银行草稿](../06-workbench/server/bank-local-drafts.mjs)
+显式选择内置后端并绑定账套后，宿主用已核实的 SQLite 连接维护科目、期初、资产、辅助核算、凭证和期末状态。写入沿用原业务的操作号、事务和审计，工作台下次查账即可读到结果。[宿主写入](../06-workbench/server/finance-builtin-writes.mjs)
+
+四宿主的 15 个银行 MCP 工具已暂停，按旧名称调用会在宿主入口返回 `tool_not_available`。工作台签发的银行 `draftRef` 由工作台验证和消费。银行 CLI 可独立预览和导入本机资料，操作者在工作台按流水编号核对已入库的结果。[MCP 工具登记](../05-reconstruction/codex/mcp/finance-mcp/tools.mjs) · [银行草稿](../06-workbench/server/bank-local-drafts.mjs) · [银行 CLI](../06-workbench/scripts/bank-reconcile.mjs)
 
 ### 从原件定位业务字段
 

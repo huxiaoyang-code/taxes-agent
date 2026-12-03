@@ -7,6 +7,16 @@ import {DatabaseSync} from 'node:sqlite';
 import {payload,snapshot,withPayload} from './helpers/refactor-baseline-case.mjs';
 import {fingerprintProof,verifiedCell} from './helpers/refactor-baseline-fingerprints.mjs';
 import {sha} from './helpers/refactor-baseline-seal.mjs';
+import {suspendedBankTools,withoutSuspendedBankTools} from './helpers/refactor-baseline-bank-tools.mjs';
+
+test('批准的银行目录差异只移除原 15 项，其余顺序及字段保留',()=>{
+  const keep = [{name:'ledger_query',inputSchema:{type:'object'}},{name:'bank_future_unapproved'}];
+  const original = [keep[0],...suspendedBankTools.map(name=>({name})),keep[1]];
+  assert.deepEqual(withoutSuspendedBankTools(original),keep);
+  assert.deepEqual(withoutSuspendedBankTools(keep,{alreadyDisabledAllowed:true}),keep);
+  assert.throws(()=>withoutSuspendedBankTools([...keep,suspendedBankTools[0]],{alreadyDisabledAllowed:true}));
+  assert.throws(()=>withoutSuspendedBankTools([...original,suspendedBankTools[0]]));
+});
 
 test('证实封条推导，阻断审计 JSON 内的业务变更、无关指纹和内容不符的证明',t=>{
   const dir = mkdtempSync(join(tmpdir(),'step1-fingerprints-'));

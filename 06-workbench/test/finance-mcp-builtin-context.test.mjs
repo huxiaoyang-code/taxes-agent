@@ -174,7 +174,7 @@ test('同库工作台与生成的宿主读写实际指定账套', async t => {
         const changed = await call(client, 'period_set_status', {accountSetId, period:'2026-01', status:'closed'});
         assert.equal(changed.isError, false, changed.text);
         assert.equal(changed.structured.applied, true);
-        assert.deepEqual(changed.requests, ['/agent/model-tools/period_set_status']);
+        assert.deepEqual(changed.requests, []);
         const periods = await (await fetch(web.base + periodsPath)).json();
         assert.deepEqual(periods.map(({period,status}) => ({period,status})).sort((a,b)=>a.period.localeCompare(b.period)),
           [{period:'2026-01', status:'closed'}, {period:'2026-02', status:'open'}]);
@@ -246,6 +246,16 @@ test('同库工作台与生成的宿主读写实际指定账套', async t => {
         await withHost(bind(workspace(mode ?? 'legacy', {mode}),accountSetId,'2026-02'), {}, async client => {
           const requests = await selected(client, accountSetId, '2026-01', 1, 1);
           assert.deepEqual(requests, contextTools.map(tool => '/agent/model-tools/' + tool));
+          for (const status of ['closed', 'open']) {
+            const reply = await call(client, 'period_set_status', {accountSetId, period:'2026-02', status});
+            assert.equal(reply.isError, false, reply.text);
+            assert.equal(reply.structured.applied, true);
+            assert.deepEqual(reply.requests, ['/agent/model-tools/period_set_status']);
+            const response = await fetch(web.base + periodsPath);
+            assert.equal(response.status, 200);
+            const periods = await response.json();
+            assert.equal(periods.find(row => row.period === '2026-02')?.status, status);
+          }
         });
       }
     });

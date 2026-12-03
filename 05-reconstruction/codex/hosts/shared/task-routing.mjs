@@ -6,4 +6,4 @@ export const PERIOD_TASK_ROUTING = [
   '交付前读回实际账簿和产物，能在委托内修正的差异自行修正。',
 ].join('');
 
-export const FINANCE_MCP_DISCOVERY = '本机财税工具支持账套和记忆、账前资料、凭证账簿、银行、资产往来、税费、报表及期间复核。按当前业务搜索所需工具并查看其参数与权限。需要查阅业务方法时，可用 skills_list 查看目录，skills_read 读取所选正文或参考。';
+export const FINANCE_MCP_DISCOVERY = '本机财税工具支持账套和记忆、账前资料、凭证账簿、资产往来、税费、报表及期间复核。银行流水在本机工作台或银行 CLI 办理。按当前业务搜索所需工具并查看其参数与权限。需要查阅业务方法时，可用 skills_list 查看目录，skills_read 读取所选正文或参考。';

@@ -126,6 +126,8 @@ MCP 运行源码进入工作台的唯一导入目标是[内部门面](../06-work
 
 ## 银行对账与辅助核算
 
+四宿主通过 [MCP 工具登记](../05-reconstruction/codex/mcp/finance-mcp/tools.mjs)暂停了 15 个银行工具。[stdio 回归](../05-reconstruction/codex/mcp/finance-mcp/bank-disabled-test.mjs)核对目录、按名拒绝、零出站及工作台消费原草稿。
+
 - 本机银行原件预检和人工确认导入由 [银行 CLI](../06-workbench/scripts/bank-reconcile.mjs) 的 `import-preview/import --statement` 提供。[原件映射](../06-workbench/server/bank-statement-source.mjs)将 [Excel 单元格](../06-workbench/server/bank-statement-excel.mjs)及 [PDF、照片](../06-workbench/server/bank-statement-visual.mjs)对回原位置。[账库预检和提交](../06-workbench/server/bank-statement-book.mjs)复用原有流水、批次、审计和事务。[多格式 CLI 验收](../06-workbench/test/bank-statement-cli.test.mjs)核对真实文件、取消、确认和重复导入。
 - 本方账号、人民币元单位与已登记账户由[原件与实库核对](../06-workbench/server/bank-statement-comparison.mjs)校验。原件缺项时，[本机终端](../06-workbench/server/bank-statement-terminal.mjs)只询问须从完整资料补核的字段。
 - Excel 读取保留 XLS、普通和严格 XLSX 的合并范围，分组内各行、各列据此核实声明归属。金额及余额按原件的单位、换算和小数位说明核对，回执记录计量依据的位置。[声明归属](../06-workbench/server/bank-statement-account.mjs) · [金额与余额计量](../06-workbench/server/bank-statement-units.mjs) · [Excel 分组实测](../06-workbench/test/bank-statement-excel.test.mjs) · [计量附注回归](../06-workbench/test/bank-statement-unit-declarations.test.mjs)

@@ -78,6 +78,15 @@ function memoryLocation({dbPath,scope}){
 export function assertSameScope(expected,actual){
  if(!expected||!actual||['enterpriseKey','databaseInstanceId','accountSetId','period','currency'].some(key=>expected[key]!==actual[key]))fail('host_business_scope_mismatch');
 }
+function usesBuiltinDatabase(config){
+ return config?.mcpEnv?.FINANCE_MODEL_BACKEND==='builtin'&&!config.mcpEnv.FINANCE_API_TOKEN&&!process.env.FINANCE_API_TOKEN;
+}
+function readSessionTarget(config,target){
+ // 和内置工作区核库一样，给并发冷启动的 SQLite 恢复短锁留一秒。
+ const options={busyTimeoutMs:usesBuiltinDatabase(config)?1000:0};
+ assertRestoreOpenPath(config.databasePath,options);
+ return resolveDirectFinanceTarget(target,config.databasePath,options);
+}
 function accountAuditDirectory(binding){
  return join(dirname(binding.dbPath),'.finance-call-records',basename(binding.dbPath),binding.scope.databaseInstanceId,String(binding.scope.accountSetId));
 }
@@ -87,8 +96,7 @@ export function loadBoundBusinessSession(workspace,{previousInstallation=false,q
  const session=readHostJson(path);
  if(session.version!==SESSION_VERSION||session.host!==config.host||!samePath(session.workspace,realpathSync(workspace))||!samePath(session.databasePath,config.databasePath)||(session.sourceRoot??null)!==(config.mcpEnv.FINANCE_SOURCE_ROOT??null))fail('host_business_binding_mismatch');
  const target={accountSetId:session.scope?.accountSetId,period:session.scope?.period};
- assertRestoreOpenPath(config.databasePath);
- const binding=resolveDirectFinanceTarget(target,config.databasePath);assertSameScope(session.scope,binding.scope);
+ const binding=readSessionTarget(config,target);assertSameScope(session.scope,binding.scope);
  const memory=memoryLocation(binding);
  const expectedAudit=session.auditMode==='bound_account'&&config.mcpEnv.FINANCE_AUDIT_MODE==='bound_account'?accountAuditDirectory(binding):config.auditDir;
  if(!samePath(session.auditDir,expectedAudit))fail('host_business_binding_mismatch');
@@ -106,8 +114,7 @@ export async function prepareBoundBusinessSession(workspace,target,{quarterRepoR
  }
  if(!target)fail('host_business_binding_required');
  const config=loadBusinessHost(workspace,{quarterRepoRoot});
- assertRestoreOpenPath(config.databasePath);
- const binding=resolveDirectFinanceTarget(target,config.databasePath),memory=memoryLocation(binding);
+ const binding=readSessionTarget(config,target),memory=memoryLocation(binding);
  await verifyBusinessWorkspace(config,binding.scope);
  // 未绑定工作区已有调用或整理件时继续使用原址，避免交接引用在首次绑定时失效。
  const useAccountAudit=config.mcpEnv.FINANCE_AUDIT_MODE==='bound_account'&&!existsSync(config.auditDir);
@@ -120,7 +127,7 @@ export async function prepareBoundBusinessSession(workspace,target,{quarterRepoR
 }
 
 export async function verifyBusinessWorkspace(config,scope,{remember=true}={}) {
- if(config.mcpEnv.FINANCE_MODEL_BACKEND!=='builtin'||config.mcpEnv.FINANCE_API_TOKEN||process.env.FINANCE_API_TOKEN)return;
+ if(!usesBuiltinDatabase(config))return;
  const {verifyWorkspaceDatabasePath}=await import('../../../../06-workbench/server/workspace-database-identity.mjs');
  verifyWorkspaceDatabasePath(config.workspace,config.databasePath,{remember,expectedInstanceId:scope.databaseInstanceId});
 }
