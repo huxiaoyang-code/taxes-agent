@@ -146,6 +146,7 @@ function tableFor(sheet, issues) {
     }
     if (cells.some(value => value !== '') || row.invalidCells.length) {
       rows.push({ cells, numericColumns: row.numericColumns, ...boundaries.get(row.number),
+        ...(row.blankColumns?.length && {blankColumns:row.blankColumns}),
         ...(nonMoneyColumns.length ? { nonMoneyColumns } : {}),
         ...(yuanColumns.length ? {yuanColumns} : {}), location });
       boundaries.delete(row.number);

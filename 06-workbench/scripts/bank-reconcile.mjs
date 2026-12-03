@@ -26,6 +26,7 @@ import { DatabaseSync } from "node:sqlite";
 import * as BANK from "../server/bank-reconciliation.mjs";
 import * as STORAGE from "../server/bank-storage.mjs";
 import * as IMPORT from "../server/bank-import.mjs";
+import { readLocalPlan } from '../server/source-read-file.mjs';
 
 const WORKBENCH = join(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -275,12 +276,12 @@ const COMMANDS = {
   },
   "import-preview": {
     summary: "预检银行原件并定位新增、重复或待核行。原 CSV 映射也可使用。",
-    flags: ["--account-set", "--bank-account", "--source", "--period YYYY-MM", "--statement <PDF/Excel/照片> [--sheet 表名] [--header-row 行号] [--mapping 映射] [--batch 批次] 或 --csv <file> --mapping <file>"],
+    flags: ["--account-set", "--bank-account", "--source", "--period YYYY-MM", "--statement <PDF/Excel/照片/CSV> [--sheet 表名] [--read-plan 位置计划 | --header-row 行号 --mapping 映射] [--batch 批次] 或 --csv <file> --mapping <file>"],
     run: importPreview,
   },
   import: {
     summary: "在本机核对原件预览后确认导入。原 CSV 批次用法照旧。",
-    flags: ["--account-set", "--bank-account", "--source", "--period", "--statement <PDF/Excel/照片> [--sheet 表名] [--header-row 行号] [--mapping 映射] [--batch 批次] 或 --csv <file> --mapping <file> --batch <batchId>"],
+    flags: ["--account-set", "--bank-account", "--source", "--period", "--statement <PDF/Excel/照片/CSV> [--sheet 表名] [--read-plan 位置计划 | --header-row 行号 --mapping 映射] [--batch 批次] 或 --csv <file> --mapping <file> --batch <batchId>"],
     run: importBatch,
   },
   batches: {
@@ -634,15 +635,18 @@ async function runStatementCommand(name, flags, ctx) {
   if (!IMPORT.isValidPeriod(period) || period < accountSet.start_period) throw statementError('period_invalid', '请选择本账套启用后的有效月份。');
   const path = flagText(flags, 'statement', {required:true});
   const source = readStatementBytes(path);
+  const planPath = flagText(flags,'read-plan');
+  const planned = planPath === null ? null : readLocalPlan(planPath);
   const display = value => redactStatementDisplay(value, account.bank_account_no);
   const displayScope = display({...scope, accountSetName:accountSet.name, currency:account.currency});
   const target = {...displayScope, sourceId:display(sourceId), period, fileName:display(basename(path))};
   try {
     const readAmounts = name === 'import' ? issues => reviewOcrAmounts(display(issues), target) : undefined;
-    const {errors, ...payload} = await extractBankStatement(source, {
+    const {errors, readFields, ...payload} = await extractBankStatement(source, {
       period, sheet:flagText(flags, 'sheet') ?? undefined,
       headerRow:flagInt(flags, 'header-row', {min:1, max:1048576}) ?? undefined,
       mapping:flags.mapping === undefined ? undefined : readMapping(flags),
+      ...(planned && {readPlan:planned.plan}),
     }, readAmounts);
     const batchId = flagText(flags, 'batch') ?? 'file-' + createHash('sha256').update(source.sha256)
       .update(JSON.stringify(payload.statement.locations)).digest('hex').slice(0,32);
@@ -654,6 +658,7 @@ async function runStatementCommand(name, flags, ctx) {
       const badUnit = issues.some(issue => issue.field === 'currency' ||
         ['statement_currency_or_unit_unsupported', 'statement_excel_amount_format'].includes(issue.code));
       return {...view, period, batchId:view.batchId ?? display(batchId), sourceId:view.sourceId ?? target.sourceId,
+        ...(planned && {readPlan:planned.plan,readFields:display(readFields)}),
         fileName:target.fileName, statementSha256:source.sha256,
         yuanUnitVerified:!badUnit && Boolean(payload.statement.unitLocation || (view.ok && options.operatorChecks?.yuanUnit === 'CNY')),
         ...(issues.length && {ok:false, confirmDigest:null, requiredChecks:[], errors:issues})};
@@ -670,6 +675,8 @@ async function runStatementCommand(name, flags, ctx) {
     if (!review.ok) throw statementError('statement_review_required', '原件含待核项目，请核对以下位置并重新预检。', review.errors);
     await confirmStatementAtTerminal(review);
     if (readStatementBytes(path).sha256 !== source.sha256) throw statementError('statement_file_changed', '确认时原件已改变，请重新预检。');
+    if (planned && readLocalPlan(planPath).sha256 !== planned.sha256)
+      throw statementError('source_read_plan_source_changed','确认期间读取方案已改变，请重新预检。');
     return display(await withCliWrite(ctx, flags, () => importStatementBook(ctx.db, {...options, confirmDigest:review.confirmDigest})));
   } catch (error) {
     if (typeof error.message === 'string') error.message = display(error.message);
@@ -679,6 +686,8 @@ async function runStatementCommand(name, flags, ctx) {
 }
 
 async function runCommand(name, flags) {
+  if (Object.hasOwn(flags,'read-plan') && !Object.hasOwn(flags,'statement'))
+    throw new CliError('statement_arguments_invalid','使用位置计划时请通过 --statement 选择银行原件。');
   if (name === "init-db") return initDb(flags);
   if (name === "help") return help();
   const spec = COMMANDS[name];

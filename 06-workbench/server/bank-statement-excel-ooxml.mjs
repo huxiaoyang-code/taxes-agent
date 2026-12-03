@@ -130,13 +130,20 @@ function readStrings(bytes, dialect) {
 }
 
 function readFormats(bytes, dialect) {
-  if (!bytes) return [0];
-  const formats = [], codes = new Map();
+  if (!bytes) return {formats:[0], bordered:new Set()};
+  const formats = [], borders = [], styles = [], codes = new Map();
   visit(bytes, dialect.main, { open(path, { attributes }) {
-    if (path.join('/') === 'styleSheet/numFmts/numFmt') codes.set(Number(attributes.numFmtId.value), attributes.formatCode.value);
-    if (path.join('/') === 'styleSheet/cellXfs/xf') formats.push(Number(attributes.numFmtId?.value ?? 0));
+    const key = path.join('/');
+    if (key === 'styleSheet/numFmts/numFmt') codes.set(Number(attributes.numFmtId.value), attributes.formatCode.value);
+    if (key === 'styleSheet/borders/border') borders.push(false);
+    if (/^styleSheet\/borders\/border\/(?:left|right|top|bottom)$/u.test(key) && attributes.style?.value && attributes.style.value !== 'none')
+      borders[borders.length-1] = true;
+    if (key === 'styleSheet/cellXfs/xf') {
+      formats.push(Number(attributes.numFmtId?.value ?? 0));
+      styles.push(Number(attributes.borderId?.value ?? 0));
+    }
   } }, dialect);
-  return formats.map(id => codes.get(id) ?? id);
+  return {formats:formats.map(id => codes.get(id) ?? id), bordered:new Set(styles.flatMap((id,i) => borders[id] ? [i] : []))};
 }
 
 function cellPosition(reference) {
@@ -148,7 +155,7 @@ function cellPosition(reference) {
   return { row, column };
 }
 
-function readWorksheet(bytes, formats, strings, dialect) {
+function readWorksheet(bytes, {formats,bordered}, strings, dialect) {
   const rows = [], printFields = [];
   const mergedRanges = [];
   const formulaLastRow = new Uint32Array(256);
@@ -247,6 +254,7 @@ function readWorksheet(bytes, formats, strings, dialect) {
           row.cells[column] = '';
           row.invalidCells.push([column, 'statement_excel_string_escape']);
         }
+        if (!formula && !value && bordered.has(style)) (row.blankColumns ??= []).push(column);
       } else if (key === dataPath) rows.push(row);
     },
   }, dialect);

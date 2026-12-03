@@ -95,7 +95,7 @@ def read_sheet(book, sheet):
     merged_ranges = [[top + 1, bottom, left, right - 1] for top, bottom, left, right in sheet.merged_cells]
     rows = []
     for row_index in range(sheet.nrows):
-        values, numeric, invalid, formats = [], [], [], {}
+        values, numeric, invalid, formats, blank_columns = [], [], [], {}, []
         for col in range(sheet.row_len(row_index)):
             cell = sheet.cell(row_index, col)
             value = ""
@@ -116,10 +116,14 @@ def read_sheet(book, sheet):
                 formats[col] = entry.format_str if entry and entry.format_str else format_key
             elif cell.ctype not in (xlrd.XL_CELL_EMPTY, xlrd.XL_CELL_BLANK):
                 invalid.append([col, "statement_excel_cell_unsupported"])
+            elif cell.ctype == xlrd.XL_CELL_BLANK:
+                border = book.xf_list[cell.xf_index].border
+                if any((border.left_line_style, border.right_line_style, border.top_line_style, border.bottom_line_style)):
+                    blank_columns.append(col)
             values.append(value)
         if any(values) or invalid:
             rows.append({"number": row_index + 1, "cells": values, "numericColumns": numeric,
-                         "formats": formats, "invalidCells": invalid})
+                         "formats": formats, "invalidCells": invalid, "blankColumns": blank_columns})
     return {"name": sheet.name, "date1904": bool(book.datemode), "rows": rows,
             "printFields": print_fields, "mergedRanges": merged_ranges}
 

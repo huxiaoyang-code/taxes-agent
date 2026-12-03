@@ -6,6 +6,8 @@ export const Q2_CODE_FILES = Object.freeze([
   'accountant-review-store.mjs', 'accountant-review-feedback.mjs', 'accountant-review.mjs', 'accountant-review-export.mjs',
   'offline-vat-input.mjs', 'offline-ledger-snapshot.mjs', 'offline-accounting-readiness.mjs',
   'offline-materials.mjs', 'offline-material-adapters.mjs', 'offline-material-store.mjs', 'offline-invoice-xlsx.mjs',
+  'invoice-read-plan.mjs', 'source-read-plan.mjs', 'source-read-table.mjs', 'delivery-workbook.mjs',
+  'bank-material-read-plan.mjs', 'bank-statement-account.mjs', 'bank-statement-units.mjs',
   'offline-contracts.mjs', 'offline-bookkeeping.mjs', 'offline-voucher-rules.mjs', 'offline-task-planner.mjs',
   'material-completeness.mjs', 'customer-data-request.mjs', 'tax-calculation.mjs', 'tax-rule-registry.mjs',
   'enterprise-identity.mjs', 'import-storage.mjs', 'bank-import.mjs', 'money.mjs', 'accounting-profiles.mjs',

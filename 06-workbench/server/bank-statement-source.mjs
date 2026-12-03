@@ -2,7 +2,9 @@
 import { createHash } from 'node:crypto';
 import { openSync, closeSync, fstatSync, readSync } from 'node:fs';
 import { extname } from 'node:path';
-import { BANK_CSV_LIMITS, formatCents, normalizeBankRow, normalizeMapping, parseDateByFormat } from './bank-import.mjs';
+import { BANK_CSV_LIMITS, formatCents, normalizeBankRow, normalizeMapping, readCsvRecords, parseDateByFormat,
+  statementColumnKind, statementColumnLabels as labels } from './bank-import.mjs';
+import { describeReadLayout, readPlanColumns, readPlanError, readPlanRow, validateReadPlan } from './source-read-plan.mjs';
 import { readBankExcelTables } from './bank-statement-excel.mjs';
 import { readBankVisualTables } from './bank-statement-visual.mjs';
 import { scopeStatementAccountFields, statementAccountDeclarations, statementAccountDigest, statementAccountRole } from './bank-statement-account.mjs';
@@ -19,8 +21,8 @@ export function statementError(code, message, details) {
 
 export function readStatementBytes(path) {
   const extension = extname(path).toLowerCase();
-  if (!excelTypes.has(extension) && !visualTypes.has(extension)) {
-    throw statementError('statement_format_unsupported', '请选择 PDF、Excel、PNG 或 JPEG 银行流水原件。');
+  if (!excelTypes.has(extension) && !visualTypes.has(extension) && extension !== '.csv') {
+    throw statementError('statement_format_unsupported', '请选择 PDF、Excel、CSV、PNG 或 JPEG 银行流水原件。');
   }
   let fd;
   try {
@@ -48,20 +50,6 @@ export function readStatementBytes(path) {
   }
 }
 
-const labels = {
-  date: ['交易日期','交易时间','记账日期','记账时间','入账日期','日期','交易日','date','transaction date','posting date'],
-  debit: ['收入','收入金额','收入发生额','存入','存入金额','收款金额','inflow','deposit','deposits','money in'],
-  credit: ['支出','支出金额','支出发生额','支取','支取金额','取出金额','付款金额','outflow','withdrawal','withdrawals','money out'],
-  amount: ['交易金额','发生金额','发生额','金额','amount','transaction amount'],
-  signed: ['交易金额(收入为正支出为负)','金额(收入为正支出为负)','signed amount'],
-  direction: ['收付','收付标志','收支','收支标志','收支方向','收付方向','交易方向','借贷标志','借贷标识','借贷方向','方向','direction'],
-  summary: ['摘要','交易摘要','用途','备注','summary','description','narrative'],
-  refId: ['流水号','交易流水号','银行流水号','交易序号','交易参考号','reference','reference number','transaction id','ref','refid'],
-  balance: ['余额','账户余额','交易后余额','账户交易后余额','balance','running balance'],
-  currency: ['币种','币别','貨幣','幣別','幣種','货币','交易币种','交易货币','交易貨幣','结算币种','结算货币','币种代码','货币代码','currency','currency code','ccy'],
-};
-const standardHeading = value => String(value ?? '').normalize('NFKC').trim().toLowerCase().replace(/\s+/gu, '').replace(/[(](?:人民币元|人民币|元|cny)[)]$/u, '');
-const knownHeadings = new Map(Object.entries(labels).flatMap(([key, values]) => values.map(value => [standardHeading(value), key])));
 const monetaryFields = ['debit','credit','amount','signed','balance'];
 const directions = { inflow: ['收','收入','收款','入','入账','转入','存入','inflow','in','deposit'], outflow: ['付','支出','付款','出','出账','转出','支取','outflow','out','withdrawal'] };
 
@@ -78,7 +66,7 @@ function layoutFor(cells, manual) {
   }
   let ambiguous = false;
   for (const [i, cell] of cells.entries()) {
-    const key = knownHeadings.get(standardHeading(cell));
+    const key = statementColumnKind(cell);
     if (!key) continue;
     if (indices.has(key)) ambiguous = true;
     indices.set(key, i);
@@ -133,7 +121,7 @@ function isUnitHeading(value) {
   if (isStatementUnitLabel(value)) return true;
   const parts = value.split(/[()[\]]/u).map(v => v.trim()).filter(Boolean);
   return parts.length > 0 && parts.every(part => {
-    if (unitHeading.test(part) || knownHeadings.get(standardHeading(part)) === 'currency') return true;
+    if (unitHeading.test(part) || statementColumnKind(part) === 'currency') return true;
     if (!statementUnitCells([part])[0]) return false;
     const refersToMoney = /金额|数额|数值|数据|报表|估值|标价|列示|清算|入账|余额|发生额|借方|贷方|收支|币别|货币|币种|\b(?:monetary|amount|banking|reporting|settlement|balance|figures?|values?)\b/iu.test(part);
     // “本表收支均以分为单位”是带值的声明。句末有没有句号都不能把它当作等待下一格的列名。
@@ -208,8 +196,17 @@ function statementFields(row) {
 }
 function metadataHeading(value) {
   const label = fieldLabel(value);
-  return Boolean(statementAccountRole(label)) || isUnitHeading(label) || knownHeadings.has(standardHeading(label)) ||
+  return Boolean(statementAccountRole(label)) || isUnitHeading(label) || statementColumnKind(label) ||
     /^(?:开户行|户名|账户名称|开户日期|客户编?号|客户名称|单位名称|税号|account name|bank name|customer (?:id|number))$/iu.test(label);
+}
+
+function bankField(value) {
+  const heading = statementColumnKind(value);
+  if (heading) return heading;
+  const role = statementAccountRole(value);
+  if (role) return role+'-account';
+  if (isUnitHeading(fieldLabel(value))) return 'unit-label';
+  if (metadataHeading(value)) return 'metadata-label';
 }
 
 // 标签右侧可有合并产生的空格。遇到另一方的首个实值即停，不能越过它认领更远的字段。
@@ -350,7 +347,7 @@ function incompatibleAmountHeading(cells, indices) {
   return cells.some((cell,index) => {
     const label = unitText(cell);
     const base = label.split(/[(\[]/u,1)[0];
-    if (!mapped.has(index) && !monetaryFields.includes(knownHeadings.get(standardHeading(base)))) return false;
+    if (!mapped.has(index) && !monetaryFields.includes(statementColumnKind(base))) return false;
     return unresolvedTitleNote(label, true) || /[百千万亿]元|外币|美元|美金|欧元|港[元币]|日[元圆]|英镑|\b(?:USD|EUR|HKD|JPY|GBP)\b|[$€£]|[(/\[]\s*[分角]\s*[)\]]?$/iu.test(label);
   });
 }
@@ -399,7 +396,53 @@ function isFooter(cells) {
     values.slice(1).every(v => /^[-+¥￥,.\d ]+$/.test(v));
 }
 
-export function projectStatementTables({ tables, issues = [] }, { period, mapping, sheet, headerRow } = {}, verified = new Map()) {
+function annotateStatement(tables, {headerRow,plannedColumns,pairOrders,readPlan}, manual) {
+  function findLayout(cells) {
+    if (plannedColumns && Object.values(plannedColumns).every(name => cells.includes(name))) {
+      const canonical = [...cells];
+      for (const [field,name] of Object.entries(plannedColumns)) {
+        if (cells.indexOf(name) !== cells.lastIndexOf(name)) return {problem:'statement_header_ambiguous'};
+        canonical[cells.indexOf(name)] = labels[field][0];
+      }
+      return layoutFor(canonical);
+    }
+    return layoutFor(cells,manual);
+  }
+  return tables.map((original,index) => {
+    const t = scopeStatementAccountFields(original, (_cells,row) => findLayout(statementFields(row)), metadataHeading, pairOrders?.get(index+1));
+    const headers = new Map();
+    t.rows.forEach((row, i) => {
+      if (headerRow !== undefined && row.location.row !== headerRow) return;
+      const fields = statementFields(row);
+      const layout = findLayout(fields);
+      if (layout) {
+        if (row.fieldRoles?.some((role, index) => role === 'unclear' && (
+          monetaryFields.includes(statementColumnKind(unitText(row.cells[index]).split(/[([]/u,1)[0])) ||
+          monetaryFields.some(field => manual?.columns[field] === row.cells[index])
+        ))) layout.problem = 'statement_header_ambiguous';
+        layout.unitColumns = fields.flatMap((cell, index) => isUnitHeading(unitText(cell).split(/[([]/u,1)[0].trim()) ? [index] : []);
+        layout.measurementColumns = layout.unitColumns.filter(index => measurementLabel.test(unitText(fields[index])));
+        layout.conversionColumns = layout.unitColumns.flatMap(index => {
+          const label = fieldLabel(fields[index]);
+          return requiresConversionValue(label) ? [[index,label]] : [];
+        });
+        layout.accountRoles = transactionAccountRoles(row);
+        layout.directionColumns = fields.flatMap((cell, index) => statementColumnKind(cell) === 'direction' ? [index] : []);
+        headers.set(i, layout);
+      }
+    });
+    if (readPlan?.columns && readPlan.table === index+1) {
+      const target = t.rows.findIndex(row => !row.carriedHeader && (row.location.row ?? row.location.line) === readPlan.headerRow);
+      const layout = headers.get(target);
+      if (!layout || layout.problem || Object.entries(readPlan.columns).some(([field,column]) =>
+        layout.indices.get(field === 'signed' ? 'amount' : field) !== column-1)) throw readPlanError('source_read_plan_field_conflict');
+    }
+    return { ...t, headers };
+  });
+}
+
+export function projectStatementTables({ tables, issues = [] }, options = {}, verified = new Map()) {
+  const {period,mapping,sheet} = options;
   const locations = [], lines = [csvLine(canonicalHeaders)];
   const accounts = new Map();
   let documentUnit, measurementLocation, firstRowUnit, firstRowMeasurement;
@@ -410,31 +453,7 @@ export function projectStatementTables({ tables, issues = [] }, { period, mappin
     if (!checked.ok) throw statementError('statement_mapping_invalid', '请检查银行列映射。', checked.errors);
     manual = checked.mapping;
   }
-  const annotated = tables.map(original => {
-    const t = scopeStatementAccountFields(original, (_cells,row) => layoutFor(statementFields(row), manual), metadataHeading);
-    const headers = new Map();
-    t.rows.forEach((row, i) => {
-      if (headerRow !== undefined && row.location.row !== headerRow) return;
-      const fields = statementFields(row);
-      const layout = layoutFor(fields, manual);
-      if (layout) {
-        if (row.fieldRoles?.some((role, index) => role === 'unclear' && (
-          monetaryFields.includes(knownHeadings.get(standardHeading(unitText(row.cells[index]).split(/[([]/u,1)[0]))) ||
-          monetaryFields.some(field => manual?.columns[field] === row.cells[index])
-        ))) layout.problem = 'statement_header_ambiguous';
-        layout.unitColumns = fields.flatMap((cell, index) => isUnitHeading(unitText(cell).split(/[([]/u,1)[0].trim()) ? [index] : []);
-        layout.measurementColumns = layout.unitColumns.filter(index => measurementLabel.test(unitText(fields[index])));
-        layout.conversionColumns = layout.unitColumns.flatMap(index => {
-          const label = fieldLabel(fields[index]);
-          return requiresConversionValue(label) ? [[index,label]] : [];
-        });
-        layout.accountRoles = transactionAccountRoles(row);
-        layout.directionColumns = fields.flatMap((cell, index) => knownHeadings.get(standardHeading(cell)) === 'direction' ? [index] : []);
-        headers.set(i, layout);
-      }
-    });
-    return { ...t, headers };
-  });
+  const annotated = annotateStatement(tables,options,manual);
   const selected = sheet === undefined ? annotated : annotated.filter(t => t.sheet === sheet);
   if (sheet !== undefined && !selected.length) throw statementError('statement_sheet_missing', '找不到指定的银行工作表。');
   const sheets = selected.filter(t => t.sheet !== undefined && t.headers.size);
@@ -667,7 +686,7 @@ export function projectStatementTables({ tables, issues = [] }, { period, mappin
   return { csvText:lines.join('\n'), mapping:canonicalMapping, locations, errors, accountNumbers:[...accounts.values()], unitLocation };
 }
 
-export async function extractBankStatement(source, options = {}, readAmounts) {
+async function readStatementLayout(source, options) {
   if (!Buffer.isBuffer(source.bytes) || !source.bytes.length || source.bytes.length > maxOriginalBytes) {
     throw statementError('statement_file_size_invalid', '请选择非空且不超过 24 MiB 的原件。');
   }
@@ -675,20 +694,73 @@ export async function extractBankStatement(source, options = {}, readAmounts) {
   if (source.sha256 !== undefined && source.sha256 !== sha256) {
     throw statementError('statement_file_changed', '原件字节与所选文件摘要不一致。');
   }
-  const excel = excelTypes.has(source.extension);
+  const excel = excelTypes.has(source.extension), visual = visualTypes.has(source.extension), csv = source.extension === '.csv';
+  if (!excel && !visual && !csv) throw statementError('statement_format_unsupported','无法读取这种银行原件格式。');
   if (!excel && (options.sheet !== undefined || options.headerRow !== undefined)) {
     throw statementError('statement_excel_option', '--sheet 和 --header-row 仅适用于 Excel。');
   }
-  const parsed = excel ? await readBankExcelTables(source.bytes, source.extension) :
-    await readBankVisualTables(source.bytes, source.extension, options);
-  let projection = projectStatementTables(parsed, options);
+  const plan = options.readPlan;
+  if (plan !== undefined) {
+    validateReadPlan(plan,{kind:'bank',sha256});
+    if (options.mapping !== undefined || options.headerRow !== undefined) throw readPlanError();
+  }
+  let parsed;
+  if (excel) parsed = await readBankExcelTables(source.bytes, source.extension);
+  else if (visual) parsed = readBankVisualTables(source.bytes, source.extension, options);
+  else {
+    let text;
+    try { text = new TextDecoder('utf-8',{fatal:true}).decode(source.bytes); }
+    catch { throw statementError('statement_csv_invalid','请使用可读的 UTF-8 CSV 原件。'); }
+    const result = readCsvRecords(text);
+    if (result.errors.length) throw statementError('statement_csv_invalid','请核对 CSV 原件的引号、表头和行列数。');
+    const rows = result.records.filter(row => row.cells.some(cell => cell.trim())).map(row =>
+      ({cells:row.cells,location:{sheet:'CSV',row:row.line}}));
+    parsed = {tables:[{sheet:'CSV',rows}],issues:[]};
+  }
+  let plannedColumns;
+  if (plan?.columns) {
+    const resolveColumns = () => readPlanColumns(plan,readPlanRow(parsed.tables,plan).cells,{fields:Object.keys(labels),required:['date'],classify:bankField});
+    plannedColumns = resolveColumns();
+    if (plannedColumns.debit && plannedColumns.credit && !bankField(plannedColumns.debit) && !bankField(plannedColumns.credit) ||
+        plannedColumns.signed && bankField(plannedColumns.signed) !== 'signed' ||
+        plannedColumns.amount && plannedColumns.balance && !bankField(plannedColumns.amount) && !bankField(plannedColumns.balance))
+      throw readPlanError('source_read_plan_field_unproved');
+    if (options.sheet !== undefined && parsed.tables[plan.table-1].sheet !== options.sheet) throw readPlanError();
+    if (visual) {
+      parsed = readBankVisualTables(source.bytes, source.extension, {columns:plannedColumns});
+      if (JSON.stringify(resolveColumns()) !== JSON.stringify(plannedColumns)) throw readPlanError('source_read_plan_header_ambiguous');
+    }
+    const canonical = Object.keys(plannedColumns).map(field => labels[field][0]);
+    const layout = layoutFor(canonical);
+    if (!layout || layout.problem) throw readPlanError('source_read_plan_columns_invalid');
+  }
+  const pairOrders = new Map();
+  for (const entry of plan?.pairs ?? []) {
+    if (entry.table > parsed.tables.length) throw readPlanError();
+    if (!pairOrders.has(entry.table)) pairOrders.set(entry.table,new Map());
+    pairOrders.get(entry.table).set(entry.row,entry.order);
+  }
+  return {parsed,sha256,projectionOptions:{...options,plannedColumns,pairOrders}};
+}
+
+export async function inspectBankSource(source, {offset,limit,readPlan} = {}) {
+  const {parsed,sha256,projectionOptions} = await readStatementLayout(source,{readPlan});
+  if (readPlan) annotateStatement(parsed.tables,projectionOptions);
+  return {...describeReadLayout(parsed.tables,{kind:'bank',sha256,classify:bankField,offset,limit}),
+    readerIssues:[...new Set(parsed.issues.map(issue => issue.code))], ...(readPlan && {planValidated:true})};
+}
+
+export async function extractBankStatement(source, options = {}, readAmounts) {
+  const {parsed,sha256,projectionOptions} = await readStatementLayout(source,options);
+  let projection = projectStatementTables(parsed, projectionOptions);
   if (readAmounts && projection.errors.length && projection.errors.every(issue => issue.code === 'statement_ocr_amount_review')) {
     const values = await readAmounts(projection.errors);
     if (!Array.isArray(values) || values.length !== projection.errors.length) throw statementError('statement_cancelled','本次金额尚未人工核实。');
     const verified = new Map(projection.errors.map((issue,i) => [amountKey(issue.location,issue.field),values[i]]));
-    projection = projectStatementTables(parsed, options, verified);
+    projection = projectStatementTables(parsed, projectionOptions, verified);
   }
   const {csvText, mapping, locations, errors, accountNumbers, unitLocation} = projection;
   const format = source.extension === '.jpeg' ? 'jpg' : source.extension.slice(1);
-  return { csvText, mapping, errors, statement:{sha256, format, locations, ...(accountNumbers.length && {accountNumbers}), ...(unitLocation && {unitLocation})} };
+  return { csvText, mapping, errors, ...(options.readPlan?.columns && {readFields:projectionOptions.plannedColumns}),
+    statement:{sha256, format, locations, ...(accountNumbers.length && {accountNumbers}), ...(unitLocation && {unitLocation})} };
 }

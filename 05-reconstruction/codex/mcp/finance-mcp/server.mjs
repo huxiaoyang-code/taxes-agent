@@ -18,7 +18,7 @@ import { basename, dirname, join, resolve, isAbsolute, posix } from "node:path";
 import { callBackend, callBuiltinQueryCatalog, callBuiltinRead, callBuiltinWrite, backendInfo, BackendError, ModelTransportError } from "./backend.mjs";
 import { CANONICAL_QUERY_NODES, isModelEnvelope, validateModelEnvelope } from "./finance-model-transport.mjs";
 import { TOOL_BY_NAME, validateArgs, ToolCallError, MODEL_PLAIN_TOOL_NAMES, MODEL_WRITE_TOOL_NAMES } from "./tools.mjs";
-import { assertImportArgumentsMatchOwner, assertWorkbenchFile, canRunBuiltinImport, checkWorkbenchBinding, isBuiltinAccountWrite, isBuiltinLedgerQuery, loadFinanceMcpService, readWorkspaceDatabaseBinding, selectBuiltinWriteWorkspace, verifyWorkspaceDatabasePath } from '../../../../06-workbench/server/finance-mcp-facade.mjs';
+import { assertImportArgumentsMatchOwner, assertWorkbenchFile, canRunBuiltinImport, checkWorkbenchBinding, isBuiltinAccountWrite, isBuiltinLedgerQuery, loadFinanceMcpService, readLegacyPathTexts, readWorkspaceDatabaseBinding, selectBuiltinWriteWorkspace, verifyWorkspaceDatabasePath } from '../../../../06-workbench/server/finance-mcp-facade.mjs';
 import {listDirectTools,directTools} from './direct-tool-catalog.mjs';
 import {FINANCE_MCP_DISCOVERY} from '../../hosts/shared/task-routing.mjs';
 import {boundDatabaseError, loadBusinessHost} from '../../hosts/shared/business-session-binding.mjs';
@@ -245,18 +245,6 @@ function listSkills(view) {
 }
 
 // ------------------------------------------------------------------ 工具实现
-/** 读取 legacy_book_import 的本机 CSV 路径（与 Codex 同机时免 base64）。 */
-function readPathTexts(args) {
-  const texts = { ...(args.texts || {}) };
-  const encoding = args.encoding || "utf-8";
-  for (const key of ["meta", "accounts", "openings", "vouchers"]) {
-    const p = args.paths[key];
-    if (!p) continue;
-    texts[key] = new TextDecoder(encoding).decode(readFileSync(String(p)));
-  }
-  return texts;
-}
-
 async function preflightTool(name,args={}) {
   const spec = TOOL_BY_NAME.get(name);
   if (!spec) throw new ToolCallError("unknown_tool", "unknown_tool");
@@ -414,8 +402,9 @@ async function callTool(name, args = {}, executionOptions={}) {
   if (name === "legacy_book_import" || name === "book_import_incremental") {
     if (args.paths && typeof args.paths === "object") {
       try {
-        payload.texts = readPathTexts(args);
-      } catch {
+        payload.texts = await readLegacyPathTexts(args,{scope:startupSession?.scope,root:startupSession?.sourceRoot ?? process.env.FINANCE_SOURCE_ROOT});
+      } catch (error) {
+        if (/^(?:source_read_|xlsx_)[a-z_]+$/u.test(error?.code)) throw new ToolCallError(error.code,error.code);
         // 不回显路径、文件名或原始异常。
         throw new ToolCallError("path_read_failed", "path_read_failed");
       }

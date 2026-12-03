@@ -1,49 +1,35 @@
 // 在原表的一般项目本月数中按栏次和项目双重定位，再独立核账与交付底稿。
-import {spawnSync} from 'node:child_process';
-import {fileURLToPath} from 'node:url';
+import {extname} from 'node:path';
 import {parseCsv} from './csv-rows.mjs';
-import {parseMoney,formatCents} from './money.mjs';
+import {formatCents} from './money.mjs';
 import {readDeliveryWorkbook} from './delivery-workbook.mjs';
+import {isNamedReturn,normalizeReturnText as norm,readReturnOriginal,returnLines as lines,returnMinor as minor,returnValues} from './return-read-plan.mjs';
+import {sourceReadDigest} from './source-read-plan.mjs';
 
-const lines = [
-  ['24', '本期应纳', 'currentMinor', /应纳税额合计|本期应纳/],
-  ['25', '期初未缴', 'openingMinor', /期初未缴/],
-  ['26', '出口退税', null, /实收出口.*退税额|出口退税/],
-  ['27', '本期已缴', 'paidMinor', /本期已缴/],
-  ['32', '期末未缴', 'closingMinor', /期末未缴/],
-];
-const norm = x => String(x ?? '').normalize('NFKC').replace(/\s/g,'');
-function minor(value) {
-  const text=norm(value);
-  if(!/^[+-]?(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d{1,2})?$/.test(text))return null;
-  const n = parseMoney(text.replaceAll(',',''), {allowEmpty:false, allowNegative:true, maxCents:null});
-  return n.ok && !n.subCent ? n.cents.toString() : null;
-}
 function field(headers, aliases) {
   const columns = headers.flatMap((v,i) => aliases.includes(norm(v)) ? [i] : []);
   return columns.length === 1 ? columns[0] : -1;
 }
-function declaredRows(rows) {
-  for (let i=0; i<rows.length; i++) {
-    const cols = [['纳税人名称','企业名称'],['所属期','税款所属期'],['栏次','行次'],
-      ['项目','表内项目'],['一般项目本月数','一般项目/本月数']].map(keys=>field(rows[i],keys));
-    if (cols.includes(-1)) continue;
-    const other=field(rows[i],['即征即退项目本月数','即征即退项目/本月数']);
-    const taxId=field(rows[i],['纳税人识别号','统一社会信用代码']);
-    return rows.slice(i+1).map(row=>[...cols.map(k=>row[k]),other<0?'':row[other],taxId<0?'':row[taxId]]);
+function returnPlans(sources,add) {
+  const plans=new Map(), originals=new Set(sources.filter(s=>/\.(?:csv|pdf)$/iu.test(s.name)).map(s=>s.name));
+  for (const file of sources) {
+    if (!file.name.endsWith('.read-plan.json')) continue;
+    const original=file.name.slice(0,-'.read-plan.json'.length);
+    let plan;
+    try {
+      if (file.bytes.length<=1024*1024) plan=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(file.bytes));
+    } catch { /* 无法读取的同名计划交给会计核对。 */ }
+    if (!originals.has(original)) {
+      if (plan?.kind==='vat' || isNamedReturn(original)) add('vat_read_plan_original_missing',file.name,'accountant');
+      continue;
+    }
+    let error;
+    if (plans.has(original)) error='vat_read_plan_ambiguous';
+    else if (file.sha256!==undefined && file.sha256!==sourceReadDigest(file.bytes)) error='source_read_plan_source_changed';
+    else if (!plan?.kind) error='source_read_plan_invalid';
+    plans.set(original,{plan,error});
   }
-  return null;
-}
-function readForm(file,timeLeft) {
-  if (/\.csv$/i.test(file.name)) return declaredRows(parseCsv(file.bytes.toString('utf8')));
-  if (/\.pdf$/i.test(file.name)) {
-    const reader=fileURLToPath(new URL('./delivery-vat-pdf.py',import.meta.url));
-    const run=spawnSync(process.env.FINANCE_PYTHON_PATH || (process.platform==='win32'?'python':'python3'),
-      ['-E','-P',reader],{input:file.bytes,timeout:Math.max(1,Math.min(20000,timeLeft)),maxBuffer:1024*1024,windowsHide:true});
-    if (run.status!==0) throw Error('vat_original_reader_unavailable');
-    return JSON.parse(run.stdout.toString());
-  }
-  return null;
+  return plans;
 }
 // 交接摘要把未标口径的应交税费与申报合计作差时，需要回到发生额、期末余额及申报栏次。
 const amountText=String.raw`([+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?)`;
@@ -79,6 +65,7 @@ function tables(file) {
 export function reviewDeliveryVat({files,sources,vatLedger,period,enterpriseName,enterpriseKey,taxpayerId}) {
   const issues=[], forms=[], coverage={originals:0,originalLines:0,workpapers:0,ledgerRows:0};
   const add=(code,location,owner='bookkeeper',detail={})=>issues.push({code,owner,location,...detail});
+  const plans=returnPlans(sources,add), subjects=[enterpriseName,enterpriseKey].filter(Boolean).map(norm);
   const deadline=Date.now()+45000;
   for (const source of sources) {
     const csv=/\.csv$/i.test(source.name);
@@ -88,28 +75,33 @@ export function reviewDeliveryVat({files,sources,vatLedger,period,enterpriseName
       add('vat_source_scan_incomplete',source.name,'product',{note:'PDF识别未完成，需核定尚未读取的申报原件。'});
       break;
     }
-    try { rows=readForm(source,deadline-Date.now()); } catch {
-      // 无法辨认的文件可能是另一版申报原表，不能当作已排除。
-      add('vat_original_reader_unavailable',source.name,'product');continue;
+    const attached=plans.get(source.name), readPlan=attached?.plan?.kind==='vat'?attached.plan:undefined;
+    if (attached?.error && (readPlan || isNamedReturn(source.name))) {add(attached.error,source.name,'accountant');continue;}
+    try {
+      rows=readReturnOriginal({...source,extension:extname(source.name)},{readPlan,timeLeft:deadline-Date.now()});
+    } catch (err) {
+      const code=attached?.error ?? err.code ?? 'vat_original_reader_unavailable';
+      add(code,source.name,code==='vat_original_reader_unavailable'?'product':'accountant');continue;
     }
-    if (!rows) continue;
-    if (!rows.length&&!/增值税.*申报|申报.*增值税/.test(source.name))continue;
-    const current=rows.filter(row=>norm(row[1])===period);
-    if (rows.length && !current.length) continue;
-    const eligible=current.filter(r=>[enterpriseName,enterpriseKey].filter(Boolean).map(norm).includes(norm(r[0]))&&
-      (!taxpayerId||!norm(r[6])||norm(r[6])===norm(taxpayerId)));
-    if (!eligible.length) {add('vat_form_scope_unverified',source.name,'accountant');continue;}
-    const values={};
-    for (const [number,, ,title] of lines) {
-      const candidates=eligible.filter(row=>norm(row[2]).split('=')[0]===number);
-      const row=candidates[0], location=source.name+' / '+number+'栏';
-      if(candidates.length!==1 || !title.test(norm(row[3])) || minor(row[4])===null) {
-        add('vat_form_field_unverified',location,'accountant');continue;
-      }
-      if (norm(row[5]) && !['—','——','--'].includes(norm(row[5])) && minor(row[5])!=='0')
-        add('vat_other_tax_scope_requires_review',location,'accountant');
-      values[number]=minor(row[4]);
+    if (!rows) {
+      if (isNamedReturn(source.name)) add('vat_form_header_unverified',source.name,'accountant');
+      continue;
     }
+    if (attached?.error || (attached && !readPlan)) {add(attached.error ?? 'source_read_plan_invalid',source.name,'accountant');continue;}
+    const current=rows.filter(row=>row.period===period);
+    if (rows.length && !current.length) {
+      if (readPlan) add('vat_form_period_mismatch',source.name,'accountant');
+      continue;
+    }
+    const eligible=current.filter(row=>subjects.includes(row.taxpayerName));
+    const ids=new Set(eligible.filter(row=>row.taxIdPrinted).map(row=>row.taxpayerId));
+    if (!eligible.length || ids.size>1 || (taxpayerId && [...ids].some(id=>id!==norm(taxpayerId)))) {
+      add('vat_form_scope_unverified',source.name,'accountant');continue;
+    }
+    const {values,findings}=returnValues(eligible);
+    for (const {code,number,location} of findings)
+      add(code,source.name+' / '+number+'栏'+(location?' / '+(location.page?'第'+location.page+'页':'')+
+        '第'+location.row+'行第'+location.column+'列':''),'accountant');
     if (Object.keys(values).length===lines.length) forms.push({name:source.name,values});
   }
   coverage.originals=forms.length;

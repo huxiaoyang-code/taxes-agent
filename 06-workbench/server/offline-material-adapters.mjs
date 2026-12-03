@@ -1,5 +1,7 @@
 // 纯材料标准化；不访问文件系统/数据库，不读取黄金预期，也不执行。
 import { readInvoiceXlsx, readBankXlsx } from './offline-invoice-xlsx.mjs';
+import { readPlannedBankMaterial } from './bank-material-read-plan.mjs';
+import { invoiceRequiredFields, invoiceOptionalFields, readPlannedInvoice } from './invoice-read-plan.mjs';
 import { createHash } from 'node:crypto';
 import { canonicalEnterpriseKey } from './enterprise-identity.mjs';
 import { offlineMoneyToCents } from './offline-contracts.mjs';
@@ -12,12 +14,15 @@ export const stable = value => Array.isArray(value) ? `[${value.map(stable).join
 export const requireValue = (ok, code = 'material_invalid') => { if (!ok) throw Object.assign(new Error(code), { code }); };
 const ERROR_CODES = new Set(['xlsx_string_escape_unsupported', 'xlsx_limit', 'xlsx_zip_invalid', 'xlsx_zip_or_xml_invalid', 'xlsx_xml_invalid', 'xlsx_structure_unsupported', 'xlsx_part_missing', 'xlsx_external_link_unsupported', 'xlsx_cell_invalid', 'xlsx_cell_type_unsupported', 'xlsx_numeric_format_unsupported', 'xlsx_text_required', 'xlsx_sheet_missing', 'xlsx_header_missing', 'xlsx_header_ambiguous', 'xlsx_rows_missing', 'xlsx_formula_unsupported', 'material_invalid', 'fields_invalid', 'identifier_invalid', 'mapping_invalid', 'enterprise_invalid', 'currency_invalid', 'period_invalid', 'date_invalid', 'date_outside_scope', 'amount_invalid', 'offline_amount_invalid', 'csv_invalid_or_empty', 'mapped_column_missing', 'invoice_id_invalid', 'enterprise_mismatch', 'invoice_status_unsupported', 'invoice_total_mismatch', 'correction_reference_required', 'correction_reference_invalid', 'red_sign_invalid', 'blue_sign_invalid', 'bank_owner_or_currency_mismatch', 'bank_mapping_unsupported', 'bank_mapping_invalid', 'bank_row_invalid', 'business_version_invalid', 'scope_mismatch', 'business_facts_empty_or_invalid', 'business_fact_invalid', 'benefit_period_invalid', 'source_digest_invalid', 'material_kind_unsupported', 'sources_invalid', 'source_id_conflict', 'business_invoice_reference_missing']);
 export function safeMaterialError(error, sourceIndex) {
-  const result = { code: ERROR_CODES.has(error?.code) ? error.code : 'material_preflight_rejected' };
+  const result = { code: ERROR_CODES.has(error?.code) || READ_PLAN_ERRORS.has(error?.code) ? error.code : 'material_preflight_rejected' };
   if (Number.isSafeInteger(sourceIndex) && sourceIndex >= 0) result.sourceIndex = sourceIndex;
   for (const key of ['row', 'line']) if (Number.isSafeInteger(error?.position?.[key]) && error.position[key] > 0) result[key] = error.position[key];
   if (['net', 'tax', 'gross', 'date'].includes(error?.materialField)) result.field = error.materialField;
   return result;
 }
+const READ_PLAN_ERRORS = new Set(['source_read_plan_invalid', 'source_read_plan_source_changed', 'source_read_plan_header_missing',
+  'source_read_plan_columns_invalid', 'source_read_plan_header_ambiguous', 'source_read_plan_field_conflict',
+  'source_read_plan_columns_missing', 'source_read_plan_field_unproved', 'source_read_plan_skipped_data']);
 function located(work, position) {
   try { return work(); } catch (error) { error.position = position; throw error; }
 }
@@ -103,7 +108,7 @@ function invoice(text, mapping, scope, parsedInput) {
   }
   const labels = [...mapping.statusLabels.blue, ...mapping.statusLabels.red];
   requireValue(new Set(labels).size === labels.length, 'mapping_invalid');
-  columnMap(mapping.columns, ['number', 'date', 'sellerKey', 'buyerKey', 'net', 'tax', 'gross', 'status'], ['code', 'originalNumber', 'originalCode', 'originalSourceVersion']);
+  columnMap(mapping.columns, invoiceRequiredFields, invoiceOptionalFields);
   const parsed = parsedInput ?? csv(text, mapping.columns);
   return parsed.rows.map(row => located(() => {
     const get = k => row.cells[parsed.index.get(k)] ?? '';
@@ -201,13 +206,30 @@ export function normalizeMaterial(input) {
   requireValue(['invoice_csv', 'invoice_xlsx', 'bank_csv', 'bank_xlsx', 'business_json'].includes(kind), 'material_kind_unsupported');
   const bytes = sourceBytes(kind, text);
   requireValue(hash(bytes) === fileSha256, 'source_digest_invalid');
+  if (['invoice_csv', 'invoice_xlsx'].includes(kind) && Object.hasOwn(mapping ?? {}, 'readPlan')) {
+    fields(mapping, ['format', 'readPlan', 'role', 'dateFormat', 'statusLabels', 'redSign']);
+    const extension = kind === 'invoice_xlsx' ? '.xlsx' : '.csv';
+    requireValue(mapping.format === `invoice-summary-${extension.slice(1)}-v1`, 'mapping_invalid');
+    const {readPlan, ...settings} = mapping;
+    const {columns, parsed} = readPlannedInvoice({bytes, extension, sha256: fileSha256}, readPlan);
+    return invoice('', {...settings, format: 'invoice-summary-csv-v1', columns}, scope, parsed);
+  }
   if (kind === 'invoice_xlsx') {
     fields(mapping, ['format', 'sheet', 'headerRow', 'role', 'dateFormat', 'columns', 'statusLabels', 'redSign']);
     requireValue(mapping.format === 'invoice-summary-xlsx-v1' && typeof mapping.sheet === 'string' && mapping.sheet.length > 0 && mapping.sheet.length <= 31 && Number.isSafeInteger(mapping.headerRow) && mapping.headerRow > 0 && mapping.headerRow < 10000, 'mapping_invalid');
-    columnMap(mapping.columns, ['number', 'date', 'sellerKey', 'buyerKey', 'net', 'tax', 'gross', 'status'], ['code', 'originalNumber', 'originalCode', 'originalSourceVersion']);
+    columnMap(mapping.columns, invoiceRequiredFields, invoiceOptionalFields);
     const parsed = readInvoiceXlsx(bytes, mapping);
     const { sheet, headerRow, ...csvMapping } = mapping;
     return invoice('', { ...csvMapping, format: 'invoice-summary-csv-v1' }, scope, parsed);
+  }
+  if (['bank_csv','bank_xlsx'].includes(kind) && Object.hasOwn(mapping ?? {},'readPlan')) {
+    fields(mapping,['format','readPlan','ownerEnterpriseKey','bankAccountId','dateFormat','amountMode','currency','negativeAmount'],
+      ['directionLabels','thousandsSeparator','allowCurrencySymbol']);
+    const extension = kind === 'bank_xlsx' ? '.xlsx' : '.csv';
+    requireValue(mapping.format === `bank-${extension.slice(1)}-v1`,'mapping_invalid');
+    const {readPlan,...settings} = mapping;
+    const {columns,parsed} = readPlannedBankMaterial({bytes,extension,sha256:fileSha256},readPlan);
+    return bank('',{...settings,format:'bank-csv-v1',columns},scope,parsed);
   }
   if (kind === 'bank_xlsx') {
     fields(mapping, ['format', 'sheet', 'headerRow', 'ownerEnterpriseKey', 'bankAccountId', 'columns', 'dateFormat', 'amountMode', 'currency', 'negativeAmount'], ['directionLabels', 'thousandsSeparator', 'allowCurrencySymbol']);

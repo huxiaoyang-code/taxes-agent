@@ -2,6 +2,7 @@
 import { canRunBuiltinImport } from './finance-builtin-imports.mjs';
 export { canRunBuiltinImport };
 export { assertImportArgumentsMatchOwner } from './finance-builtin-imports.mjs';
+export { readLegacyPathTexts } from './legacy-read-plan.mjs';
 export {
   TRANSPORT_VERSION, MODEL_ENVELOPE_VERSION, MODEL_ADAPTER_VERSION,
   OPERATION_CATEGORIES, ENVELOPE_SCOPES, ACCOUNT_SET_ID_SOURCES, CANONICAL_QUERY_NODES,

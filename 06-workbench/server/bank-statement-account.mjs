@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { printedCells, readPlanError } from './source-read-plan.mjs';
 
 // 按文本保留前导零。尾号、掩码和 Excel 转成数值的账号均不足以核实归属。
 export function statementAccountDigest(value) {
@@ -397,7 +398,60 @@ function transactionAccountHeaders(rows, headers, isHeader) {
   return result;
 }
 
-function scopeRows(rows, isHeader, isFieldHeading, emptyMergedRows) {
+// 整行的标签和值必须一一对应。方向由原件所有栏位共同证明；一个账号相符不足以选方向。
+function pairedMetadata(rows, headers, isFieldHeading, requested) {
+  const proposals = new Map(), accepted = new Set();
+  const firstHeader = headers.size ? headers.values().next().value : rows.length;
+  const labelAt = (row,i) => statementAccountRole((row.accountLabels ?? row.cells)[i]) ||
+    (isFieldHeading(row.cells[i]) ? 'field' : null);
+  let verticalThrough = 0;
+  for (let index = 0; index < firstHeader; index++) {
+    const row = rows[index], columns = printedCells(row);
+    for (const last of Object.values(row.mergedRowEnds ?? {})) verticalThrough = Math.max(verticalThrough,last);
+    if (row.location.row !== undefined && row.location.row <= verticalThrough) continue;
+    if (!columns.length || columns.length % 2 || row.carriedHeader) continue;
+    for (const order of ['label-value','value-label']) {
+      const values = new Map(), neighbors = {};
+      for (let i=0; i<columns.length; i+=2) {
+        const left = columns[i], right = columns[i+1];
+        const [label,value] = order === 'label-value' ? [left,right] : [right,left];
+        const role = labelAt(row,label), raw = row.cells[value];
+        if (!role || role === 'unclear' || labelAt(row,value) || statementAccountDeclarations(raw).length ||
+            (row.mergedColumnEnds?.[left] ?? left)+1 !== right) break;
+        values.set(value,label);
+        if (role === 'field') continue;
+        neighbors[label] = [{value:raw, numeric:row.numericColumns?.includes(value), location:row.location, role}];
+      }
+      if (values.size * 2 === columns.length && Object.keys(neighbors).length)
+        proposals.set(index,{order,values,neighbors});
+    }
+  }
+  // 上下紧邻的号码也须有可核对的所属字段；竖排资料不能靠选一个水平空格变成缺项。
+  const result = rows.map((row,index) => {
+    const proposal = proposals.get(index);
+    if (!proposal) return row;
+    for (const neighbor of [index-1,index+1]) {
+      const other = rows[neighbor];
+      if (!other || !adjacentRows(neighbor < index ? other.location : row.location, neighbor < index ? row.location : other.location)) continue;
+      for (const key of Object.keys(proposal.neighbors)) {
+        const column = Number(key), last = row.mergedColumnEnds?.[key] ?? column;
+        for (const at of printedCells(other)) {
+          if (at > last || (other.mergedColumnEnds?.[at] ?? at) < column || !numberLike.test(accountText(other.cells[at]))) continue;
+          if (!proposals.get(neighbor)?.values.has(at)) return row;
+        }
+      }
+    }
+    const number = row.location.row ?? row.location.line;
+    const order = requested?.get(number);
+    if (order && order !== proposal.order) throw readPlanError('source_read_plan_field_conflict');
+    if (order) accepted.add(number);
+    return {...row, mergedAccountNeighbors:{...row.mergedAccountNeighbors,...proposal.neighbors}};
+  });
+  if (requested && accepted.size !== requested.size) throw readPlanError('source_read_plan_pair_unproved');
+  return result;
+}
+
+function scopeRows(rows, isHeader, isFieldHeading, emptyMergedRows, pairOrders) {
   let previous, groups = [], groupsAt = -2, below = [], transactionRoles;
   const vertical = new Map();
   const headers = new Set();
@@ -493,12 +547,14 @@ function scopeRows(rows, isHeader, isFieldHeading, emptyMergedRows) {
     }
     return roles.length || labels ? {...row, ...(roles.length && {fieldRoles:roles}), ...(labels && {accountLabels:labels})} : row;
   });
-  return reverseAccountFields(mergedAccountFields(transactionAccountHeaders(scoped,headers,isHeader), headers, isFieldHeading, emptyMergedRows));
+  const headed = transactionAccountHeaders(scoped,headers,isHeader);
+  const linked = mergedAccountFields(headed, headers, isFieldHeading, emptyMergedRows);
+  return reverseAccountFields(pairedMetadata(linked,headers,isFieldHeading,pairOrders));
 }
 
 // 页眉页脚、工作表和 PDF 各页分别判定。角色数组和原单元格同下标；空位沿用整张结单的判断。
-export function scopeStatementAccountFields(table, isTransactionHeader = defaultHeader, isFieldHeading = statementAccountRole) {
-  return {...table, rows:scopeRows(table.rows,isTransactionHeader,isFieldHeading,table.emptyMergedRows),
+export function scopeStatementAccountFields(table, isTransactionHeader = defaultHeader, isFieldHeading = statementAccountRole, pairOrders) {
+  return {...table, rows:scopeRows(table.rows,isTransactionHeader,isFieldHeading,table.emptyMergedRows,pairOrders),
     ...(table.metadata && {metadata:scopeRows(table.metadata,() => false,isFieldHeading)})};
 }
 

@@ -41,6 +41,15 @@ export function renderStatementPreview(review) {
   const unitVerified = review.yuanUnitVerified ?? !checks.includes('yuanUnit');
   const lines = [`账套 ${scope.accountSetId} ${safely(scope.accountSetName)}，银行账户 ${safely(scope.bankAccountId)}，来源 ${safely(review.sourceId ?? scope.registeredSourceId)}，期间 ${review.period}，账户登记币种 ${scope.currency}`,
     `原件 ${safely(review.fileName)}，SHA-256 ${review.statementSha256}，批次 ${safely(review.batchId)}`];
+  if (review.readPlan?.columns) {
+    const plan = review.readPlan;
+    const names = {date:'日期',summary:'摘要',refId:'流水号',direction:'收支方向',signed:'带符号金额',currency:'币种',...moneyNames};
+    lines.push(`原件第 ${plan.table} 张表 / 页，第 ${plan.headerRow} 行。请对照原件核对以下列的含义。`);
+    for (const [field,column] of Object.entries(plan.columns))
+      lines.push(`第 ${column} 列 ${safely(review.readFields[field])} → ${names[field]}`);
+  }
+  for (const pair of review.readPlan?.pairs ?? [])
+    lines.push(`第 ${pair.table} 张表 / 页，第 ${pair.row} 行，${pair.order === 'value-label' ? '先印值、后印字段名' : '先印字段名、后印值'}。`);
   if (checks.includes('bankAccount')) lines.push('待补核  本方银行账号。办理导入时，请对照完整资料核实账号和前导零。');
   if (checks.includes('yuanUnit')) lines.push('待补核  金额单位。办理导入时，请对照完整资料核实金额是否以人民币元计量。');
   for (const row of rows) {

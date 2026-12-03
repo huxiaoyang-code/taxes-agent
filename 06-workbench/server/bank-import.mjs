@@ -43,6 +43,23 @@ export const BANK_CSV_LIMITS = Object.freeze({
   maxRefIdChars: 64,
 });
 
+// 两个银行原件入口沿用同一份表头含义，金额与方向仍分别按各自的业务合同验证。
+export const statementColumnLabels = {
+  date: ['交易日期','交易时间','记账日期','记账时间','入账日期','日期','交易日','date','transaction date','posting date'],
+  debit: ['收入','收入金额','收入发生额','存入','存入金额','收款金额','inflow','deposit','deposits','money in'],
+  credit: ['支出','支出金额','支出发生额','支取','支取金额','取出金额','付款金额','outflow','withdrawal','withdrawals','money out'],
+  amount: ['交易金额','发生金额','发生额','金额','amount','transaction amount'],
+  signed: ['交易金额(收入为正支出为负)','金额(收入为正支出为负)','signed amount'],
+  direction: ['收付','收付标志','收支','收支标志','收支方向','收付方向','交易方向','借贷标志','借贷标识','借贷方向','方向','direction'],
+  summary: ['摘要','交易摘要','用途','备注','summary','description','narrative'],
+  refId: ['流水号','交易流水号','银行流水号','交易序号','交易参考号','reference','reference number','transaction id','ref','refid'],
+  balance: ['余额','账户余额','交易后余额','账户交易后余额','balance','running balance'],
+  currency: ['币种','币别','貨幣','幣別','幣種','货币','交易币种','交易货币','交易貨幣','结算币种','结算货币','币种代码','货币代码','currency','currency code','ccy'],
+};
+const standardHeading = value => String(value ?? '').normalize('NFKC').trim().toLowerCase().replace(/\s+/gu, '').replace(/[(](?:人民币元|人民币|元|cny)[)]$/u, '');
+const knownHeadings = new Map(Object.entries(statementColumnLabels).flatMap(([key, values]) => values.map(value => [standardHeading(value), key])));
+export const statementColumnKind = value => knownHeadings.get(standardHeading(value));
+
 const DATE_FORMATS = Object.freeze({
   "YYYY-MM-DD": /^(\d{4})-(\d{2})-(\d{2})$/,
   "YYYY/MM/DD": /^(\d{4})\/(\d{2})\/(\d{2})$/,
@@ -119,7 +136,7 @@ export function parseDateByFormat(raw, format = "YYYY-MM-DD") {
  * 返回 { ok, headers, rows: [{ rowNumber, lineNumber, cells }], errors, skippedBlankRows }。
  * rowNumber 是「第几条数据记录（不含表头，1 起）」，lineNumber 是文件中的起始行号。
  */
-export function parseBankCsv(text, options = {}) {
+function tokenizeCsv(text, options, bounded) {
   const limits = { ...BANK_CSV_LIMITS, ...(options.limits || {}) };
   const errors = [];
   let errorsTruncated = false;
@@ -130,7 +147,7 @@ export function parseBankCsv(text, options = {}) {
 
   if (typeof text !== "string") {
     return {
-      ok: false, headers: [], rows: [], skippedBlankRows: 0, errorsTruncated: false,
+      records: [], limits, errorsTruncated: false,
       errors: [{ code: "csv_not_text", message: "CSV 内容必须是文本" }],
     };
   }
@@ -139,13 +156,13 @@ export function parseBankCsv(text, options = {}) {
   if (input.charCodeAt(0) === 0xfeff) input = input.slice(1); // UTF-8 字节序标记（BOM）
   if (input.length === 0) {
     return {
-      ok: false, headers: [], rows: [], skippedBlankRows: 0, errorsTruncated: false,
+      records: [], limits, errorsTruncated: false,
       errors: [{ code: "csv_empty", message: "CSV 内容为空" }],
     };
   }
   if (Buffer.byteLength(input, "utf8") > limits.maxBytes) {
     return {
-      ok: false, headers: [], rows: [], skippedBlankRows: 0, errorsTruncated: false,
+      records: [], limits, errorsTruncated: false,
       errors: [{ code: "csv_too_large", message: `CSV 超过大小上限 ${limits.maxBytes} 字节` }],
     };
   }
@@ -160,6 +177,7 @@ export function parseBankCsv(text, options = {}) {
   let recordStarted = false;
   let line = 1;
   let recordLine = 1;
+  let recordOffset = 0;
   let i = 0;
 
   const pushField = () => {
@@ -172,7 +190,7 @@ export function parseBankCsv(text, options = {}) {
   };
   const pushRecord = () => {
     pushField();
-    records.push({ line: recordLine, cells });
+    records.push({ line: recordLine, ...(bounded && {offset:recordOffset}), cells });
     cells = [];
     recordStarted = false;
   };
@@ -184,6 +202,10 @@ export function parseBankCsv(text, options = {}) {
   };
 
   while (i < input.length) {
+    if (bounded && (records.length > limits.maxRows || cells.length >= limits.maxColumns)) {
+      addError("csv_layout_limit","原件行数或列数超过读取限额",{line});
+      return {records:[],limits,errors,errorsTruncated};
+    }
     const ch = input[i];
     if (quoted) {
       if (ch === '"') {
@@ -199,7 +221,7 @@ export function parseBankCsv(text, options = {}) {
         i += 1;
         continue;
       }
-      if (ch === "\n") line += 1;
+      if (ch === "\n" || (bounded && ch === "\r" && input[i+1] !== "\n")) line += 1;
       field += ch;
       fieldStarted = true;
       checkFieldLength();
@@ -213,6 +235,7 @@ export function parseBankCsv(text, options = {}) {
         i += ch === "\r" && input[i + 1] === "\n" ? 2 : 1;
         line += 1;
         recordLine = line;
+        recordOffset = i;
         continue;
       }
       addError("csv_trailing_characters", "引号闭合后出现非法字符", { line });
@@ -239,6 +262,7 @@ export function parseBankCsv(text, options = {}) {
       i += ch === "\r" && input[i + 1] === "\n" ? 2 : 1;
       line += 1;
       recordLine = line;
+      recordOffset = i;
       continue;
     }
     field += ch;
@@ -254,10 +278,28 @@ export function parseBankCsv(text, options = {}) {
     pushRecord();
   }
 
-  if (!records.length) {
-    addError("csv_empty", "CSV 没有任何记录");
-    return { ok: false, headers: [], rows: [], skippedBlankRows: 0, errorsTruncated, errors };
+  if (bounded && (records.length > limits.maxRows + 1 || records.some(record => record.cells.length > limits.maxColumns))) {
+    addError("csv_layout_limit","原件行数或列数超过读取限额",{line});
+    return {records:[],limits,errors,errorsTruncated};
   }
+  if (!records.length) addError("csv_empty", "CSV 没有任何记录");
+  return {records,limits,errors,errorsTruncated};
+}
+
+// 带说明行的原件先提取物理记录，表头和数据的位置由读取计划及领域校验共同确定。
+export function readCsvRecords(text, options = {}) {
+  return tokenizeCsv(text,options,true);
+}
+
+export function parseBankCsv(text, options = {}) {
+  const parsed = tokenizeCsv(text,options,false);
+  const {records,limits,errors} = parsed;
+  let {errorsTruncated} = parsed;
+  if (!records.length) return {ok:false,headers:[],rows:[],skippedBlankRows:0,errorsTruncated,errors};
+  const addError = (code, message, extra = {}) => {
+    if (errors.length < limits.maxErrors) errors.push({code,message,...extra});
+    else errorsTruncated = true;
+  };
 
   const headers = records[0].cells.map((h) => String(h).trim());
   if (headers.length > limits.maxColumns) {

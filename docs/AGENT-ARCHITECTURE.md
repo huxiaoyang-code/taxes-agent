@@ -10,6 +10,29 @@
 
 显式选择内置后端并绑定账套后，宿主用已核实的 SQLite 连接维护科目、期初、资产、辅助核算、凭证和期末状态。写入沿用原业务的操作号、事务和审计，工作台下次查账即可读到结果。工作台签发的银行 `draftRef` 继续由签发进程验证和消费。银行 CLI 可独立导入本机资料，两端按流水编号核对已入库的结果。[宿主写入](../06-workbench/server/finance-builtin-writes.mjs) · [银行草稿](../06-workbench/server/bank-local-drafts.mjs)
 
+### 从原件定位业务字段
+
+宿主可以在 `06-workbench` 运行 `node server/source-read.mjs --kind bank --source "一月流水.xlsx"`。回执给出原件摘要、表序号、物理行列、能辨认的字段类型与合并范围。账号、金额、摘要和表名留在本机。回执里的 `text` 表示原文含义尚待核实。可用 `--offset`、`--limit` 继续查看同一份布局。[读取入口](../06-workbench/server/source-read.mjs)
+
+Agent 依据这些位置提出 JSON 计划。比如原件第 1 张表第 4 行依次印有日期、收入、支出和流水号，计划可写为以下结构，摘要取自刚才的回执。
+
+```json
+{"kind":"bank","sourceSha256":"<原件的64位摘要>","table":1,"headerRow":4,"columns":{"date":1,"debit":2,"credit":3,"refId":4}}
+```
+
+用同一条命令加 `--plan 位置.json` 可先检查计划。业务入口会重新取原值，检查原件摘要、字段归属与业务关系。更换文件后须核对新原件的布局及摘要。无法区分的本方和对方、借和贷、净额和税额须回看原件；坐标本身不能证明归属。银行的 `readerIssues` 和各领域的业务复核结果仍须处理。[字段校验](../06-workbench/server/source-read-plan.mjs)
+
+| 资料 | 已接入的原件 | 计划如何进入实际业务 |
+| --- | --- | --- |
+| 银行结单 | XLS、XLSX、CSV、PDF、PNG、JPEG | 预览和本机确认导入使用相同的 `--statement 原件 --read-plan 位置.json`。程序按登记的本方账号、币种和金额单位核验，实际提交仍需操作者确认。 |
+| 发票 | CSV、XLSX 票头及交付复核使用的票面明细 | 离线资料的发票使用 `mapping.readPlan`。期末交付将计划放在原件旁的 `原文件名.read-plan.json`，票头用 `invoice`，明细用 `invoice-lines`。 |
+| 旧账 | CSV、XLSX 的账套资料、科目、期初、凭证 | 在读取命令上加 `--plan 位置.json --pin`，再把 `原件路径.read-plan.<planSha256>.json` 交给原导入工具的对应 `paths` 字段。预检与正式提交会核对原件与计划两份摘要。 |
+| 增值税申报表 | 一般纳税人原始 CSV 和可定位表头的文本 PDF | 将 `vat` 计划放在同目录的 `原文件名.read-plan.json`。期末复核实读纳税人、期间、栏次和一般项目本月数，返工、重新提交与归档走原交付入口。 |
+
+银行资料另有一个用于离线账前预检的入口。它接收带“金额、方向”两列的 CSV 或 XLSX，用 `--kind bank-material` 形成位置计划，再传入资料配置的 `mapping.readPlan`。预检回执保留来源行、金额与收付方向。需要核对结单实际本方号码或办理导入时走上表的银行结单入口。
+
+该设计借鉴了 Anthropic 在表单处理中先生成中间结构、再用程序对照原件检查的做法。账套归属、金额、入账与审批由本项目的本机程序核验。[Anthropic 表单处理示例](https://github.com/anthropics/skills/blob/main/skills/pdf/FORMS.md)
+
 ### 银行流水原件
 
 会计在本机选定已登记的银行账户和期间。Excel 通过工作表及行号定位，PDF 和照片通过页、行及坐标定位。程序先预览新增、已存在、疑似重复和无法辨认的项目。金额或方向无法确定时整批待核。导入时终端展示同一份预览，操作者输入 `IMPORT` 后由现有银行事务落库。批次保留原件的 SHA-256 和各行位置，工作台随后可查询同一账套的流水。[原件读取](../06-workbench/server/bank-statement-source.mjs) · [账库核对](../06-workbench/server/bank-statement-book.mjs)

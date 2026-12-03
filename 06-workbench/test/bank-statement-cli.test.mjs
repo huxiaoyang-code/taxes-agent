@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { spawnSync } from 'node:child_process';
-import { cpSync, mkdtempSync, rmSync } from 'node:fs';
+import { cpSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -362,13 +362,14 @@ test('同一合成流水的 Excel、PDF 和照片经真实入口预览、确认�
       assert.ok(result.errors.some(issue => issue.code === 'statement_currency_or_unit_unsupported' && issue.location.page === 1),file);
     }
     assert.deepEqual(snapshot(dbPath),baseline);
-    const tty = (file, answer, status = 0) => {
+    const tty = (file, answer, status = 0, extra = []) => {
       const responses = [['输入完整本方账号','001145671234'],['输入人民币元','人民币元'],['输入 IMPORT',answer]];
-      const result = run(python, [join(helpers,'bank-statement-terminal.py'),JSON.stringify(responses),process.execPath,cli,'import',...input(file)]);
+      const result = run(python, [join(helpers,'bank-statement-terminal.py'),JSON.stringify(responses),process.execPath,cli,'import',...input(file),...extra]);
       assert.equal(result.status,status,result.stdout + result.stderr);
       assert.match(result.stdout,/93\.27/);
       assert.doesNotMatch(result.stdout,/001145671234/);
     };
+    const planFor = new Map();
     for (const file of files) {
       const result = json(['import-preview',...input(file)],3);
       assert.deepEqual(result.rows.map(r => [r.date,r.direction,r.amountCents]),expected,file);
@@ -378,6 +379,20 @@ test('同一合成流水的 Excel、PDF 和照片经真实入口预览、确认�
       assert.equal(result.errors.length,0);
       assert.equal(result.statementSha256.length,64);
       assert.ok(result.rows.every(r => /\.xlsx?$/.test(file) ? r.location.sheet === '银行流水' && r.location.row >= 2 : r.location.page === 1 && r.location.line > 0),file);
+      const structure = run(process.execPath,[join(workbench,'server','source-read.mjs'),'--kind','bank','--source',join(root,file)]);
+      assert.equal(structure.status,0,structure.stderr);
+      assert.doesNotMatch(structure.stdout,/93\.27|57\.31|A1001/);
+      const layout = JSON.parse(structure.stdout);
+      const header = layout.rows.find(row => row.cells.some(cell => cell.type === 'date'));
+      assert.ok(header,file);
+      const columns = Object.fromEntries(header.cells.map(cell => [cell.type,cell.column]));
+      const plan = {kind:'bank',sourceSha256:layout.sourceSha256,table:header.table,headerRow:header.row,columns};
+      const path = join(root,file+'.plan.json');
+      writeFileSync(path,JSON.stringify(plan));
+      planFor.set(file,['--read-plan',path]);
+      const planned = json(['import-preview',...input(file),...planFor.get(file)],3);
+      assert.deepEqual(planned.rows,result.rows,file);
+      assert.deepEqual(planned.requiredChecks,result.requiredChecks,file);
     }
     assert.deepEqual(snapshot(dbPath),baseline);
     const piped = json(['import',...input(files[0])],3,{input:'IMPORT\n'});
@@ -385,7 +400,7 @@ test('同一合成流水的 Excel、PDF 和照片经真实入口预览、确认�
     tty(files[0],'NO',3);
     assert.deepEqual(snapshot(dbPath),baseline);
     for (const file of files) {
-      tty(file,'IMPORT');
+      tty(file,'IMPORT',0,planFor.get(file));
       assert.deepEqual(snapshot(dbPath).rows,expected,file);
       const result = json(['import-preview',...input(file)],3);
       assert.deepEqual(result.requiredChecks,['bankAccount','yuanUnit'],file);
@@ -403,6 +418,22 @@ test('同一合成流水的 Excel、PDF 和照片经真实入口预览、确认�
       assert.equal(batch.result.statement.operatorChecks.yuanUnit,'CNY');
       assert.doesNotMatch(JSON.stringify(batch.result.statement),/001145671234/u);
     }
+    writeFileSync(join(root,'normal.csv'),'本方账号,001145671234\r\n金额单位,人民币元\r\n日期,收入,支出,流水号\r\n2026-01-08,93.27,,A1001\r\n2026-01-09,,57.31,A1002');
+    const csvLayout = run(process.execPath,[join(workbench,'server','source-read.mjs'),'--kind','bank','--source',join(root,'normal.csv')]);
+    assert.equal(csvLayout.status,0,csvLayout.stderr);
+    const csvPlan = join(root,'csv-plan.json');
+    writeFileSync(csvPlan,JSON.stringify({kind:'bank',sourceSha256:JSON.parse(csvLayout.stdout).sourceSha256,table:1,headerRow:3,
+      columns:{date:1,debit:2,credit:3,refId:4}}));
+    const csv = json(['import-preview',...input('normal.csv'),'--read-plan',csvPlan]);
+    assert.deepEqual(csv.rows.map(row=>[row.location.row,row.amountCents,row.status]),[[4,9327,'duplicate'],[5,5731,'duplicate']]);
+    assert.equal(csv.requiredChecks,undefined);
+    const csvImport = run(python,[join(helpers,'bank-statement-terminal.py'),'IMPORT',
+      process.execPath,cli,'import',...input('normal.csv'),'--read-plan',csvPlan]);
+    assert.equal(csvImport.status,0,csvImport.stdout+csvImport.stderr);
+    assert.doesNotMatch(csvImport.stdout,/输入完整本方账号|输入人民币元/);
+    const csvBatch = json(['batches',...args]).batches.find(batch=>batch.result.statement.format === 'csv');
+    assert.equal(csvBatch.reusedRows,2);
+    assert.deepEqual(snapshot(dbPath).rows,expected);
     const imageSource = stored.find(b=>b.result.statement.format === 'png').result.statement;
     assert.equal(imageSource.locations[0].page,1);
     assert.ok(imageSource.locations[0].bbox);
@@ -455,7 +486,11 @@ test('同一合成流水的 Excel、PDF 和照片经真实入口预览、确认�
     cpSync(join(workbench,'node_modules'),join(installed.workbenchDir,'node_modules'),{recursive:true});
     const coldCli = join(installed.workbenchDir,'scripts','bank-reconcile.mjs');
     for (const file of ['statement.xls','statement-scan.pdf','statement.png']) {
-      const output = run(process.execPath,[coldCli,'import-preview',...input(file)],{cwd:installed.workbenchDir});
+      const inspect = run(process.execPath,[join(installed.workbenchDir,'server','source-read.mjs'),'--kind','bank',
+        '--source',join(root,file),'--plan',planFor.get(file)[1]],{cwd:installed.workbenchDir});
+      assert.equal(inspect.status,0,inspect.stderr);
+      assert.equal(JSON.parse(inspect.stdout).planValidated,true);
+      const output = run(process.execPath,[coldCli,'import-preview',...input(file),...planFor.get(file)],{cwd:installed.workbenchDir});
       assert.equal(output.status,3,output.stdout + output.stderr);
       const coldReview = JSON.parse(output.stdout);
       assert.deepEqual(coldReview.requiredChecks,['bankAccount','yuanUnit']);

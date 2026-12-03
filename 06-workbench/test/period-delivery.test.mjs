@@ -182,5 +182,49 @@ test('正常 Direct 制单人提交 15B、复核人按同版签出；原表错�
       assert.equal(createHash('sha256').update(artifact).digest('hex'),output.sha256);
       assert.deepEqual(artifact,readFileSync(join(workspace,output.path)));
     }
+
+    // 同一业务入口接收原件旁的位置计划。制单、独立复核和历史取证均以捕获的实际字节为准。
+    const sidecar=original+'.read-plan.json';
+    const mapped=['报表项目说明,申报序号,一般项目本年累计,所属月份,报表填写单位,一般项目本月数',
+      ...fields.map(([line,label,amount])=>[label,line,300+line,period,name,amount].join(','))].join('\n');
+    const hash=bytes=>createHash('sha256').update(bytes).digest('hex');
+    const planFor=body=>({kind:'vat',sourceSha256:hash(body),table:1,headerRow:1,
+      columns:{item:1,line:2,generalYtd:3,period:4,taxpayerName:5,generalCurrent:6}});
+    writeFileSync(original,mapped);
+    writeFileSync(sidecar,JSON.stringify(planFor(mapped)));
+    const planned=await review(maker,{since:signed.version});
+    assert.equal(planned.status,'awaiting_independent_review');
+    assert.notEqual(planned.version,signed.version);
+    const changed=mapped.replace('本期应纳,24,324,'+period+','+name+',5','本期应纳,24,324,'+period+','+name+',6')
+      .replace('期末未缴,32,332,'+period+','+name+',8','期末未缴,32,332,'+period+','+name+',9');
+    writeFileSync(original,changed);
+    const drift=await verifier.call('finance_period_review',{delivery:{reviewVersion:planned.version}});
+    assert.equal(drift.data.error,'finance_delivery_submission_changed');
+    const stale=await review(maker,{since:planned.version});
+    assert.equal(stale.status,'blocked');
+    const staleDetail=await review(verifier,{version:stale.version,issue:'source_read_plan_source_changed'});
+    assert.equal(staleDetail.count,1);
+    writeFileSync(sidecar,JSON.stringify(planFor(changed)));
+    const mismatched=await review(maker,{since:stale.version});
+    const gaps=await review(verifier,{version:mismatched.version,issue:'vat_ledger_reconciliation'});
+    assert.deepEqual(gaps.evidence.map(r=>[r.location,r.actual,r.expected,r.differenceMinor]),
+      [['本期应纳 / 第24栏','500','600','-100'],['期末未缴 / 第32栏','800','900','-100']]);
+
+    writeFileSync(original,mapped);
+    writeFileSync(sidecar,JSON.stringify(planFor(mapped),null,2));
+    const restored=await review(maker,{since:mismatched.version});
+    assert.notEqual(restored.version,planned.version);
+    assert.equal(restored.status,'awaiting_independent_review');
+    const signedPlan=await review(verifier,restored.handoff.delivery);
+    assert.equal(signedPlan.status,'ready_for_accountant');
+    const evidence=await review(verifier,{version:signedPlan.version,evidence:true});
+    const directory=join(workspace,evidence.evidenceDirectory);
+    const snapshot=JSON.parse(readFileSync(join(directory,'manifest.json'),'utf8'));
+    for (const suffix of ['','.read-plan.json']) {
+      const path='sources/增值税申报原表.csv'+suffix;
+      const bytes=readFileSync(original+suffix);
+      assert.equal(snapshot.sources.find(f=>f.path===path).sha256,hash(bytes));
+      assert.deepEqual(readFileSync(join(directory,path)),bytes);
+    }
   }finally{await Promise.all([verifier?.close(),maker.close()]);}
 });

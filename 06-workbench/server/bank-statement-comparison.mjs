@@ -7,7 +7,7 @@ import { statementBatchRows } from './bank-statement-replay.mjs';
 import { bankError, findBatchByFile, findTransactionByRefId, getBatch, getTransaction } from './bank-storage.mjs';
 
 const digestPattern = /^[a-f0-9]{64}$/;
-const excelFormats = new Set(['xls', 'xlsx']);
+const tabularFormats = new Set(['xls', 'xlsx', 'csv']);
 const visualFormats = new Set(['pdf', 'png', 'jpg', 'jpeg']);
 const finalStates = new Set(['completed', 'pending_review']);
 const positiveIndex = value => Number.isSafeInteger(value) && value > 0;
@@ -73,7 +73,7 @@ function rowKey(location) {
 
 function originOf(statement) {
   const {format, sha256, locations, accountNumbers, unitLocation} = statement ?? {};
-  const excel = excelFormats.has(format);
+  const excel = tabularFormats.has(format);
   if (!(excel || visualFormats.has(format)) || !digestPattern.test(sha256) ||
       !Array.isArray(locations) || locations.length > BANK_CSV_LIMITS.maxRows) {
     throw bankError('bank_statement_origin_invalid', '请使用本机读取的受支持银行原件和逐行定位');

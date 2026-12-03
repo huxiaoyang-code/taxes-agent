@@ -133,6 +133,14 @@ function consumePrintRanges(wb) {
   wb.children=wb.children.filter(child=>child!==names);
 }
 
+function numericCellFormats(types, formatCodes) {
+  const cellFormats = {};
+  for (const [index, style] of types.entries()) if (style?.type === 'n' && style.format !== '0') {
+    cellFormats[index] = formatCodes.get(style.format) ?? Number(style.format);
+  }
+  return cellFormats;
+}
+
 function worksheetRows(selected, rels, entries, formats, strings, delivery, formatCodes) {
   const sheetRel = rels.get(selected.attrs[`{${DOCREL}}id`]); check(sheetRel?.type === DOCREL + '/worksheet');
   const sheet = xml(entries.get(sheetRel.path));
@@ -164,10 +172,7 @@ function worksheetRows(selected, rels, entries, formats, strings, delivery, form
       cells[pos.column - 1] = value; types[pos.column - 1] = { type, format: formats[Number(style)] };
     }
     if (delivery) {
-      const cellFormats={};
-      for(const [index,style] of types.entries()) if(style?.type==='n' && style.format!=='0') {
-        cellFormats[index]=formatCodes.get(style.format) ?? Number(style.format);
-      }
+      const cellFormats = numericCellFormats(types, formatCodes);
       records.push({number:rowNumber,cells:Array.from(cells,value=>value==='' || value===undefined ? null : value),formulas,cellFormats});
     }
     else records.push({rowNumber, cells: Array.from(cells, value => value ?? ''), types});
@@ -250,6 +255,24 @@ function readMappedXlsx(bytes, mapping, numericKeys, strictNumericLexical = fals
         rows: worksheetRows(sheet, rels, entries, formats, strings, true, formatCodes).sort((a,b) => a.number - b.number),
       }));
     }
+    if (structureOnly?.kind === 'invoice-tables') {
+      check(sheets.length > 0, 'xlsx_sheet_missing');
+      return sheets.map(sheet => {
+        try {
+          check(!sheet.attrs.state || sheet.attrs.state === 'visible');
+          const records = worksheetRows(sheet, rels, entries, formats, strings, false);
+          const rows = records.sort((a, b) => a.rowNumber - b.rowNumber)
+            .map(({rowNumber, cells, types}) => ({location: {row: rowNumber}, cells,
+              ...(structureOnly.typed && {types, cellFormats: numericCellFormats(types, formatCodes)})}));
+          const date1904 = ['1','true'].includes(one(wb,'workbookPr',false)?.attrs.date1904);
+          return {sheet: sheet.attrs.name, rows, ...(structureOnly.typed && {date1904})};
+        } catch (error) {
+          // 保留原工作表序号。某张表无法取数时，其他可读的原表仍可办理。
+          if (!error.code?.startsWith('xlsx_')) throw error;
+          return {rows: [], issue: error.code};
+        }
+      });
+    }
     const matches = structureOnly && !mapping.sheet ? sheets.filter((s,i) => i === mapping.sheetIndex) : sheets.filter(s => s.attrs.name === mapping.sheet); check(matches.length === 1, 'xlsx_sheet_missing');
     const selected = matches[0]; check(!selected.attrs.state || selected.attrs.state === 'visible', 'xlsx_structure_unsupported');
     const records = worksheetRows(selected, rels, entries, formats, strings, false);
@@ -285,6 +308,7 @@ function readMappedXlsx(bytes, mapping, numericKeys, strictNumericLexical = fals
 
 // 数值许可由固定适配器决定，不能由调用者可控制的映射决定。
 export const readInvoiceXlsx = (bytes, mapping) => readMappedXlsx(bytes, mapping, ['net', 'tax', 'gross']);
+export const readInvoiceXlsxTables = (bytes, {typed = false} = {}) => readMappedXlsx(bytes, {}, [], false, {kind: 'invoice-tables', typed});
 export const readBankXlsx = (bytes, mapping) => readMappedXlsx(bytes, mapping, ['amount', 'balance'], true);
 export const readXlsxStructure = (bytes, {sheetIndex=0,sheet}={}) => {
   check(Number.isSafeInteger(sheetIndex) && sheetIndex>=0 && sheetIndex<8,'xlsx_limit');
