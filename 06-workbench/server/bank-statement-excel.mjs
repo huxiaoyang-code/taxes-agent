@@ -103,8 +103,27 @@ function printCells(value, sheet) {
     .filter(cell => cell && !/^(?:〔页码〕|〔总页数〕)(?:\s*\/\s*〔总页数〕)?$/u.test(cell)));
 }
 
+// 两种 Excel 读取器使用同一真实矩形边界。只标注主格，不展开空行，也不复制账号、币种或金额。
+function mergedBoundaries(ranges) {
+  const byRow = new Map(), occupiedUntil = new Uint32Array(256);
+  for (const [top,bottom,left,right] of ranges.sort((a,b) => a[0] - b[0])) {
+    if (top > 10000 || left >= occupiedUntil.length) continue;
+    if (top < 1 || top > bottom || left < 0 || left > right) reject('statement_excel_unreadable','工作表合并范围无效。');
+    for (let col = left; col <= right && col < occupiedUntil.length; col++) {
+      if (occupiedUntil[col] >= top) reject('statement_excel_unreadable','工作表合并范围重叠。');
+      occupiedUntil[col] = bottom;
+    }
+    const bounds = byRow.get(top) ?? {};
+    if (right > left) (bounds.mergedColumnEnds ??= {})[left] = right;
+    if (bottom > top) (bounds.mergedRowEnds ??= {})[left] = bottom;
+    byRow.set(top,bounds);
+  }
+  return byRow;
+}
+
 function tableFor(sheet, issues) {
   const rows = [];
+  const boundaries = mergedBoundaries(sheet.mergedRanges);
   for (const row of sheet.rows) {
     const location = { sheet: sheet.name, row: row.number };
     const cells = row.cells.map(value => value ?? '');
@@ -126,7 +145,7 @@ function tableFor(sheet, issues) {
       }
     }
     if (cells.some(value => value !== '') || row.invalidCells.length) {
-      rows.push({ cells, numericColumns: row.numericColumns, ...(row.mergedColumnEnds && {mergedColumnEnds:row.mergedColumnEnds}),
+      rows.push({ cells, numericColumns: row.numericColumns, ...boundaries.get(row.number),
         ...(nonMoneyColumns.length ? { nonMoneyColumns } : {}),
         ...(yuanColumns.length ? {yuanColumns} : {}), location });
     }

@@ -57,12 +57,13 @@ export function statementUnitContextText(value) {
 
 const localLabel = /^(?:(?:本|全|整|该|此)(?:对账单|结单|账单|报表|表|单|期|次|方|户|币|账户)|我方|账户|发生额|数值|数据|金额|余额|货币|入账|记账|交易|计价|结算|原币|本币|报表|收支|借方|贷方|收入|支出|记数|计数|计量|列示|列报|统计|显示|的)*(?:单位|口径|币种(?:代码)?|币别|货币(?:代码)?|(?:隐含|隐式|定点)(?:小数位(?:数)?|精度|尺度|比例|缩放(?:因子)?))$/u;
 const englishLabel = /^(?:(?:our|this|the|account|statement|reported|reporting|original|settlement|transaction|amount|balance|monetary|measurement|debit|credit|numeric)\s+)*(?:units?(?:\s+of\s+(?:account|measure(?:ment)?))?|currency(?:\s+code)?|ccy|denomination|(?:implied|implicit|fixed[- ]point)\s+(?:scale|precision|decimal(?:\s+places?)?))$/iu;
+const conversionHeading = /^(?:(?:本方|我方|本表|本单|本期|整表|所列|表内|显示|列示|数值|金额|余额|发生额|计量|货币|计价|单位|的|及|和|与|、)*(?:换算|折算|转换|折合)(?:单位|关系|标准|规则|口径|方式|因子|系数|倍率|比例|比率|比值|说明|表)?|(?:(?:our|this|statement|display(?:ed)?|printed|report(?:ed|ing)?|amount|monetary|value|unit|denomination|scale)\s+)*(?:conversion|equivalence|scaling)(?:\s+(?:units?|factor|ratio|rate|basis|rule|legend))?)$/iu;
 
 export function isStatementUnitLabel(value) {
   const text = statementDeclarationText(value).replace(/[:=]\s*$/u,'').trim();
   if (!text || text.length > 130 || localNote.test(text)) return false;
   const parts = text.split(/[()[\]]/u).map(v => v.trim()).filter(Boolean);
-  return parts.length > 0 && parts.every(part => localLabel.test(part) || englishLabel.test(part));
+  return parts.length > 0 && parts.every(part => localLabel.test(part) || englishLabel.test(part) || conversionHeading.test(part));
 }
 
 // 标题中的币种可以在账户类型的任一侧。去掉结单、账户产品、日期和版式后，剩余的计价词必须都能解释。
@@ -70,7 +71,7 @@ const titleAnchor = /对账单|结单|银行账单|(?:交易|账户|银行|资�
 const titleNouns = /(?:对账单|结单|银行账单|明细(?:表|单)?|流水(?:表|单)?|清单|记录|报表|(?:活期|定期|通知|协定|基本|一般|专用|临时|资金|现金|结算|储蓄|往来|存款|贷款|结存|企业|对公|个人|普通|综合|标准|账户|开户|本期|交易|管理|银行|电子(?:回单|版)?|纸质版|打印版|原件|正本|副本|续页|含摘要|样本|样例|月份|月度|季度|年度)(?:账户)?|(?:计价|计量|货币|金额|本方|我方)?(?:单位|币种|币别|货币)(?:代码)?)/gu;
 const englishTitleNouns = /\b(?:bank|account|statement|of|the|transaction|details?|history|activity|balances?|demand|current|checking|savings?|deposit|term|business|corporate|personal|ordinary|monthly|quarterly|annual|electronic|copy|continued|original|currency(?:\s+code)?|denomination|units?)\b/giu;
 const periodOrPage = /(?:\d{4}(?:[-./年]\d{1,2}(?:[-./月]\d{1,2}日?|月)?|年)?|第[\d一二三四五六七八九十]+页|\bpage\s+\d+(?:\s+of\s+\d+)?\b)/giu;
-const threshold = /超过|超出|大于|低于|小于|不少于|限额|上限|\b(?:limit|threshold|in excess of)\b/iu;
+const threshold = /超过|超出|大于|低于|小于|不少于|限额|上限|\b(?:limits?|thresholds?|exceeds?|greater than|less than|in excess of)\b/iu;
 const titlePunctuation = /[\s()[\]{}【】〔〕“”"'：:=;；,，、|｜·—–\-/]+/u;
 const titlePresentation = /汇入|汇出|收款|付款|收付|入账|出账|进账|转账|来账|往账|本外币|封面|首页|附页|附录|目录|签章页|含?摘要|\b(?:cover|sheet|summary|contents|annex|appendix|incoming|outgoing|receipts?|payments?)\b/giu;
 const denominationSlot = /(?:活期|定期|通知|协定|储蓄|基本|一般|专用)(?:存款)?账户|存款账户|账户(?:对账单|结单)|(?:币种|币别|货币|计价|计量|单位)|[(【\[]|\b(?:demand|checking|current|savings?|deposit)\s+accounts?\b/iu;
@@ -119,19 +120,28 @@ export function statementUnitCells(cells) {
   let otherValue = false;
   for (const cell of cells) {
     const kept = [];
-    for (const part of statementDeclarationText(cell).split(/[;；|｜，,](?!\d{3}\b)/u)) {
-      let clause = part.trim().replace(noteStart,'');
+    const parts = statementDeclarationText(cell).split(/([;；|｜，,])(?!\d{3}\b)/u);
+    let otherClause = false;
+    for (let i=0; i<parts.length; i+=2) {
+      let clause = parts[i].trim().replace(noteStart,'');
       if (!clause) continue;
+      if (i && !/^[,，]$/u.test(parts[i-1])) otherClause = false;
       if (localNote.test(clause)) {
         const own = ownField.exec(clause);
         if (!own) {
-          otherValue = /(?:单位|币种|币别|货币|currenc(?:y|ies)|units?)\s*[:=]?$/iu.test(clause);
+          otherClause = true;
+          otherValue = /(?:单位|币种|币别|货币|currenc(?:y|ies)|units?)\s*[:=]?$/iu.test(clause) ||
+            conversionHeading.test(clause.replace(localNote,'').trim());
           continue;
         }
         clause = clause.slice(own.index);
       }
+      if (ownField.test(clause)) { otherValue = false; otherClause = false; }
+      if (otherClause && (displayedTerm.test(clause) || conversionWords.test(clause))) continue;
+      otherClause = false;
       if (otherValue) {
         otherValue = false;
+        if (displayedTerm.test(clause) && conversionWords.test(clause)) continue;
         if (/^(?:[\p{Script=Han}]{1,8}|[A-Za-z]{1,12}(?:\s+[A-Za-z]{1,12}){0,2})$/u.test(clause) &&
             !/(?:单位|币种|余额|收支|收入|支出|账号|卡号|\b(?:amount|balance|currency|unit|account)\b)/iu.test(clause)) continue;
       }
@@ -153,6 +163,8 @@ function literalYuan(text) {
 
 // 显示精度只描述印在纸上的普通小数。隐含小数点或整数缩放则必须重新解释原值，不能按元入账。
 const displayPrecision = [
+  // 完整的显示声明表示原件已印出小数点。待补或有条件的说明仍须核实。
+  /^(?:(?:数值|金额|显示|打印)格式\s*[:=]\s*)?(?:(?:本表|本单|本期|本方|本页|所列|所有|全部|各项|各笔|交易|发生额|收支|金额|余额|数值|及|和|与|的|、|均|都|明确|完整|如实|实际|已|始终|原样)\s*)*(?:保留|显示|打印|列出|印出)(?:了)?小数点$/gu,
   /(?:(?:并且?|且|已)\s*)?(?:采用|使用|按|以|保留|显示(?:精度)?(?:至|为)?|精确(?:到|至)|四舍五入(?:到|至))\s*(?:小数点后)?\s*[\d零一二两三四五六七八九十]+位(?:小数)?\s*(?:格式|显示|列示|打印|保留)?/gu,
   /(?:小数点后)?[\d零一二两三四五六七八九十]+位小数(?:均|已|实际|明确|完整)*(?:显示|列示|打印|保留)|小数点(?:明确)?(?:显示|保留)|(?:明确|完整|如实)(?:列出|显示|打印)小数点/gu,
   /\b(?:and\s+)?(?:rounded|expressed|displayed|shown|printed|formatted|reported|retained)\s+(?:to|with)\s+(?:\d+|one|two|three|four|five|six)\s+(?:(?:decimal|fractional)\s+(?:places?|digits?)|decimals?|d\.p\.)/giu,
@@ -170,13 +182,95 @@ const clearedPrecisionLabel = /^(?:(?:显示|打印|格式)?精度|小数位数|
 const amountLegend = /(?:金额|收支|发生额|余额|收入|支出|借方|贷方|\b(?:amounts?|balances?|debits?|credits?))\s*[([【]([^()\]】]+?)[)\]】]/giu;
 const explicitRatio = /(?:[=＝].*|(?:表列|显示|原始|原始数值|列示|printed|displayed|raw)\s*(?:数值|额|金额|value|amount)s?\s*)[*/÷×]\s*\d|(?:\d+\s*\/\s*\d+)\s*(?:元|yuan)|\bsmallest\s+(?:currency|monetary)\s+unit\b/iu;
 
+// 先判断原件是否在定义“一个显示单位值多少钱”。只有两侧明确、数量完全相同的人民币元等式能证明原值。
+const displayedTerm = /(?:(?:表内|表列|列示|所列|原始|打印|显示|记录|计量)(?:的)?(?:数值|金额|单位|刻度|数|值)|(?:每(?:一|个)?|[\d一二两十百千]+)\s*(?:个)?(?:表内|结单|打印|显示|计量)?(?:单位|格|点|档|刻度)|\b(?:each|per|one|a|an|[\d.]+)\s+(?:(?:displayed|printed|reported|raw|table|statement|accounting|counting)\s+)*(?:units?|ticks?|steps?|cells?|counts?|points?)\b|\b(?:displayed|printed|raw)\s+(?:values?|amounts?|units?)\b)/iu;
+const conversionWords = /[=≡≈↔⇔÷×]|相当|相等|等[于值价同]|换算|折算|折合|对应|代表|抵作|记作|折为|合为|\b(?:equals?|equivale\w*|conver\w*|represents?|corresponds?|stands?\s+for|worth|counts?\s+as|per)\b/iu;
+const exactLink = /(?:相当于|等同于|等价于|等于|对应(?:于)?|代表|折合(?:为)?|换算为|记作|折为|抵作|为|是|≡|=|\b(?:(?:is|are)\s+(?:equal|equivalent)\s+to|equals?|equates?\s+to|corresponds?\s+to|represents?|stands?\s+for|(?:is|are)\s+worth|is|are)\b)/iu;
+const currencyTerm = /[元圆角厘毫]|\d\s*分(?:[^\p{Script=Han}]|$)|人民币|\p{Sc}|\b(?:yuan|renminbi|CNY|RMB|fen|jiao|cents?|dollars?|euros?|pounds?)\b/iu;
+const quantity = /[\d零一二两三四五六七八九十百千万亿]|每|\b(?:each|a|an|one|two|ten|hundred|thousand)\b/iu;
+const conversionIntro = /^(?:(?:本方|我方|本表|本单|本期|表中|所列|其中|实际|全部|所有|金额|数值|余额|发生额|收支|计量|单位|说明|注|交易|和|及|与|的|、)|\s|\b(?:all|our|this|statement|reported|amounts?|balances?|and|values?|figures?|notes?)\b)+$/iu;
+
+function countKey(value) {
+  if (/^(?:每|一|each|one|a|an)$/iu.test(value)) return '1';
+  const [integer, fraction=''] = value.split('.');
+  const whole = integer.replace(/^0+(?=\d)/u,'');
+  const rest = fraction.replace(/0+$/u,'');
+  return rest ? whole + '.' + rest : whole;
+}
+
+function printedCount(text) {
+  text = text.replace(/^(?:本方|我方|本表|本单|本期)(?:所列)?(?:的)?\s*|^(?:on (?:this|our) statement[,:]?\s*|our\s+)/iu,'');
+  const zh = /^(每(?:一|1)?|一|\d+(?:\.\d+)?)\s*(?:个|份)?(?:表内|结单|列示|所列|原始|显示|打印|计量|记账)*(?:单位|格|点|档|刻度)$/u.exec(text);
+  if (zh) return countKey(zh[1].startsWith('每') ? '每' : zh[1]);
+  const en = /^(each|one|a|an|\d+(?:\.\d+)?)\s+(?:(?:displayed|printed|reported|raw|table|statement|accounting|counting)\s+)*(?:units?|ticks?|steps?|cells?|counts?|points?)$/iu.exec(text);
+  return en ? countKey(en[1]) : undefined;
+}
+
+function yuanCount(text) {
+  const suffix = /^(?:(?:人民币|CNY|RMB)\s*)?(一|\d+(?:\.\d+)?|a|one)\s*(?:人民币[元圆]|[元圆]|(?:Chinese\s+)?yuan|renminbi(?:\s+yuan)?|CNY|RMB)$/iu.exec(text);
+  if (suffix) return countKey(suffix[1]);
+  const prefix = /^(?:人民币|CNY|RMB)\s*(一|\d+(?:\.\d+)?|one)$/iu.exec(text);
+  return prefix ? countKey(prefix[1]) : undefined;
+}
+
+export function statementConversionUnit(value) {
+  const scoped = statementUnitContextText(statementUnitCells([value])[0]);
+  let labelled = false;
+  const operands = [];
+  const parts = scoped.split(/[。；;！!\n,:，：|]/u).map(part => part.trim().replace(/[.]$/u,'').trim()).filter(Boolean);
+  for (const [i,text] of parts.entries()) {
+    if (conversionHeading.test(text)) {
+      // 右侧必须有本标签的值。上一字段的“人民币”和紧随其后的另一个字段都不能冒充换算依据。
+      if (!parts[i+1] || isStatementUnitLabel(parts[i+1])) return 'unsupported';
+      labelled = true;
+    }
+    else if (!conversionIntro.test(text)) operands.push(text);
+  }
+  const text = operands.join(' ');
+  if (labelled && literalYuan(text) && /[元圆]|\byuan\b/iu.test(text)) return 'CNY';
+  const displayed = displayedTerm.test(text);
+  if (!labelled && ((nonAmountSubject.test(text) && !moneyField.test(text)) ||
+      (threshold.test(text) && !displayed))) return undefined;
+  const match = exactLink.exec(text);
+  const left = match && text.slice(0,match.index).trim(), right = match && text.slice(match.index + match[0].length).trim();
+  const rate = /^(.+?)\s*(?:\bper\b|\/)\s*(.+)$/iu.exec(text);
+  const denominator = rate?.[2].trim();
+  const rateCount = denominator && (printedCount(denominator) ?? printedCount('一' + denominator) ?? printedCount('one ' + denominator));
+  const writtenPrecision = representation.test(text) && !currencyTerm.test(text) && !conversionWords.test(text);
+  const stated = displayed && !writtenPrecision && (currencyTerm.test(text) && quantity.test(text) || match || conversionWords.test(text)) ||
+    match && conversionWords.test(match[0]) && currencyTerm.test(text) && quantity.test(left) && quantity.test(right) ||
+    rateCount && currencyTerm.test(rate[1]);
+  if (!labelled && !stated) return undefined;
+  if (rateCount && rateCount !== '0' && rateCount === yuanCount(rate[1].trim())) return 'CNY';
+  if (match) {
+    const leftCount = printedCount(left);
+    const [printed, money] = leftCount !== undefined ? [leftCount, yuanCount(right)] : [printedCount(right), yuanCount(left)];
+    if (printed && printed !== '0' && printed === money) return 'CNY';
+  }
+  return 'unsupported';
+}
+
 // 自由文本只在明确说明数值口径时进入本判断；如「单笔超过十万元须提供附单」是业务条件。
 export function statementScaleNote(value) {
   let declared;
   const parts = statementUnitContextText(statementUnitCells([value])[0]).split(/[。；;！!\n]|[，,](?!\d{3}\b)/u);
-  for (const part of parts) {
+  const conversions = parts.map(statementConversionUnit);
+  // 句读可以隔开主语、等号和两侧数量。若单段未能组成完整等式，再核对整条原文。
+  if (!parts.some((part,i) => conversions[i] && !conversionHeading.test(part.trim()))) {
+    const complete = statementConversionUnit(value);
+    if (complete === 'unsupported') return complete;
+    if (complete === 'CNY') declared = complete;
+  }
+  for (const [i,part] of parts.entries()) {
     let note = part.trim().replace(noteStart,'').replace(/[.。]\s*$/u,'').trim();
     if (!note || balanceDate.test(note)) continue;
+    if (conversionHeading.test(note)) {
+      const next = parts[i+1]?.trim();
+      if (!next || statementConversionUnit(note + ': ' + next) !== 'CNY') return 'unsupported';
+      continue;
+    }
+    if (conversions[i] === 'unsupported') return 'unsupported';
+    if (conversions[i] === 'CNY') { declared = 'CNY'; continue; }
     const amountScope = !nonAmountSubject.test(note) || moneyField.test(note);
     const compareOnly = threshold.test(note) && !encodingOperation.test(note);
     note = note.replace(explicitPoint,' ');

@@ -195,18 +195,27 @@ function tableTitle(text) {
 const sectionPrefixes = {own:'本方', other:'对方', unclear:'归属未明'};
 function scopeRows(rows, isHeader) {
   let previous, groups = [], groupsAt = -2, below = [], transactionRoles;
+  const vertical = new Map();
   return reverseAccountFields(rows.map((row, index) => {
     const adjacent = adjacentRows(previous, row.location);
     if (!adjacent) {
-      groups = [];
       below = [];
-      if (!previous || previous.sheet !== row.location.sheet || previous.page !== row.location.page || row.location.section) transactionRoles = undefined;
+      // Excel 在资料组中可以留空行。单元格相邻关系停止，组仍由实际标题、资料组、交易表头或分页终止。
+      const sameTable = previous && previous.sheet === row.location.sheet && previous.page === row.location.page &&
+        !previous.section && !row.location.section;
+      if (!sameTable || row.location.row === undefined) {
+        groups = [];
+        vertical.clear();
+      }
+      if (!sameTable) transactionRoles = undefined;
     }
     previous = row.location;
     const texts = row.cells.map(accountText), filled = texts.filter(Boolean);
     const sections = texts.map(sectionRole);
     const sectionRow = filled.length && texts.every((text,i) => !text || sections[i]);
     const header = !sectionRow && isHeader(row.cells, row, index);
+    for (const [at,group] of vertical) if (group.lastRow < row.location.row) vertical.delete(at);
+    if (header) vertical.clear();
     // 摘要可能恰好为“付款人”或“对手方”。交易值不得改变同一行其他列从表头取得的角色。
     if (transactionRoles && !header && filled.some(text => /^(?:\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}|\d{8}$)/u.test(text))) {
       below = [];
@@ -216,9 +225,15 @@ function scopeRows(rows, isHeader) {
     const documentRow = filled.length <= 2 && filled.some(tableTitle);
     const newOwner = !header && fieldSubjects.some((subject,i) => subject.role === 'own' &&
       (statementOwner.test(texts[i]) || statementWide.test(texts[i]) || ownRole.test(texts[i])));
+    if (documentRow) vertical.clear();
+    if (!header) for (const [column,lastRow] of Object.entries(row.mergedRowEnds ?? {})) {
+      const at = Number(column);
+      if (sections[at]) vertical.set(at,{role:sections[at],lastRow});
+    }
     if (sectionRow) {
-      groups = sections.flatMap((role,at) => role ? [{role,at,end:row.mergedColumnEnds?.[at]}] : []);
-      groupsAt = index;
+      const headings = sections.flatMap((role,at) => role && !row.mergedRowEnds?.[at] ? [{role,at,end:row.mergedColumnEnds?.[at]}] : []);
+      groups = headings.length ? headings : groups.filter(group => group.end !== undefined);
+      groupsAt = headings.length ? index : -2;
       below = [];
       transactionRoles = undefined;
     } else if (documentRow || newOwner && (groups.length <= 1 || filled.length === 1)) {
@@ -230,12 +245,16 @@ function scopeRows(rows, isHeader) {
     // A 栏单独的“对手资料”指随后一块资料；交易表头终止该块。紧贴表头的稀疏列或并列组才传给交易列。
     if (header && (!adjacent || index !== groupsAt+1 || groups.length === 1 && groups[0].at === 0 && groups[0].end === undefined)) groups = [];
     const roles = [], nextBelow = [];
+    const columnBoundaries = vertical.size && new Set(groups.flatMap(({at,end}) => end === undefined ? [at] : [at,end+1]));
     let across, nextValue, labels;
     for (const [i,text] of texts.entries()) {
+      // 纵向或矩形主格是旁边资料的行标题。只沿仍覆盖的行使用角色，遇下一资料组的真边界立即切换。
+      if (columnBoundaries && columnBoundaries.has(i)) across = undefined;
+      const rowSection = sections[i] ?? vertical.get(i)?.role;
+      if (rowSection) across = rowSection;
       if (!text) { nextValue = undefined; continue; }
       const direct = fieldSubjects[i];
-      if (sections[i]) across = sections[i];
-      else if (across && direct.role) across = direct.role;
+      if (!rowSection && across && direct.role) across = direct.role;
       const inherited = header ? groupAt(groups,i,false,text) :
         (across ?? nextValue ?? below[i] ?? groupAt(groups,i,true,text) ?? transactionRoles?.[i]);
       const role = direct.mixed ? undefined : (sections[i] ?? direct.role ?? inherited);

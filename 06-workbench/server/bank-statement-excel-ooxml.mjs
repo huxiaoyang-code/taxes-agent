@@ -2,8 +2,10 @@
 import { unzipSync } from 'fflate';
 import { SaxesParser } from 'saxes';
 
-const main = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main';
-const documentRels = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+const dialects = [
+  {main:'http://schemas.openxmlformats.org/spreadsheetml/2006/main', relationships:'http://schemas.openxmlformats.org/officeDocument/2006/relationships'},
+  {main:'http://purl.oclc.org/ooxml/spreadsheetml/main', relationships:'http://purl.oclc.org/ooxml/officeDocument/relationships'},
+];
 const packageRels = 'http://schemas.openxmlformats.org/package/2006/relationships';
 const contentTypes = 'http://schemas.openxmlformats.org/package/2006/content-types';
 
@@ -11,15 +13,20 @@ function requireXml(condition) {
   if (!condition) throw Object.assign(new Error('工作簿结构或单元格无法核实。'), { code: 'statement_excel_unreadable' });
 }
 
-function visit(bytes, namespace, { open, text, close }) {
+function visit(bytes, namespace, { open, text, close }, dialect) {
   requireXml(bytes);
   const parser = new SaxesParser({ xmlns: true });
   const path = [];
+  const other = dialect && dialects.find(family => family !== dialect);
   let count = 0;
   parser.on('doctype', () => requireXml(false));
   parser.on('error', () => requireXml(false));
   parser.on('opentag', node => {
     requireXml(++count <= 100000 && path.length < 32);
+    if (!path.length) requireXml(node.uri === namespace);
+    if (other) {
+      requireXml(node.uri !== other.main && !Object.values(node.attributes).some(attr => attr.uri === other.relationships));
+    }
     path.push(node.uri === namespace ? node.local : '');
     open?.(path, node);
   });
@@ -38,25 +45,46 @@ function partName(target) {
   return name;
 }
 
-function metadata(parts) {
+function metadata(parts, members) {
   const links = new Map();
+  const relationFamilies = new Set();
+  const relationTypes = new Set();
+  let dialect;
   let workbookLinks = 0;
   for (const name of Object.keys(parts).filter(name => name.endsWith('.rels'))) {
+    const ids = new Set();
     visit(parts[name], packageRels, { open(path, node) {
-      if (path.join('/') !== 'Relationships/Relationship') return;
+      requireXml(path[0] === 'Relationships' && (path.length === 1 || path.length === 2 && path[1] === 'Relationship'));
+      if (path.length === 1) return;
       const { Id, Type, Target, TargetMode } = node.attributes;
-      requireXml(!TargetMode || TargetMode.value === 'Internal');
-      if (name === '_rels/.rels' && Type?.value === documentRels + '/officeDocument') {
+      requireXml(Id?.value && Type?.value && Target?.value && !ids.has(Id.value) && (!TargetMode || TargetMode.value === 'Internal'));
+      ids.add(Id.value);
+      relationTypes.add(Type.value);
+      requireXml(!/externalLink|hyperlink|oleObject/iu.test(Type.value) &&
+        !/[\\:?#]/u.test(Target.value) && Target.value.replace(/^\//u,'').split('/').every(part => part && part !== '.' && part !== '..'));
+      const base = name === '_rels/.rels' ? '' : name.slice(0, name.lastIndexOf('/_rels/') + 1);
+      requireXml(members.has(Target.value.startsWith('/') ? Target.value.slice(1) : base + Target.value));
+      const family = dialects.find(candidate => Type.value.startsWith(candidate.relationships + '/'));
+      if (family) relationFamilies.add(family);
+      if (name === '_rels/.rels' && family && Type.value === family.relationships + '/officeDocument') {
         requireXml(Target?.value.replace(/^\//, '') === 'xl/workbook.xml');
+        dialect = family;
         workbookLinks++;
       }
       if (name === 'xl/_rels/workbook.xml.rels') {
-        requireXml(Id && Type && Target && !links.has(Id.value));
         links.set(Id.value, { type: Type.value, name: partName(Target.value) });
       }
     } });
   }
-  requireXml(workbookLinks === 1);
+  requireXml(workbookLinks === 1 && relationFamilies.size === 1);
+  const {main, relationships:documentRels} = dialect;
+  // Strict 的包层与常规 XLSX 相同，办公文档关系必须完整使用同一族，只接收本读取器核对过的部件。
+  if (dialect === dialects[1]) {
+    const accepted = new Set(['officeDocument','worksheet','styles','sharedStrings','theme','extendedProperties'].map(type => documentRels + '/' + type));
+    accepted.add(packageRels + '/metadata/core-properties');
+    accepted.add(packageRels + '/metadata/thumbnail');
+    requireXml([...relationTypes].every(type => accepted.has(type)));
+  }
   let plainWorkbook = false;
   visit(parts['[Content_Types].xml'], contentTypes, { open(path, { attributes }) {
     if (path.at(-1) === 'Override' && attributes.PartName?.value === '/xl/workbook.xml') {
@@ -76,20 +104,20 @@ function metadata(parts) {
     if (link.type === documentRels + '/worksheet') {
       sheets.push({ name, visible: (attributes.state?.value ?? 'visible') === 'visible', file: link.name });
     }
-  } });
+  } }, dialect);
   const related = type => {
     const matches = [...links.values()].filter(link => link.type === documentRels + '/' + type);
     requireXml(matches.length <= 1);
     return matches.length ? parts[matches[0].name] : null;
   };
-  return { sheets, date1904, strings: related('sharedStrings'), styles: related('styles') };
+  return { sheets, date1904, dialect, strings: related('sharedStrings'), styles: related('styles') };
 }
 
-function readStrings(bytes) {
+function readStrings(bytes, dialect) {
   const strings = [];
   if (!bytes) return strings;
   let value = '';
-  visit(bytes, main, {
+  visit(bytes, dialect.main, {
     text(path, chunk) {
       if (path.join('/') === 'sst/si/t' || path.join('/') === 'sst/si/r/t') value += chunk;
       requireXml(value.length <= 4096);
@@ -97,17 +125,17 @@ function readStrings(bytes) {
     close(path) {
       if (path.join('/') === 'sst/si') { strings.push(value); value = ''; }
     },
-  });
+  }, dialect);
   return strings;
 }
 
-function readFormats(bytes) {
+function readFormats(bytes, dialect) {
   if (!bytes) return [0];
   const formats = [], codes = new Map();
-  visit(bytes, main, { open(path, { attributes }) {
+  visit(bytes, dialect.main, { open(path, { attributes }) {
     if (path.join('/') === 'styleSheet/numFmts/numFmt') codes.set(Number(attributes.numFmtId.value), attributes.formatCode.value);
     if (path.join('/') === 'styleSheet/cellXfs/xf') formats.push(Number(attributes.numFmtId?.value ?? 0));
-  } });
+  } }, dialect);
   return formats.map(id => codes.get(id) ?? id);
 }
 
@@ -120,15 +148,15 @@ function cellPosition(reference) {
   return { row, column };
 }
 
-function readWorksheet(bytes, formats, strings) {
+function readWorksheet(bytes, formats, strings, dialect) {
   const rows = [], printFields = [];
-  const mergedByRow = new Map();
+  const mergedRanges = [];
   const formulaLastRow = new Uint32Array(256);
   const printPath = 'worksheet/headerFooter/';
   let useEven = false, useFirst = false, printText = '';
   let row, cell, lastRow = 0, lastColumn = -1;
   const dataPath = 'worksheet/sheetData/row', cellPath = dataPath + '/c';
-  visit(bytes, main, {
+  visit(bytes, dialect.main, {
     open(path, { attributes }) {
       const key = path.join('/');
       const parent = path.slice(0, -1).join('/');
@@ -141,13 +169,7 @@ function readWorksheet(bytes, formats, strings) {
         requireXml(ends.length <= 2);
         const first = cellPosition(ends[0]), last = cellPosition(ends.at(-1));
         requireXml(first.row <= last.row && first.column <= last.column);
-        if (first.row <= 10000 && first.column < 256 && first.column < last.column) {
-          const ranges = mergedByRow.get(first.row) ?? {};
-          const end = Math.min(last.column,255);
-          requireXml(Object.entries(ranges).every(([left,right]) => end < Number(left) || right < first.column));
-          ranges[first.column] = end;
-          mergedByRow.set(first.row,ranges);
-        }
+        if (first.row !== last.row || first.column !== last.column) mergedRanges.push([first.row,last.row,first.column,last.column]);
       }
       if (parent === 'worksheet/sheetData') requireXml(key === dataPath);
       if (parent === dataPath) requireXml(key === cellPath);
@@ -227,27 +249,32 @@ function readWorksheet(bytes, formats, strings) {
         }
       } else if (key === dataPath) rows.push(row);
     },
-  });
-  // mergeCells 常在 sheetData 之后；只给主格附上原件印出的横向边界。
-  for (const row of rows) {
-    const ends = mergedByRow.get(row.number);
-    if (ends) row.mergedColumnEnds = ends;
-  }
-  return { rows, printFields };
+  }, dialect);
+  return { rows, printFields, mergedRanges };
 }
 
 // 原读取器先验证 ZIP 实际解压量；在同一份字节上取银行字段、原始数值类型和确切位置。
 export function readBankSpreadsheetParts(bytes, selectedSheet) {
   let count = 0, total = 0;
+  const members = new Set();
   requireXml(bytes.length > 0 && bytes.length <= 5 * 1024 * 1024);
   const parts = unzipSync(bytes, { filter: entry => {
+    members.add(entry.name);
     total += entry.originalSize;
     requireXml(++count <= 100 && entry.originalSize <= 4 * 1024 * 1024 && total <= 16 * 1024 * 1024);
     requireXml(!/vbaProject\.bin|\/(?:embeddings|externalLinks)\//i.test(entry.name));
     return /\.(?:xml|rels)$/.test(entry.name);
   } });
-  const book = metadata(parts);
-  const formats = readFormats(book.styles), strings = readStrings(book.strings);
-  return book.sheets.filter(sheet => sheet.visible && (selectedSheet === undefined || selectedSheet === sheet.name))
-    .map(sheet => ({ name: sheet.name, date1904: book.date1904, ...readWorksheet(parts[sheet.file], formats, strings) }));
+  const book = metadata(parts, members);
+  const formats = readFormats(book.styles, book.dialect), strings = readStrings(book.strings, book.dialect);
+  const sheets = [];
+  for (const sheet of book.sheets) {
+    if (sheet.visible && (selectedSheet === undefined || selectedSheet === sheet.name)) {
+      sheets.push({name:sheet.name, date1904:book.date1904, ...readWorksheet(parts[sheet.file], formats, strings, book.dialect)});
+    } else {
+      // 即使只选一张明细，其他工作页也不能把另一族的 XML 或文档关系混入本包。
+      visit(parts[sheet.file], book.dialect.main, {}, book.dialect);
+    }
+  }
+  return sheets;
 }

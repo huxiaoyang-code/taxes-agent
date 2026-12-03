@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import ExcelJS from 'exceljs';
 import {extractBankStatement, projectStatementTables} from '../server/bank-statement-source.mjs';
-import {isStatementUnitLabel, statementTitleUnit, statementScaleNote} from '../server/bank-statement-units.mjs';
+import {isStatementUnitLabel, statementConversionUnit, statementTitleUnit, statementScaleNote} from '../server/bank-statement-units.mjs';
 
 const columns = ['日期','收入','支出','流水号','余额'];
 const record = ['2026-01-08','819','','UNIT-019','8584'];
@@ -211,6 +211,33 @@ test('独立组合的发行人、计价位置和附注各自核验，正常阈�
   }
 });
 
+test('本方保留小数点和对手省略小数点分别按原声明判断', async () => {
+  const printed = '金额和余额保留小数点，按两位小数列示。';
+  const implied = '金额和余额省略小数点，末两位为小数。';
+  for (const [ours, theirs, accepted] of [[printed, implied, true], [implied, printed, false]]) {
+    const book = new ExcelJS.Workbook();
+    const sheet = book.addWorksheet('原始明细');
+    sheet.addRows([['账户交易明细'], ['本方账号','006058971234'], ['金额单位','人民币元'],
+      ['本方信息'], ['数值格式',ours], ['对手方信息'], ['数值格式',theirs],
+      ['交易日期','收入','支出','余额','流水号'], ['2026-01-13',73.58,null,382.41,'MIR-DOT']]);
+    const bytes = Buffer.from(await book.xlsx.writeBuffer());
+    const result = await extractBankStatement({bytes, extension:'.xlsx'}, {period:'2026-01'});
+    if (accepted) {
+      assert.deepEqual(result.errors,[]);
+      assert.deepEqual(result.statement.unitLocation,{sheet:'原始明细',row:3});
+      assert.deepEqual(result.statement.locations,[{sheet:'原始明细',row:9}]);
+      assert.match(result.csvText,/"73\.58","MIR-DOT","","382\.41"/u);
+    } else {
+      assert.ok(result.errors.some(e => e.code === 'statement_currency_or_unit_unsupported' && e.location.row === 5));
+      assert.deepEqual(result.statement.locations,[]);
+    }
+  }
+  for (const note of ['金额未保留小数点。','金额需要手工保留小数点。','保留小数点仅供示例。',
+    '金额和余额保留小数点，末两位为小数。','金额以分列示，余额保留小数点。']) {
+    assert.equal(statementScaleNote(note),'unsupported',note);
+  }
+});
+
 test('只接受可核实的实际显示精度，未明的小数或比例说明无需另有金额主语就能拦截', () => {
   for (const note of ['本期金额未打印小数点。','The amount field has two decimal places implied.',
     'The final two digits of each amount are the fractional part.','小数点的落位参见导出协议。',
@@ -234,4 +261,81 @@ test('只接受可核实的实际显示精度，未明的小数或比例说明�
   }
   assert.equal(statementScaleNote('对手金额保留两位小数；本方数值精度不明。'),'unsupported');
   assert.equal(statementScaleNote('交易对手发生额隐含小数点；本方金额单位：人民币元。'),'CNY');
+});
+
+test('原件等式两侧的显示数量和人民币元数量须同时成立，同值才能证明按元列示', () => {
+  for (const label of ['单位换算','本表金额换算关系','单位折算比例','Unit conversion factor','Reporting unit equivalence']) {
+    assert.equal(isStatementUnitLabel(label),true,label);
+    assert.equal(statementConversionUnit(label),'unsupported',label);
+  }
+  for (const note of ['本表所列金额及余额，每一个显示单位相当于0.01元。','单位换算：100格 = 1元。',
+    '每表内单位；相当于；人民币0.01元。','人民币元与显示值的换算关系：1人民币元对应200个表内单位。',
+    '一元折合100格。','每一个表列单位近似一元。','每十个刻度折为若干元。','每个显示单位所代表的数额参见附页。',
+    'Each displayed unit is equivalent to 0.01 yuan.','CNY 1 corresponds to 20 reported units.',
+    'One yuan per 100 displayed ticks.','200 units = 200 euros.','1元 = 1个不明口径。',
+    '0格 = 0元。','每个单位约等于1元。','One raw unit is not equal to one yuan.',
+    '每一个显示单位是参照另附口径安排的。','本表单位换算：人民币','Unit conversion: CNY',
+    '币种：人民币元；单位换算','单位换算；金额单位：人民币元',
+    '单位换算：元（分）','每100个表内单位对应1元；每个显示单位等于1元。']) {
+    assert.equal(statementConversionUnit(note),'unsupported',note);
+    assert.equal(statementScaleNote(note),'unsupported',note);
+    const result=project(note);
+    assert.ok(result.errors.some(e=>e.code==='statement_currency_or_unit_unsupported'&&e.location.row===3),note);
+    assert.deepEqual(result.locations,[],note);
+  }
+  for (const note of ['本表所列金额及余额，每一显示单位相当于1.00元。','1元 = 一格。',
+    '单位折算：人民币1元对应1个表内单位。','100格 = 100.00人民币元。',
+    'One displayed unit corresponds to one yuan.','CNY 1 equals one reported unit.',
+    '本方每个显示单位为1元。','1.00人民币元/格','One yuan per displayed unit.','单位换算：人民币元']) {
+    assert.equal(statementConversionUnit(note),'CNY',note);
+    assert.equal(statementScaleNote(note),'CNY',note);
+    const result=project(note,{currency:''});
+    assert.deepEqual(result.errors,[],note);
+    assert.equal(result.unitLocation?.row,2,note);
+  }
+});
+
+test('换算标准只约束本方原件，业务阈值和另列的对手、手续费不能提供计量证明', () => {
+  for (const note of ['对方金额，每一个显示单位相当于0.01元。','手续费单位换算：100格 = 1元。',
+    '手续费换算，0.02元等于一个显示单位。','Counterparty amounts, each printed unit equals 0.1 yuan.',
+    '汇率：100美元等于720元。','单笔金额超过100元需复核。','一笔超过900元即触发复核。']) {
+    assert.equal(statementConversionUnit(note),undefined,note);
+    assert.equal(statementScaleNote(note),undefined,note);
+    assert.deepEqual(project(note).errors,[],note);
+  }
+  for (const note of ['对手金额，每个显示单位相当于0.01元；本表单位换算：100格等于1元。',
+    '本方每个显示单位相当于0.01元；手续费以元计。','若金额超过500元，实际每个显示单位代表0.01元。',
+    '本表金额已打印小数点，100个显示单位等于1元。']) {
+    assert.equal(statementScaleNote(note),'unsupported',note);
+  }
+  assert.equal(statementScaleNote('对手金额，每个显示单位相当于0.01元；本方金额单位：人民币元。'),'CNY');
+  for (const mixed of ['One displayed unit corresponds to one yuan; Currency: USD.',
+    'Unit conversion: CNY 1 equals one reported unit; actual balances are in cents.',
+    '每个显示单位等于人民币1元；余额实际以分计。','发生额按分计；1格等于1元。']) {
+    assert.equal(statementScaleNote(mixed),'unsupported',mixed);
+    assert.deepEqual(project(mixed).locations,[],mixed);
+  }
+});
+
+test('同一换算字段在右侧、下方及逐笔明细按相同原值规则核实', () => {
+  const basics=[['本方账号：009931660287'],['币种','人民币']];
+  const label='单位换算';
+  for (const [value, canUse] of [['1单位 = 1元',true],['人民币元',true],['100格 = 1元',false],
+    ['CNY',false],['人民币',false],['元（分）',false],['',false]]) {
+    for (const matrix of [
+      [...basics,[label,'',value],columns,record],
+      [...basics,[label],[value],columns,record],
+      [...basics,[...columns,label],[...record,value]],
+    ]) {
+      const rows=matrix.map((cells,i)=>({cells,location:{sheet:'明细',row:i+1}}));
+      const result=projectStatementTables({tables:[{sheet:'明细',rows}]},{period:'2026-01'});
+      if (canUse) {
+        assert.deepEqual(result.errors,[],JSON.stringify(matrix));
+        assert.equal(result.locations.length,1);
+      } else {
+        assert.deepEqual(result.locations,[],JSON.stringify(matrix));
+        assert.ok(result.errors.some(e=>e.code==='statement_currency_or_unit_unsupported'),JSON.stringify(matrix));
+      }
+    }
+  }
 });

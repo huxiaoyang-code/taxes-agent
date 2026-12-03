@@ -5,6 +5,7 @@ import ExcelJS from 'exceljs';
 import { strFromU8, strToU8, unzipSync, zipSync } from 'fflate';
 import { readBankExcelTables } from '../server/bank-statement-excel.mjs';
 import { extractBankStatement } from '../server/bank-statement-source.mjs';
+import {statementAccountDigest} from '../server/bank-statement-account.mjs';
 
 async function examineRoles(rows, options = {}) {
   const workbook = new ExcelJS.Workbook();
@@ -89,6 +90,96 @@ test('合并的本方和对手列各自使用印出的终点，对手余额不�
   const conflict = await extractBankStatement({bytes:Buffer.from(await book.xlsx.writeBuffer()),extension:'.xlsx'},{period:'2026-01'});
   assert.deepEqual(conflict.statement.locations, []);
   assert.ok(conflict.errors.some(e => e.code === 'statement_currency_or_unit_unsupported' && e.location.row === 4));
+});
+
+test('纵向矩形角色分别覆盖自己的资料行和右侧字段，账号及外币原值均不复制', async () => {
+  const book = new ExcelJS.Workbook(), page = book.addWorksheet('矩形资料');
+  page.addRows([['银行流水'],['本表金额单位','人民币元'],
+    ['对手方信息',null,'户名','合成乙','本方信息',null,'户名','合成甲'],
+    [null,null,'账号','009264831789',null,null,'账号','006058971234'],
+    [null,null,'币种','美元',null,null,'币种','人民币元'],
+    ['交易日期','收入','支出','流水号'],['2026-01-20','57.25',null,'RECT']]);
+  page.mergeCells('A3:B5');
+  page.mergeCells('E3:F5');
+  const bytes = Buffer.from(await book.xlsx.writeBuffer());
+  const {tables} = await readBankExcelTables(bytes,'.xlsx');
+  assert.deepEqual(tables[0].rows[2].mergedColumnEnds,{0:1,4:5});
+  assert.deepEqual(tables[0].rows[2].mergedRowEnds,{0:5,4:5});
+  assert.deepEqual(tables[0].rows[3].cells,['','','账号','009264831789','','','账号','006058971234']);
+  const parsed = await extractBankStatement({bytes,extension:'.xlsx'},{period:'2026-01'});
+  assert.deepEqual(parsed.errors,[]);
+  assert.deepEqual(parsed.statement.accountNumbers,[{digest:statementAccountDigest('006058971234'),location:{sheet:'矩形资料',row:4}}]);
+  assert.match(parsed.csvText,/57\.25/u);
+  page.getCell('H5').value = '美元';
+  const foreign = await extractBankStatement({bytes:Buffer.from(await book.xlsx.writeBuffer()),extension:'.xlsx'},{period:'2026-01'});
+  assert.ok(foreign.errors.some(e => e.code === 'statement_currency_or_unit_unsupported' && e.location.row === 5));
+});
+
+test('横向表组下的纵向角色止于相邻分组，另一组原列保留自己的账号', async () => {
+  const book = new ExcelJS.Workbook(), page = book.addWorksheet('横纵分组');
+  page.addRows([['本表金额单位','人民币元'],['对手方信息',null,null,'本方信息'],
+    ['对手方信息','户名','合成乙',null,'户名','合成甲'],
+    [null,'账号','009264831789',null,'账号','006058971234'],
+    ['交易日期','收入','支出','流水号'],['2026-01-20','57.25',null,'GROUP']]);
+  page.mergeCells('A2:C2');
+  page.mergeCells('D2:F2');
+  page.mergeCells('A3:A4');
+  const parsed=await extractBankStatement({bytes:Buffer.from(await book.xlsx.writeBuffer()),extension:'.xlsx'},{period:'2026-01'});
+  assert.deepEqual(parsed.errors,[]);
+  assert.deepEqual(parsed.statement.accountNumbers,[{digest:statementAccountDigest('006058971234'),location:{sheet:'横纵分组',row:4}}]);
+});
+
+test('资料组内空行保留归属，合并的行标题在原矩形末行或交易表头终止', async () => {
+  const detail = [['交易日期','收入','支出','流水号'],['2026-01-20','31.62',null,'GAP']];
+  const book = new ExcelJS.Workbook(), page = book.addWorksheet('资料');
+  page.addRows([['本方账号','006058971234'],['对手方信息'],['户名','合成乙'],[],['币种','美元'],...detail]);
+  page.mergeCells('A2:B2');
+  const parse = async () => extractBankStatement({bytes:Buffer.from(await book.xlsx.writeBuffer()),extension:'.xlsx'},{period:'2026-01'});
+  const gap = await parse();
+  assert.deepEqual(gap.errors,[]);
+  assert.equal(gap.statement.unitLocation,undefined);
+  page.unMergeCells('A2:B2');
+  page.getCell('B3').value = '户名';
+  page.mergeCells('A2:A3');
+  const outside = await parse();
+  assert.ok(outside.errors.some(e => e.code === 'statement_currency_or_unit_unsupported' && e.location.row === 5));
+  const crossed = new ExcelJS.Workbook(), sheet = crossed.addWorksheet('明细');
+  sheet.addRows([['本方账号','006058971234'],['本表金额单位','人民币元'],['对手方信息','户名','合成乙'],
+    [null,'交易日期','收入','支出','流水号'],[null,'2026-01-20','31.62',null,'RESET']]);
+  sheet.mergeCells('A3:A5');
+  const reset = await extractBankStatement({bytes:Buffer.from(await crossed.xlsx.writeBuffer()),extension:'.xlsx'},{period:'2026-01'});
+  assert.deepEqual(reset.errors,[]);
+  assert.deepEqual(reset.statement.locations,[{sheet:'明细',row:5}]);
+});
+
+test('Excel Strict 使用同族工作簿和文档关系，字面值、公式和外部关系与常规工作簿同样处理', async () => {
+  const workbook = new ExcelJS.Workbook(), sheet = workbook.addWorksheet('明细');
+  sheet.addRows([['本方账号','006058971234'],['本表金额单位','人民币元'],['日期','收入','支出','流水号'],
+    ['2026-01-20',26.81,null,'STRICT']]);
+  const formula = workbook.addWorksheet('公式');
+  formula.getCell('B2').value = {formula:'1+1',result:2};
+  const original = Buffer.from(await workbook.xlsx.writeBuffer());
+  const normalMain='http://schemas.openxmlformats.org/spreadsheetml/2006/main', strictMain='http://purl.oclc.org/ooxml/spreadsheetml/main';
+  const normalRelations='http://schemas.openxmlformats.org/officeDocument/2006/relationships', strictRelations='http://purl.oclc.org/ooxml/officeDocument/relationships';
+  const parts=unzipSync(original);
+  for (const [name,data] of Object.entries(parts)) {
+    if (!/\.(?:xml|rels)$/u.test(name)) continue;
+    parts[name]=strToU8(strFromU8(data).replaceAll(normalMain,strictMain).replaceAll(normalRelations,strictRelations)
+      .replace(strictRelations+'/extended-properties',strictRelations+'/extendedProperties'));
+  }
+  const strict=await readBankExcelTables(Buffer.from(zipSync(parts)),'.xlsx');
+  assert.deepEqual(strict,await readBankExcelTables(original,'.xlsx'));
+  assert.deepEqual(strict.issues,[{code:'statement_excel_formula',location:{sheet:'公式',row:2,column:2}}]);
+  for (const [name,from,to] of [
+    ['xl/workbook.xml',strictMain,normalMain],['xl/worksheets/sheet1.xml',strictMain,normalMain],['xl/worksheets/sheet2.xml',strictMain,normalMain],
+    ['xl/workbook.xml',strictRelations,normalRelations],['xl/_rels/workbook.xml.rels',strictRelations+'/worksheet',normalRelations+'/worksheet'],
+    ['xl/_rels/workbook.xml.rels','Target="worksheets/sheet1.xml"','Target="worksheets/sheet1.xml" TargetMode="External"'],
+  ]) {
+    const value=strFromU8(parts[name]);
+    assert.ok(value.includes(from));
+    const altered={...parts,[name]:strToU8(value.replace(from,to))};
+    await assert.rejects(readBankExcelTables(Buffer.from(zipSync(altered)),'.xlsx',{sheet:'明细'}));
+  }
 });
 
 // 两个银行工作簿均为合成资料，含同一对收付款、一张无关表、一张公式表和一张隐藏表。

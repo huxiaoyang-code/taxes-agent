@@ -162,6 +162,52 @@ test('只有原件上的人民币元声明能免除补核，空白、对方资�
   assert.deepEqual(vertical.accountNumbers.map(item=>item.location),[{sheet:'流水',row:2}]);
 });
 
+test('换算标签、尾注或逐笔换算列须有可核实的等值声明', () => {
+  const head = ['日期','收入','支出'];
+  const txn = ['2026-01-08','34.89',''];
+  const label = '单位换算', identity = '1个显示单位 = 1元', scaled = '100格 = 1元';
+  for (const [detail, expectedRow, direct] of [
+    [[[label],head,txn], 2, false],
+    [[[label],[scaled],head,txn], 3, false],
+    [[head,txn,[label,scaled]], 4, false],
+    [[head,txn,[label],[scaled]], 5, false],
+    [[head,txn,[label]], 4, false],
+    [[[...head,label],txn], 3, false],
+    [[[...head,label],[...txn,scaled]], 3, false],
+    [[[label],[identity],head,txn], 3, true],
+    [[head,txn,[label],[identity]], 5, true],
+    [[[...head,label],[...txn,identity]], 3, true],
+  ]) {
+    const rows = rowsOf([['币种：人民币'],...detail]);
+    const result = projectStatementTables({tables:[{sheet:'流水',rows}]}, {period:'2026-01'});
+    if (direct) {
+      assert.deepEqual(result.errors,[]);
+      assert.deepEqual(result.unitLocation,{sheet:'流水',row:expectedRow});
+      assert.equal(result.locations.length,1);
+    } else {
+      assert.deepEqual(result.errors.map(issue => [issue.code,issue.location.row]),[['statement_currency_or_unit_unsupported',expectedRow]]);
+      assert.deepEqual(result.locations,[]);
+    }
+  }
+});
+
+test('回执优先指向实际金额单位，并只在每笔都有单位时引用逐笔证据', () => {
+  const parse = values => projectStatementTables({tables:[{sheet:'流水', rows:rowsOf(values)}]}, {period:'2026-01'});
+  const meta = [['本方账号','006058971234'], ['币种','人民币']];
+  const head = ['交易日期','收入','支出','余额','流水号'];
+  const txn = ['2026-01-21','43.75','','593.75','SOURCE-1'];
+  for (const [detail, row] of [
+    [[[...head,'金额单位'], [...txn,'元']], 4],
+    [[['交易日期','收入（元）','支出（元）','余额（元）','流水号'],txn], 3],
+    [[[...head,'金额单位'], [...txn,'元'], ['2026-01-22','','12.00','581.75','SOURCE-2','']], 2],
+    [[[...head,'币种'], [...txn,'CNY']], 2],
+  ]) {
+    const result = parse([...meta,...detail]);
+    assert.deepEqual(result.errors,[]);
+    assert.deepEqual(result.unitLocation,{sheet:'流水',row});
+  }
+});
+
 test('图片小数点缺失、分段或小数位不足都需要对照原件输入，保留原读数', () => {
   for (const observed of ['9327', '93 27', '93.', '93.2']) {
     const tables = [{page:1, rows:[

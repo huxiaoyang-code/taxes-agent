@@ -91,14 +91,8 @@ def read_sheet(book, sheet):
     if sheet.nrows > 10000 or sheet.ncols > 256:
         raise LimitExceeded()
     formulas, print_fields = sheet_records(book, sheet)
-    merged_by_row = {}
-    for top, bottom, left, right in sheet.merged_cells:
-        if left + 1 < right and top < sheet.nrows and left < 256:
-            ranges = merged_by_row.setdefault(top, {})
-            end = min(right - 1, 255)
-            if any(end >= start and stop >= left for start, stop in ranges.items()):
-                raise ValueError()
-            ranges[left] = end
+    # xlrd 的终点不包含在区域内。统一成 Excel 实际行号、从零起算的列，两个终点均包含在内。
+    merged_ranges = [[top + 1, bottom, left, right - 1] for top, bottom, left, right in sheet.merged_cells]
     rows = []
     for row_index in range(sheet.nrows):
         values, numeric, invalid, formats = [], [], [], {}
@@ -126,9 +120,8 @@ def read_sheet(book, sheet):
         if any(values) or invalid:
             rows.append({"number": row_index + 1, "cells": values, "numericColumns": numeric,
                          "formats": formats, "invalidCells": invalid})
-            if row_index in merged_by_row:
-                rows[-1]["mergedColumnEnds"] = merged_by_row[row_index]
-    return {"name": sheet.name, "date1904": bool(book.datemode), "rows": rows, "printFields": print_fields}
+    return {"name": sheet.name, "date1904": bool(book.datemode), "rows": rows,
+            "printFields": print_fields, "mergedRanges": merged_ranges}
 
 
 def main():
