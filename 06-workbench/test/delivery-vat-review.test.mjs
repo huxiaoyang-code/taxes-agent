@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {reviewDeliveryVat} from '../server/delivery-vat-review.mjs';
-import {name,period,form,paper,vatLedger} from './helpers/return-read-fixture.mjs';
+import {name,period,form,formWithoutUnit,paper,vatLedger} from './helpers/return-read-fixture.mjs';
 
 const run=(source=form,work=paper,ledger=vatLedger)=>reviewDeliveryVat({period,enterpriseName:name,vatLedger:ledger,
   sources:[{name:'申报原表.csv',bytes:Buffer.from(source)}],files:[{name:'税费核对.csv',bytes:Buffer.from(work)}]});
@@ -22,6 +22,10 @@ test('正式底稿正确时也核库存附页及交接说明重复的未标口�
 });
 
 test('以主体、期间、唯一栏次、表内名称与账载口径取数，同额错栏保留问题',()=>{
+  const unmarked=run(formWithoutUnit);
+  assert(unmarked.issues.some(i=>i.code==='vat_form_amount_unit_missing' && /第5列/.test(i.location)),JSON.stringify(unmarked));
+  assert.equal(unmarked.coverage.ledgerRows,0);
+  assert.deepEqual(run(form).coverage,{originals:1,originalLines:5,workpapers:1,ledgerRows:4});
   assert.deepEqual(run().issues,[]);
   assert.deepEqual(run(form,paper.replace('本期应纳,24','本期应纳,27')).issues.map(i=>i.code),['vat_field_binding_mismatch']);
   assert(run(form.replaceAll(period,'2026-10')).issues.some(i=>i.code==='vat_original_required'));

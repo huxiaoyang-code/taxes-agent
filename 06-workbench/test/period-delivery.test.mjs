@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {copyFileSync,mkdirSync,mkdtempSync,readFileSync,writeFileSync,existsSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {createHash} from 'node:crypto';
+import {DatabaseSync} from 'node:sqlite';
 import ExcelJS from 'exceljs';
 import {syntheticVoucherEvidence} from './helpers/synthetic-posting-evidence.mjs';
 import {join} from 'node:path';
@@ -11,6 +12,7 @@ import {buildConfig} from '../../05-reconstruction/codex/hosts/dsh/adapter.mjs';
 import {prepareBoundBusinessSession} from '../../05-reconstruction/codex/hosts/shared/business-session.mjs';
 import {McpStdioClient} from '../../05-reconstruction/codex/mcp/finance-mcp/mcp-stdio-client.mjs';
 import {createSyntheticFixture} from './helpers/business-memory-e2e-fixture.mjs';
+import {formWithPreparer,preparerFormColumns} from './helpers/return-read-fixture.mjs';
 
 test('独立 stdio 按版本、角色和页复核；大量相同问题仍只交一次摘要',async()=>{
   const stage=mkdtempSync(join(tmpdir(),'period-delivery-mcp-'));
@@ -115,10 +117,14 @@ test('正常 Direct 制单人提交 15B、复核人按同版签出；原表错�
   await prepareBoundBusinessSession(workspace,{accountSetId:set.id,period});
   const out=join(workspace,'outputs');
   const reportName='15B_资产负债表.xlsx';
-  const native=await buildOfficeExport(set.id,{kind:'balance-sheet',period,format:'xlsx'});
-  writeFileSync(join(out,reportName),native.body);
-  const trial=buildReportExport(set.id,{kind:'trial-balance',period});
-  writeFileSync(join(out,trial.filename),trial.body);
+  async function writeBookReports() {
+    const native=await buildOfficeExport(set.id,{kind:'balance-sheet',period,format:'xlsx'});
+    writeFileSync(join(out,reportName),native.body);
+    const trial=buildReportExport(set.id,{kind:'trial-balance',period});
+    writeFileSync(join(out,trial.filename),trial.body);
+    return trial.filename;
+  }
+  const trialName=await writeBookReports();
   const stock=new ExcelJS.Workbook();
   stock.addWorksheet('库存').addRows([
     ['商品编码','品名','规格','单位','期初数量','期初金额','购入数量','购入金额','销售数量','销售成本金额','期末数量','期末金额'],
@@ -127,11 +133,14 @@ test('正常 Direct 制单人提交 15B、复核人按同版签出；原表错�
   writeFileSync(join(sources,'2026-09期初库存.csv'),'商品编码,品名,规格,单位,期初数量,期初金额\nS-1,合成配件,甲型,件,10,100');
   const original=join(sources,'增值税申报原表.csv');
   const fields=[[24,'本期应纳',5],[25,'期初未缴',3],[26,'出口退税',0],[27,'本期已缴',0],[32,'期末未缴',8]];
-  const sourceBody=['纳税人名称,所属期,栏次,项目,一般项目本月数',...fields.map(row=>[name,period,...row].join(','))].join('\n');
-  writeFileSync(original,sourceBody.replace('24,本期应纳','24,期末未缴'));
+  const sourceBody=['纳税人名称,所属期,栏次,项目,一般项目本月数（元）',...fields.map(row=>[name,period,...row].join(','))].join('\n');
+  writeFileSync(original,sourceBody.replace('本月数（元）','本月数'));
   const taxName='账税核对.csv';
-  writeFileSync(join(out,taxName),['税种,核对项目,申报栏次,申报金额,账载项目,账载金额',
-    ...fields.filter(([line])=>line!==26).map(([line,label,value])=>['增值税',label,line,value,label,value].join(','))].join('\n'));
+  function writeTaxWorkpaper(rows) {
+    writeFileSync(join(out,taxName),['税种,核对项目,申报栏次,申报金额,账载项目,账载金额',
+      ...rows.filter(([line])=>line!==26).map(([line,label,value])=>['增值税',label,line,value,label,value].join(','))].join('\n'));
+  }
+  writeTaxWorkpaper(fields);
 
   async function review(client,delivery){
     const reply=await client.call('finance_period_review',{delivery});
@@ -144,6 +153,14 @@ test('正常 Direct 制单人提交 15B、复核人按同版签出；原表错�
     await maker.initialize();
     verifier=new McpStdioClient(ctx.serverPath,{cwd:workspace,env:{...ctx.mcpEnv,FINANCE_DIRECT_ROLE:'delivery_reviewer'}}).start();
     await verifier.initialize();
+    const noUnit=await review(maker,{});
+    assert.equal(noUnit.status,'blocked');
+    assert.equal((await review(verifier,{reviewVersion:noUnit.version})).status,'blocked');
+    const lacking=await review(verifier,{version:noUnit.version,issue:'vat_form_amount_unit_missing'});
+    assert(lacking.evidence.some(row=>row.location.includes('第5列')));
+    assert(!existsSync(join(workspace,'reviewed',noUnit.version)));
+
+    writeFileSync(original,sourceBody.replace('24,本期应纳','24,期末未缴'));
     const bad=await review(maker,{});
     assert.equal(bad.status,'blocked');
     const rejected=await review(verifier,{reviewVersion:bad.version});
@@ -175,7 +192,7 @@ test('正常 Direct 制单人提交 15B、复核人按同版签出；原表错�
     const published=join(workspace,signed.package);
     const manifest=JSON.parse(readFileSync(join(published,'manifest.json'),'utf8'));
     assert.equal(manifest.version,fixed.version);
-    assert.deepEqual(manifest.outputs.map(f=>f.path).sort(),[reportName,trial.filename,'进销存.xlsx',taxName].map(n=>'outputs/'+n).sort());
+    assert.deepEqual(manifest.outputs.map(f=>f.path).sort(),[reportName,trialName,'进销存.xlsx',taxName].map(n=>'outputs/'+n).sort());
     assert.equal(readFileSync(join(published,manifest.ledger.path)).subarray(0,15).toString(),'SQLite format 3');
     for(const output of manifest.outputs){
       const artifact=readFileSync(join(published,output.path));
@@ -185,7 +202,7 @@ test('正常 Direct 制单人提交 15B、复核人按同版签出；原表错�
 
     // 同一业务入口接收原件旁的位置计划。制单、独立复核和历史取证均以捕获的实际字节为准。
     const sidecar=original+'.read-plan.json';
-    const mapped=['报表项目说明,申报序号,一般项目本年累计,所属月份,报表填写单位,一般项目本月数',
+    const mapped=['报表项目说明,申报序号,一般项目本年累计,所属月份,报表填写单位,一般项目本月数（元）',
       ...fields.map(([line,label,amount])=>[label,line,300+line,period,name,amount].join(','))].join('\n');
     const hash=bytes=>createHash('sha256').update(bytes).digest('hex');
     const planFor=body=>({kind:'vat',sourceSha256:hash(body),table:1,headerRow:1,
@@ -226,5 +243,58 @@ test('正常 Direct 制单人提交 15B、复核人按同版签出；原表错�
       assert.equal(snapshot.sources.find(f=>f.path===path).sha256,hash(bytes));
       assert.deepEqual(readFileSync(join(directory,path)),bytes);
     }
+
+    // E1 标明即退本月的单位，C7 越过填表人右侧的空格，独立说明一般本月的单位。
+    A.createVoucher(set.id,syntheticVoucherEvidence({period,voucher_date:'2026-09-10',number:2,status:'posted',
+      summary:'合成第二笔服务收入',entries:[{code:'1122',debit:113.64},{code:'5001',credit:100},{code:'222101',credit:13.64}]},sources));
+    await writeBookReports();
+    const amounts=['18.64','3.00','0.00','0.00','21.64'];
+    writeTaxWorkpaper(fields.map(([line,label],i)=>[line,label,amounts[i]]));
+    const general={table:1,area:'body',row:7,column:3,appliesTo:'generalCurrent'};
+    const refund={table:1,area:'body',row:1,column:5,appliesTo:'refundCurrent'};
+    async function submitAndReview(unit,moneyUnits) {
+      const body=formWithPreparer({enterprise:name,month:period,amounts,unit});
+      writeFileSync(original,body);
+      writeFileSync(sidecar,JSON.stringify({kind:'vat',sourceSha256:hash(body),table:1,headerRow:1,columns:preparerFormColumns,moneyUnits}));
+      const made=await review(maker,{});
+      const checked=await review(verifier,{reviewVersion:made.version});
+      assert.equal(checked.version,made.version);
+      return {made,checked};
+    }
+    for (const [references,missingColumn,knownGap] of [
+      [[refund],4,false],[[general],5,true],[[general,refund],null,true],
+    ]) {
+      const {made,checked}=await submitAndReview('万元',references);
+      assert.equal(made.status,'blocked',JSON.stringify(made));
+      assert.equal(checked.status,'blocked',JSON.stringify(checked));
+      assert(!existsSync(join(workspace,'reviewed',made.version)));
+      if (missingColumn) {
+        const detail=await review(verifier,{version:made.version,issue:'vat_form_amount_unit_missing'});
+        assert.equal(detail.role,'accountant');
+        const repair=detail.evidence.find(row=>row.location.includes('第'+missingColumn+'列'));
+        assert.match(repair?.note ?? '',missingColumn===4?/一般项目本月数/:/即征即退项目本月数/,JSON.stringify(detail));
+      }
+      if (knownGap) {
+        const detail=await review(verifier,{version:made.version,issue:'vat_ledger_reconciliation'});
+        const current=detail.evidence.find(row=>row.location==='本期应纳 / 第24栏');
+        assert.deepEqual([current?.actual,current?.expected,current?.differenceMinor],['1864','18640000','-18638136']);
+      }
+    }
+    const {made,checked}=await submitAndReview('元',[general,refund]);
+    assert.equal(made.status,'awaiting_independent_review',JSON.stringify(made));
+    assert.equal(checked.status,'ready_for_accountant',JSON.stringify(checked));
+    assert.equal(checked.outstanding,0);
+    const archived=join(workspace,checked.package);
+    const readback=join(stage,'已签账库读回.sqlite');
+    copyFileSync(join(archived,'books.sqlite'),readback);
+    const signedBooks=new DatabaseSync(readback,{readOnly:true});
+    try {
+      const posted=signedBooks.prepare("SELECT e.credit FROM vouchers v JOIN voucher_entries e ON v.id=e.voucher_id "+
+        "WHERE v.account_set_id=? AND v.period=? AND v.status='posted' AND e.code='222101' ORDER BY v.number").all(set.id,period);
+      assert.deepEqual(posted.map(row=>row.credit),[5,13.64]);
+    } finally {signedBooks.close();}
+    const proof=await review(verifier,{version:checked.version,evidence:true});
+    for (const suffix of ['','.read-plan.json'])
+      assert.deepEqual(readFileSync(join(workspace,proof.evidenceDirectory,'sources','增值税申报原表.csv'+suffix)),readFileSync(original+suffix));
   }finally{await Promise.all([verifier?.close(),maker.close()]);}
 });

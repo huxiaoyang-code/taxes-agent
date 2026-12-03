@@ -4,7 +4,7 @@ import {fileURLToPath} from 'node:url';
 import {readCsvRecords} from './bank-import.mjs';
 import {parseMoney} from './money.mjs';
 import {describeReadLayout,hasUnsupportedMoneyUnit,readPlanColumns,readPlanError,readPlanRow,sourceReadDigest,validateReadPlan} from './source-read-plan.mjs';
-import {amountFields as amounts,amountHeading,amountRole,amountScopeError,exactReturnMinor,isReturnNumber,
+import {amountFields as amounts,amountHeading,amountRole,amountScopeError,exactReturnMinor,isBareReturnUnit,isReturnNumber,
   normalizeReturnText as norm,readMoneyStatement,returnMoneyEvidence,unitColumnScope} from './return-money-units.mjs';
 
 export const returnLines = [
@@ -94,9 +94,10 @@ function locatedError(code,location) {
 function checkUnit(value,context,location) {
   if (hasUnsupportedMoneyUnit(value,context)) throw locatedError('vat_form_amount_scope_unverified',location);
 }
+const ordinaryAmount=/^[+-]?(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d{1,2})?$/u;
 export function returnMinor(value) {
   const text=norm(value);
-  if (!/^[+-]?(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d{1,2})?$/u.test(text)) return null;
+  if (!ordinaryAmount.test(text)) return null;
   const n=parseMoney(text.replaceAll(',',''),{allowEmpty:false,allowNegative:true,maxCents:null});
   return n.ok && !n.subCent ? n.cents.toString() : null;
 }
@@ -202,32 +203,6 @@ function scopeValue(field,raw,location) {
   return value;
 }
 
-// 抬头可以分成两格，也可在页眉或页脚的同一行印出多组“字段：值”。
-function metadataParts(row) {
-  const printed=[];
-  for (const [col,cell] of row.cells.entries()) {
-    const original=String(cell ?? '').normalize('NFKC').trim();
-    if (/^(?:备注|说明|附注)[:=]/u.test(norm(original))) {
-      printed.push({text:norm(original),column:col+1});
-      continue;
-    }
-    const segments=original.split(/[\s,;|]+(?=[\p{L}()]{2,32}\s*[:=])/u);
-    for (const segment of segments) {
-      const text=norm(segment), first=text.search(/[:=]/u);
-      if (!text) continue;
-      let start=0;
-      // 部分 PDF 把并排抬头连成一串。只拆第一个分隔符之后出现的完整抬头。
-      if (first>=0) for (const match of text.matchAll(/(?:(?:受托|代理|代办|扣缴义务人)[\p{L}]{0,18}?(?:名称|识别号|代码)|纳税人(?:名称(?:\(公章\))?|识别号(?:\(统一社会信用代码\))?)|(?:税款|税收)所属(?:时间|期间|期)|申报(?:时间|日期|月份)|所属行业|法定代表人(?:姓名)?|注册(?:地址|类型)|生产经营地址|电话号码|联系电话|填表日期|受理日期|(?:金额|计量)?单位|币种)(?=[:=])/gu)) {
-        if (match.index<=first) continue;
-        printed.push({text:text.slice(start,match.index),column:col+1});
-        start=match.index;
-      }
-      printed.push({text:text.slice(start),column:col+1});
-    }
-  }
-  return printed;
-}
-
 function splitDeclaration(text) {
   const explicit=/^([^:=]+)[:=](.*)$/u.exec(text);
   if (explicit) return [explicit[1],explicit[2]];
@@ -235,73 +210,158 @@ function splitDeclaration(text) {
   return joined && scopeField(joined[1]) ? [joined[1],joined[2]] : [text,undefined];
 }
 
-function neighboringLines(first,next) {
-  if (!first?.bbox || !next?.bbox) return first?.row!==undefined && next?.row===first.row+1;
+const noteLabel=/^(?:本(?:申报|报)?表)?(?:备注|说明|附注)$/u;
+function scalarMetadata(label) {
+  const field=scopeField(label);
+  return !noteLabel.test(label) && (scopeFields.includes(field) || ['otherParty','otherPeriod','annotation'].includes(field));
+}
+
+// 同格的姓名、税期和独立声明可以分别印出。声明后的条件和主语保留在原句，不从长句中截取“金额单位”。
+function metadataParts(row,context) {
+  const printed=[];
+  for (const [col,cell] of row.cells.entries()) {
+    const original=String(cell ?? '').normalize('NFKC').trim();
+    if (!original) continue;
+    const location={table:context.table,area:context.area,...row.location,column:col+1};
+    const throughColumn=(row.mergedColumnEnds?.[col] ?? col)+1;
+    const throughRow=row.mergedRowEnds?.[col]!==undefined ? row.mergedRowEnds[col]+1 : row.location.row;
+    const add=text=>{
+      const [label,inline]=splitDeclaration(text);
+      const field=noteLabel.test(label)?'annotation':scopeField(label);
+      printed.push({text,label,inline,field,location,throughColumn,throughRow});
+    };
+    const addSegment=raw=>{
+      const text=norm(raw);
+      if (!text) return;
+      let start=0;
+      // 文本 PDF 有时不留并排抬头的间隔；只有上一个已是完整的身份或日期字段，才拆下一个具名抬头。
+      for (const match of text.matchAll(/(?:(?:受托|代理|代办|扣缴义务人)[\p{L}]{0,18}?(?:名称|识别号|代码)|纳税人(?:名称(?:\(公章\))?|识别号(?:\(统一社会信用代码\))?)|(?:税款|税收)所属(?:时间|期间|期)|申报(?:时间|日期|月份)|所属行业|法定代表人(?:姓名)?|注册(?:地址|类型)|生产经营地址|电话号码|联系电话|填表日期|受理日期)(?=[:=])/gu)) {
+        const prefix=text.slice(start,match.index);
+        const [label,value]=splitDeclaration(prefix);
+        if (!value || !scalarMetadata(label)) continue;
+        add(prefix);
+        start=match.index;
+      }
+      add(text.slice(start));
+    };
+    let start=0;
+    for (const boundary of original.matchAll(/[;。|\r\n]+|[\s,]+(?=[\p{L}()]{2,32}\s*[:=])/gu)) {
+      const left=original.slice(start,boundary.index);
+      if (!scalarMetadata(splitDeclaration(norm(left))[0])) continue;
+      addSegment(left);
+      start=boundary.index+boundary[0].length;
+    }
+    addSegment(original.slice(start));
+  }
+  for (let i=1;i<printed.length;i++) {
+    const previous=printed[i-1],next=printed[i];
+    if ((next.location.column===previous.location.column || next.location.column===previous.throughColumn+1) &&
+        next.throughRow===previous.throughRow) previous.right=next;
+  }
+  return printed;
+}
+
+function neighboringLines(first,next,throughRow) {
+  if (!next || first.page!==next.page) return false;
+  if (first.row!==undefined) return next.row===(throughRow ?? first.row)+1;
+  if (next.line!==first.line+1 || !first.bbox || !next.bbox) return false;
   const [x,top,,bottom]=first.bbox, [nextX,nextTop,,nextBottom]=next.bbox;
   const height=Math.max(1,bottom-top,nextBottom-nextTop);
-  return nextTop-bottom<height*1.8 && Math.abs(nextX-x)<height*8;
+  return nextTop>top && nextBottom>bottom && nextTop-bottom<height*1.8 && Math.abs(nextX-x)<=height*2;
 }
 
 function readScopeMetadata(rows,scope,money,context,{planned=false,margin=false}={}) {
-  const parts=rows.map(metadataParts);
-  const position=(i,column)=>({table:context.table,area:context.area,...rows[i].location,column});
-  for (let index=0; index<rows.length; index++) {
-    let printed=parts[index];
-    // 抬头独立成表时，一行并列的是字段，下一行同列才是原值。
-    if (!margin && printed.length>1 && parts[index+1]?.length && neighboringLines(rows[index].location,rows[index+1].location) &&
-        printed.every(p=>{const [label,value]=splitDeclaration(p.text);return value===undefined && scopeField(label);}) &&
-        printed.some(p=>scopeFields.includes(scopeField(p.text)))) {
-      const values=rows[++index].cells;
-      printed=printed.map(p=>({...p,text:p.text+':'+norm(values[p.column-1])}));
+  const parts=rows.map(row=>metadataParts(row,context));
+  const byRow=new Map(rows.map((r,i)=>[r.location.row ?? r.location.line,i]));
+  const consumed=new Set(),captions=new Map();
+  // 先辨认候选格的完整声明；等真正读到该格并看齐相邻抬头时，才可登记其单位。
+  const probe={measure() {}};
+  function independent(part) {
+    return readMoneyStatement(part.text,part.location,context,probe);
+  }
+  function statement(part,text=part.text,location=part.location) {
+    const owners=captions.get(part);
+    if (!owners) return readMoneyStatement(text,location,context,money);
+    const scopes=new Set();
+    if (!readMoneyStatement(text,location,context,{measure:(_value,scope)=>scopes.add(scope)})) return false;
+    const applicable=[...owners].filter(owner=>scopes.has('table') || !(owner.field==='otherPeriod' ||
+      (owner.field==='otherParty' && /(?:名称|全称|识别号|税号|代码)$/u.test(owner.label))));
+    if (!applicable.length) return readMoneyStatement(text,location,context,money);
+    if (applicable.length!==1) throw amountScopeError(location);
+    readMoneyStatement(applicable[0].text+':'+text,location,context,money);
+    return true;
+  }
+  function below(part) {
+    const index=byRow.get((part.throughRow ?? part.location.line)+1);
+    if (index===undefined || !neighboringLines(part.location,rows[index].location,part.throughRow)) return;
+    return parts[index].find(p=>p.location.column===part.location.column && p.throughColumn===part.throughColumn);
+  }
+  function qualifyNeighbors(owner,part) {
+    for (const neighbor of [part.right,below(part)]) if (neighbor) {
+      if (!captions.has(neighbor)) captions.set(neighbor,new Set());
+      captions.get(neighbor).add(owner);
     }
+  }
+  for (let index=0; index<rows.length; index++) {
+    const printed=parts[index];
     for (let pos=0; pos<printed.length; pos++) {
-      const {text,column}=printed[pos], location=position(index,column);
-      const [label,inline]=splitDeclaration(text);
-      const field=scopeField(label);
-      if (field==='otherParty' || field==='otherPeriod' || field==='annotation' || label==='附注') {
-        const note=/^(?:备注|说明|附注)$/u.test(label);
-        if (inline!==undefined && note) readMoneyStatement(inline,location,context,money);
-        if (inline===undefined && printed[pos+1] && !scopeField(printed[pos+1].text.split(/[:=]/u,1)[0])) {
-          const next=printed[++pos];
-          if (note) readMoneyStatement(next.text,position(index,next.column),context,money);
-        }
-        continue;
-      }
-      if (!scopeFields.includes(field) && field!=='moneyUnit' && field!=='currency') {
-        if (readMoneyStatement(text,location,context,money)) continue;
+      const part=printed[pos],{text,label,inline,field,location}=part;
+      if (consumed.has(part)) continue;
+      const unit=field==='moneyUnit' || field==='currency';
+      const note=noteLabel.test(label);
+      const scalar=scalarMetadata(label);
+      const neighbors=[part.right,below(part)].filter(Boolean);
+      const external=field==='otherParty' || field==='otherPeriod';
+      if (!scalar && !unit && !note && statement(part)) continue;
+      // 不能把“上期说明 / 金额单位：元”后半格单独授予本表。已具名的姓名、税号、日期各有自己的值格。
+      if (external || (!scalar && !unit && !note)) qualifyNeighbors(part,part);
+      if (note && !inline) for (const owner of captions.get(part) ?? []) qualifyNeighbors(owner,part);
+      if (!unit && !note && !scalar) {
         if (/^(?:本表)?(?:纳税人(?:单位)?(?:名称|识别号|全称)|(?:税款|税收)(?:归属|所属))/u.test(label))
           throw locatedError('vat_form_scope_unverified',location);
         if (planned && (printed.length>1 || !/\p{L}/u.test(text))) throw locatedError('source_read_plan_skipped_data',location);
         continue;
       }
-      let value=inline,valueLocation=location;
-      if (!value && printed[pos+1]) {
-        const next=printed[++pos];
-        value=next.text;
-        valueLocation=position(index,next.column);
-      }
-      if (!value && parts[index+1]?.length===1 && neighboringLines(rows[index].location,rows[index+1].location) &&
-          !scopeField(splitDeclaration(parts[index+1][0].text)[0])) {
-        const next=parts[++index][0];
-        value=next.text;
-        valueLocation=position(index,next.column);
-      }
-      // PDF 名称可换行。按表外原文顺序保留实际的续行，遇到下一抬头或表名即止。
-      if (margin && field==='taxpayerName' && pos===printed.length-1) {
-        while (parts[index+1]?.length===1 && neighboringLines(rows[index].location,rows[index+1].location)) {
-          const next=parts[index+1][0].text;
-          if (!/^[\p{L}\d()·.-]+$/u.test(next) || /项目|栏次|行次|累计|申报表/u.test(next) || scopeField(next)) break;
-          value=(value ?? '')+next;
-          index++;
+      let value=inline,valuePart=part;
+      if (!value) {
+        // 空格是一格。横向到实际合并边的下一格，纵向按原列和跨度找值；填入值的行仍须逐格读取。
+        for (const neighbor of neighbors) {
+          if (consumed.has(neighbor) || neighbor.field || neighbor.inline!==undefined) continue;
+          if (!isBareReturnUnit(neighbor.text) && independent(neighbor)) continue;
+          value=neighbor.text;
+          valuePart=neighbor;
+          consumed.add(neighbor);
+          if (external) qualifyNeighbors(part,neighbor);
+          break;
         }
       }
-      if (field==='moneyUnit' || field==='currency') {
-        if (!value || !readMoneyStatement(label+':'+value,valueLocation,context,money)) throw amountScopeError(valueLocation);
-      } else {
-        value=scopeValue(field,value,location);
-        if (scope[field] && value!==scope[field]) throw locatedError('vat_form_scope_unverified',location);
-        scope[field]=value;
+      const valueLocation=valuePart.location;
+      if (unit) {
+        if (!value) throw amountScopeError(location);
+        if (!statement(part,label+':'+value,valueLocation) && unitColumnScope(label)!==undefined)
+          throw amountScopeError(valueLocation);
+        continue;
       }
+      if (note) {
+        if (value) statement(part,value,valueLocation);
+        continue;
+      }
+      // 保留身份、他方、历史字段的原主语。内嵌的含糊金额声明不能按本表口径登记。
+      if (value) statement(part,label+':'+value,valueLocation);
+      if (!scopeFields.includes(field)) continue;
+      // 名称换行只沿页边同一位置续读。其他行和其他字段仍在原位置独立处理。
+      if (margin && field==='taxpayerName' && value && printed.at(-1)===part) {
+        let next=below(valuePart);
+        while (next && parts[byRow.get(next.location.line)].length===1 && !next.field && !consumed.has(next) &&
+            /^[\p{L}\d()·.-]+$/u.test(next.text) && !/项目|栏次|行次|累计|申报表/u.test(next.text) && !independent(next)) {
+          value+=next.text;
+          consumed.add(next);
+          next=below(next);
+        }
+      }
+      value=scopeValue(field,value,valueLocation);
+      if (scope[field] && value!==scope[field]) throw locatedError('vat_form_scope_unverified',valueLocation);
+      scope[field]=value;
     }
   }
 }
@@ -371,7 +431,7 @@ function readRows(tables,readPlan) {
       }
     } else checkUnit(label,known[i]==='moneyUnit' || known[i]==='currency'?'money':'text',at(row,i+1));
   }
-  const rows=[];
+  const rowsWithUnits=[];
   for (const [offset,data] of dataRows.entries()) {
     const raw=data.cells, line=sourceNumber(raw[columns.line-1]);
     const item=raw.slice(itemColumn,itemEnd+1).map(norm).join('');
@@ -380,15 +440,18 @@ function readRows(tables,readPlan) {
         throw locatedError('vat_form_field_unverified',data.location);
       continue;
     }
+    const rowUnits=[];
     for (const unit of unitColumns) {
       const location=at(data,unit.i+1);
       const value=raw[unit.i];
       if (norm(value)) {
-        money.measure(value,unit.scope,location,{rowOnly:true,currencyOnly:unit.field==='currency',requireValue:true});
+        unit.proof=money.measure(value,unit.scope,location,{rowOnly:true,currencyOnly:unit.field==='currency',requireValue:true});
         unit.through=data.mergedRowEnds?.[unit.i] ?? -1;
       } else if (unit.through<index+1+offset) {
-        money.requireUnit(unit.scope,unit.field,location);
+        unit.proof=undefined;
+        if (unit.field==='currency') money.requireCurrency(unit.scope,location);
       }
+      if (unit.proof) rowUnits.push(unit.proof);
     }
     for (const [i,value] of raw.entries()) {
       if (['otherParty','otherPeriod','moneyUnit','currency'].includes(known[i])) continue;
@@ -417,10 +480,10 @@ function readRows(tables,readPlan) {
       result[field]=raw[columns[field]-1];
     }
     result.taxIdPrinted=Boolean(columns.taxpayerId || scope.taxpayerId);
-    rows.push(result);
+    rowsWithUnits.push({row:result,rowUnits});
   }
-  const units=money.finish();
-  if (Object.keys(units).length) for (const result of rows) result.unitDigits=units;
+  const unitsForRow=money.finish();
+  const rows=rowsWithUnits.map(({row,rowUnits})=>({...row,unitDigits:unitsForRow(rowUnits)}));
   // 合并导出的多份申报须各自成表，不能丢下异主体或异期间的零散栏次后签出其余数字。
   const groups=groupReturns(rows);
   if (groups.length>1 && groups.some(group=>returnValues(group).findings.some(f=>f.code==='vat_form_field_unverified')))
@@ -440,28 +503,47 @@ function groupReturns(rows) {
 
 export function returnValues(rows) {
   const values={}, findings=[];
-  const minor=(row,field)=>row?.unitDigits?.[field]!==undefined ?
-    exactReturnMinor(row[field],row.unitDigits[field]) : returnMinor(row?.[field]);
+  const missing=new Set();
+  const scale=(row,field)=>row.unitDigits?.[field] ?? row.unitDigits?.table;
+  // 累计数只核栏位与原数格式，不参加本期账表对账。已印明的精度仍按原单位检查。
+  function validPrintedAmount(row,field) {
+    const digits=scale(row,field);
+    return digits===undefined ? ordinaryAmount.test(norm(row[field])) : exactReturnMinor(row[field],digits)!==null;
+  }
+  function comparedMinor(row,field) {
+    const digits=scale(row,field);
+    if (digits!==undefined) return exactReturnMinor(row[field],digits);
+    if (!isReturnNumber(row[field])) return null;
+    if (!missing.has(field)) {
+      missing.add(field);
+      const column=row.columns[field], name=field==='generalCurrent'?'一般项目本月数':'即征即退项目本月数';
+      findings.push({code:'vat_form_amount_unit_missing',number:row.line,field,location:{...row.location,column},
+        note:'请补第'+column+'列（'+name+'）的单位依据，标出原件中适用于该列的位置。'});
+    }
+    return undefined;
+  }
   for (const [number] of returnLines) {
     const matches=rows.filter(row=>row.line===number), row=matches[0];
     const titles=row ? applicableTitles(row.item) : [];
-    const amount=minor(row,'generalCurrent');
-    let field;
+    let amount,field;
     if (matches.length!==1) field='line';
     else if (titles.length!==1 || titles[0][0]!==number) field='item';
-    else if (amount===null) field='generalCurrent';
-    else field=['generalYtd','refundYtd'].find(key=>!emptyAmount(row[key]) && minor(row,key)===null);
+    else {
+      amount=comparedMinor(row,'generalCurrent');
+      if (amount===null) field='generalCurrent';
+      else field=['generalYtd','refundYtd'].find(key=>!emptyAmount(row[key]) && !validPrintedAmount(row,key));
+    }
     if (field) findings.push({code:'vat_form_field_unverified',number,location:row&&{...row.location,column:row.columns[field]}});
-    else values[number]=amount;
+    else if (amount!==undefined) values[number]=amount;
   }
   for (const row of rows) {
     if (!returnLines.some(line=>line[0]===row.line)) {
-      const field=['generalCurrent','generalYtd','refundYtd'].find(key=>!emptyAmount(row[key]) && minor(row,key)===null);
+      const field=['generalCurrent','generalYtd','refundYtd'].find(key=>!emptyAmount(row[key]) && !validPrintedAmount(row,key));
       if (field) findings.push({code:'vat_form_field_unverified',number:row.line,location:{...row.location,column:row.columns[field]}});
     }
     if (!emptyAmount(row.refundCurrent)) {
-      const refund=minor(row,'refundCurrent');
-      if (refund!=='0') findings.push({code:refund===null?'vat_form_field_unverified':'vat_other_tax_scope_requires_review',
+      const refund=comparedMinor(row,'refundCurrent');
+      if (refund!==undefined && refund!=='0') findings.push({code:refund===null?'vat_form_field_unverified':'vat_other_tax_scope_requires_review',
         number:row.line,location:{...row.location,column:row.columns.refundCurrent}});
     }
   }
@@ -479,8 +561,9 @@ export function inspectReturnSource(source,{offset,limit,readPlan}={}) {
     const groups=groupReturns(readRows(tables,readPlan));
     if (!groups.length) throw readPlanError('vat_form_field_unverified');
     for (const group of groups) {
-      const invalid=returnValues(group).findings.find(f=>f.code==='vat_form_field_unverified');
-      if (invalid) throw locatedError(invalid.code,invalid.location);
+      const {findings}=returnValues(group);
+      const invalid=findings.find(f=>f.code==='vat_form_field_unverified') ?? findings.find(f=>f.code==='vat_form_amount_unit_missing');
+      if (invalid) throw Object.assign(locatedError(invalid.code,invalid.location),{field:invalid.field,hint:invalid.note});
     }
   }
   return {...describeReadLayout(tables,{kind:'vat',sha256,classify,offset,limit}),...(readPlan!==undefined&&{planValidated:true})};

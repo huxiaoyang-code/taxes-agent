@@ -68,7 +68,7 @@ function tables(file) {
   return [];
 }
 export function reviewDeliveryVat({files,sources,vatLedger,period,enterpriseName,enterpriseKey,taxpayerId}) {
-  const issues=[], forms=[], coverage={originals:0,originalLines:0,workpapers:0,ledgerRows:0};
+  const issues=[], forms=[], incomplete=[], coverage={originals:0,originalLines:0,workpapers:0,ledgerRows:0};
   const add=(code,location,owner='bookkeeper',detail={})=>issues.push({code,owner,location,...detail});
   const plans=returnPlans(sources,add), registeredName=norm(enterpriseName), historical=[];
   const deadline=Date.now()+45000;
@@ -105,27 +105,34 @@ export function reviewDeliveryVat({files,sources,vatLedger,period,enterpriseName
       add('vat_form_scope_unverified',source.name,'accountant');continue;
     }
     const {values,findings}=returnValues(eligible);
-    for (const {code,number,location} of findings)
-      add(code,sourcePosition(source.name+' / '+number+'栏',location),'accountant');
-    if (Object.keys(values).length===lines.length) forms.push({name:source.name,values});
+    for (const {code,number,location,note} of findings)
+      add(code,sourcePosition(source.name+' / '+number+'栏',location),'accountant',note?{note}:{});
+    const missingUnit=findings.some(f=>f.code==='vat_form_amount_unit_missing');
+    if (!missingUnit && Object.keys(values).length===lines.length) forms.push({name:source.name,values});
+    else if (missingUnit && findings.every(f=>f.code==='vat_form_amount_unit_missing' || f.code==='vat_other_tax_scope_requires_review'))
+      incomplete.push({name:source.name,values});
   }
   coverage.originals=forms.length;
-  if (!forms.length) {
+  if (!forms.length && !incomplete.length) {
     for (const name of historical) add('vat_form_period_mismatch',name,'accountant');
     add('vat_original_required','本期增值税申报原表','accountant');
   }
   if (forms.some(f=>JSON.stringify(f.values)!==JSON.stringify(forms[0].values))) add('vat_original_versions_conflict','本期申报原表','accountant');
-  const amounts=forms[0]?.values??{};
+  // 一份原表只有部分栏次缺证时，其余已核栏次仍能列出差额。禁止跨份拼凑成完整申报。
+  const compared=forms[0] ?? (incomplete.length===1 ? incomplete[0] : undefined);
+  const amounts=compared?.values??{};
   coverage.originalLines=Object.keys(amounts).length;
-  if (forms.length) {
-    if (BigInt(amounts[24])+BigInt(amounts[25])+BigInt(amounts[26])-BigInt(amounts[27])!==BigInt(amounts[32]))
-      add('vat_original_rollforward',forms[0].name,'accountant');
+  if (compared) {
+    const allLines=coverage.originalLines===lines.length;
+    if (allLines && BigInt(amounts[24])+BigInt(amounts[25])+BigInt(amounts[26])-BigInt(amounts[27])!==BigInt(amounts[32]))
+      add('vat_original_rollforward',compared.name,'accountant');
     for (const [number,label,ledgerKey] of lines.filter(l=>l[2])) {
+      if (amounts[number]===undefined) continue;
       if(vatLedger?.[ledgerKey]==null) { add('vat_ledger_field_unverified',label,'accountant');continue; }
       coverage.ledgerRows++;
       if (String(vatLedger[ledgerKey])!==amounts[number]){
         const gap=BigInt(vatLedger[ledgerKey])-BigInt(amounts[number]);
-        const carried=number==='32'&&vatLedger.openingMinor!=null&&
+        const carried=number==='32'&&allLines&&vatLedger.openingMinor!=null&&
           BigInt(vatLedger.openingMinor)-BigInt(amounts[25])===gap&&
           String(vatLedger.currentMinor)===amounts[24]&&String(vatLedger.paidMinor)===amounts[27]&&amounts[26]==='0';
         add('vat_ledger_reconciliation',label+' / 第'+number+'栏','accountant',{actual:String(vatLedger[ledgerKey]),expected:amounts[number],
@@ -187,11 +194,11 @@ export function reviewDeliveryVat({files,sources,vatLedger,period,enterpriseName
             expected:definition?definition[0]+' / '+label:label,note:'更正源栏次与账载字段绑定，重新生成使用该绑定的底稿。'});continue;
         }
         const declared=amounts[definition[0]],posted=vatLedger?.[definition[2]];
-        if(!forms.length||minor(claimed)!==declared||posted==null||minor(bookValue)!==String(posted)){
+        if(!compared||(declared!==undefined&&minor(claimed)!==declared)||posted==null||minor(bookValue)!==String(posted)){
           add('vat_workpaper_value_mismatch',location,'bookkeeper',{
             actual:'申报 '+claimed+' 元 / 账载 '+bookValue+' 元',
             expected:'原表 '+(declared==null?'待核':formatCents(declared)+' 元')+' / 账库 '+(posted==null?'待核':formatCents(posted)+' 元'),
-            note:'按'+(forms[0]?.name??'本期原表')+'第'+definition[0]+'栏和同期账库的'+label+'分别重算。'});
+            note:'按'+(compared?.name??'本期原表')+'第'+definition[0]+'栏和同期账库的'+label+'分别重算。'});
         }
       }
       finishBlock();

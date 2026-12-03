@@ -114,40 +114,44 @@ function belongsToReturn(subject,{local,page,selectedPage}) {
 
 // 一条声明可以位于实际值格、金额表头或表外说明。数值所在位置不能代替单位所在位置。
 const address=p=>[p.table,p.area,p.row ?? p.line,p.column].join('/');
-export function returnMoneyEvidence(references=[],fields=amountFields) {
+export function returnMoneyEvidence(references,fields) {
+  const hasUnitPlan=references!==undefined;
   const pending=new Set(references);
   const byAddress=new Map();
-  for (const ref of references) {
+  for (const ref of pending) {
     const key=address(ref);
     if (!byAddress.has(key)) byAddress.set(key,[]);
     byAddress.get(key).push(ref);
   }
-  const facts=new Map(),rowFacts=new Map(),verified=new Set(),currencies=new Set(),missing=new Map();
+  const facts=new Map(),rowFacts=new Map(),verified=new Set(),citedRowScopes=new Set();
+  const currencies=new Set(),missingCurrencies=new Map();
   function record(scope,digits,location,{rowOnly=false,belongs=true}={}) {
-    if (digits===null) return;
+    if (digits===null) return false;
     if (!scope || !belongs || (scope!=='table' && !fields.includes(scope))) throw amountScopeError(location);
     const group=rowOnly?rowFacts:facts;
     if (group.has(scope) && group.get(scope).digits!==digits) throw amountScopeError(location);
     if (!group.has(scope)) group.set(scope,{digits,location});
-    if (rowOnly) return;
-    for (const ref of byAddress.get(address(location)) ?? []) if (ref.appliesTo===scope && (scope==='table' || fields.includes(scope))) {
+    let cited=false;
+    for (const ref of byAddress.get(address(location)) ?? []) if (ref.appliesTo===scope) {
       pending.delete(ref);
-      verified.add(scope);
+      (rowOnly?citedRowScopes:verified).add(scope);
+      cited=true;
     }
+    return cited;
   }
   function measure(value,scope,location,options={}) {
-    record(scope,denomination(value,location,options),location,options);
+    const digits=denomination(value,location,options);
+    const cited=record(scope,digits,location,options);
     if (options.currencyOnly && !options.rowOnly && options.belongs!==false) currencies.add(scope);
+    if (options.rowOnly && digits!==null) return {scope,digits,cited};
   }
-  function requireUnit(scope,field,location) {
-    const key=scope+'/'+field;
-    if (!missing.has(key)) missing.set(key,{scope,field,location});
+  function requireCurrency(scope,location) {
+    if (!missingCurrencies.has(scope)) missingCurrencies.set(scope,location);
   }
   function finish() {
     for (const ref of pending) throw amountScopeError(ref);
-    for (const {scope,field,location} of missing.values()) {
-      const declarations=field==='currency' ? currencies : facts;
-      if (!declarations.has('table') && !(scope==='table' ? fields.every(f=>declarations.has(f)) : declarations.has(scope)))
+    for (const [scope,location] of missingCurrencies) {
+      if (!currencies.has('table') && !(scope==='table' ? fields.every(f=>currencies.has(f)) : currencies.has(scope)))
         throw amountScopeError(location);
     }
     const scales={};
@@ -156,15 +160,28 @@ export function returnMoneyEvidence(references=[],fields=amountFields) {
       const column=facts.get(field);
       if (table && column && table.digits!==column.digits) throw amountScopeError(column.location);
       const fact=column ?? table;
-      if (fact && fact.digits!==yuanDigits && !verified.has(field) && !verified.has('table')) throw amountScopeError(fact.location);
-      for (const local of [rowFacts.get('table'),rowFacts.get(field)]) {
-        if (local && local.digits!==(fact?.digits ?? yuanDigits)) throw amountScopeError(local.location);
+      const cited=verified.has(field) || verified.has('table');
+      const yearTotal=field==='generalYtd' || field==='refundYtd';
+      if (fact && fact.digits!==yuanDigits && !cited && (!hasUnitPlan || yearTotal))
+        throw amountScopeError(fact.location);
+      for (const scope of ['table',field]) {
+        const local=rowFacts.get(scope);
+        if (local && (fact ? local.digits!==fact.digits : local.digits!==yuanDigits && !citedRowScopes.has(scope)))
+          throw amountScopeError(local.location);
       }
-      if (fact) scales[field]=fact.digits;
+      // 旧计划可采用原件明示的元。有单位计划时，一栏的引用只能证明其实际适用范围。
+      if (fact && (cited || (!hasUnitPlan && fact.digits===yuanDigits))) scales[field]=fact.digits;
     }
-    return scales;
+    return rowUnits=>{
+      const result={...scales};
+      for (const {scope,digits,cited} of rowUnits) {
+        // 逐行引用只覆盖该格的物理行。旧式单位列仍逐笔实读原件明示的元。
+        if (cited || (digits===yuanDigits && !citedRowScopes.has(scope))) result[scope]=digits;
+      }
+      return result;
+    };
   }
-  return {measure,requireUnit,finish};
+  return {measure,requireCurrency,finish};
 }
 
 const measuredSubject=/一般(?:计税)?项目|普通项目|即征即退|(?:[本全整该此](?:申报|报)?表|主表|表内|表中)|金额|税额|税款|数字|数值|数据|货币|币种|口径|尺度|单位/u;
@@ -172,6 +189,7 @@ const limitedAssertion=/不|非|若|假设|如果|例如|举例|示例|可选|�
 const concreteUnit=/(?:[元圆圓]|(?:人民币|[:=为是以按用])分)(?=$|[,、.:;()/]|为|计|列|填|的|作|表|与|和|但|或)/u;
 const measuring=/(?:单位|口径|尺度|币种|币别)(?:[:=]|为|是)|列示|计量|计价|填列|换算/u;
 const bareMoney=/^(?:人民币|CNY|RMB)?(?:[十百千万亿萬]?元|[角分]|[a-z]{3})$/iu;
+export const isBareReturnUnit=value=>bareMoney.test(norm(value));
 const otherSubject=/^(?:受托|代理|代办|对方|客户|供应商|购方|销方|商品|货物|数量|包装|装箱|上期|上月|上年同期|历史|例如|示例|举例)/u;
 // 先辨认单位，再核实单位前的主语与度量关系。不能仅因整句中出现“万元”便授权换算。
 const unitPhrase=/^(.+?)(?:的)?(?:金额|货币|计量|计价|度量|标示|显示|列示|单位|尺度|口径|统一|均)*(?:为|是|[:=]|以|按|用|采用|使用)((?:人民币|CNY|RMB)?(?:万元|元|分))(?:整)?$/iu;

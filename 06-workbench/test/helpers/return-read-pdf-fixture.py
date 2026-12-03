@@ -32,14 +32,27 @@ for page in fixture:
         pdf.rotate(angle)
         pdf.drawString(0, 0, text)
         pdf.restoreState()
-    rows = [[page.get("itemHeader", "项目"), "", page.get("lineHeader", "栏次"), "即征即退项目", "", "一般项目", ""],
+    rows = [[page.get("itemHeader", "项目"), "", page.get("lineHeader", "栏次"),
+             page.get("refundGroup", "即征即退项目"), "", page.get("generalGroup", "一般项目"), ""],
             ["", "", "", "本月数", "本年累计", "本年累计", "本月数"], *page["rows"]]
-    original = Table(rows, colWidths=[52, 170, 42, 75, 75, 75, 75], rowHeights=23)
-    original.setStyle(TableStyle([
+    widths = [52, 170, 42, 75, 75, 75, 75]
+    style = [
         ("FONT", (0, 0), (-1, -1), "STSong-Light", 10), ("GRID", (0, 0), (-1, -1), 0.7, colors.black),
         ("SPAN", (0, 0), (1, 1)), ("SPAN", (2, 0), (2, 1)),
         ("SPAN", (3, 0), (4, 0)), ("SPAN", (5, 0), (6, 0)),
-    ]))
+    ]
+    if "rowUnits" in page:
+        widths.append(90)
+        rows[0].append("金额计量单位")
+        rows[1].append("")
+        for index, data in enumerate(rows[2:]):
+            data.append(page["rowUnits"][index])
+        style.append(("SPAN", (7, 0), (7, 1)))
+        if "unitSpan" in page:
+            first, last = page["unitSpan"]
+            style.append(("SPAN", (7, first - 1), (7, last - 1)))
+    original = Table(rows, colWidths=widths, rowHeights=23)
+    original.setStyle(TableStyle(style))
     _, height = original.wrap(780, 450)
     original.drawOn(pdf, 24, 460 - height)
     pdf.showPage()

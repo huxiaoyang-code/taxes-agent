@@ -8,12 +8,12 @@ import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {reviewDeliveryVat} from '../server/delivery-vat-review.mjs';
 import {inspectReturnSource,readReturnOriginal,returnValues} from '../server/return-read-plan.mjs';
-import {name,period,paper,vatLedger,items} from './helpers/return-read-fixture.mjs';
+import {name,period,paper,vatLedger,items,formWithPreparer,preparerFormColumns} from './helpers/return-read-fixture.mjs';
 
 const digest=bytes=>createHash('sha256').update(bytes).digest('hex');
 const taxpayerId='SYNTHETICVAT9001', expectedValues={24:'2000',25:'-100',26:'0',27:'2000',32:'-100'};
 const csvCols={period:1,item:2,generalYtd:3,refundCurrent:4,taxpayerName:5,generalCurrent:6,line:7,refundYtd:8,taxpayerId:9};
-const csvHeader='归属月份,申报项目说明,一般项目本年累计,即征即退项目本月数,填报单位,一般项目当月申报数,申报序号,即征即退项目本年累计,纳税人识别号';
+const csvHeader='归属月份,申报项目说明,一般项目本年累计,即征即退项目本月数（元）,填报单位,一般项目当月申报数（元）,申报序号,即征即退项目本年累计,纳税人识别号';
 const sourceRows=items.map(([number,item,amount],i)=>[period,item,170+i,0,name,amount,number,80+i,taxpayerId].join(','));
 const csvBody=['"LOCAL_ONLY_RETURN_HEADING\n合成来源说明"','',csvHeader,...sourceRows].join('\n');
 function original(body,extension='.csv') {
@@ -57,8 +57,12 @@ function vatCli(t) {
   const entry=fileURLToPath(new URL('../server/source-read.mjs',import.meta.url)), db=join(dir,'unused.sqlite');
   return {db,read(bytes,plan) {
     writeFileSync(sourcePath,bytes);
-    writeFileSync(planPath,JSON.stringify(plan));
-    return spawnSync(process.execPath,[entry,'--kind','vat','--source',sourcePath,'--plan',planPath,'--limit','2'],{
+    const args=[entry,'--kind','vat','--source',sourcePath,'--limit','2'];
+    if (plan!==undefined) {
+      writeFileSync(planPath,JSON.stringify(plan));
+      args.push('--plan',planPath);
+    }
+    return spawnSync(process.execPath,args,{
       env:{...process.env,FINANCE_SOURCE_ROOT:dir,FINANCE_DATABASE_PATH:db},encoding:'utf8',windowsHide:true});
   }};
 }
@@ -82,13 +86,17 @@ const printedAmounts=['18.64','4.37','0','7.20','15.81'];
 const yuanLedger={currentMinor:'1864',openingMinor:'437',paidMinor:'720',closingMinor:'1581'};
 const wanLedger={currentMinor:'18640000',openingMinor:'4370000',paidMinor:'7200000',closingMinor:'15810000'};
 
-function unitForm({header=unitHeader,amounts=printedAmounts,ytd='103.82',refundCurrent='0',refundYtd='81',rowUnit,notes=[]}={}) {
+function unitForm({header=unitHeader,amounts=printedAmounts,ytd='103.82',refundCurrent='0',refundYtd='81',rowUnit,currency,notes=[]}={}) {
   const rows=items.map(([line,item],i)=>{
     const cells=[line,item,name,amounts[i],ytd,refundCurrent,refundYtd,period,taxpayerId];
-    if (rowUnit!==undefined) cells.push(rowUnit);
+    if (rowUnit!==undefined) cells.push(Array.isArray(rowUnit)?rowUnit[i]:rowUnit);
+    if (currency!==undefined) cells.push(currency);
     return cells.join(',');
   });
-  return original([rowUnit===undefined?header:header+',金额计量单位',...rows,...notes].join('\n'));
+  const headings=[header];
+  if (rowUnit!==undefined) headings.push('金额计量单位');
+  if (currency!==undefined) headings.push('币种');
+  return original([headings.join(','),...rows,...notes].join('\n'));
 }
 function unitPosition(row,column,appliesTo,area='body') {
   return {table:1,area,row,column,appliesTo};
@@ -105,6 +113,163 @@ function reconcileLedger(sources,ledger) {
   })].join('\n');
   return review(sources,[{name:'合成账税核对.csv',bytes:Buffer.from(workpaper)}],ledger);
 }
+
+const missingUnit='vat_form_amount_unit_missing';
+function missingAt(result,column,row) {
+  const position=(row===undefined?'':'第'+row+'行')+'第'+column+'列';
+  assert(result.issues.some(i=>i.code===missingUnit && i.location.includes(position)),JSON.stringify(result));
+}
+
+test('无单位的旧表可预览；旧列计划、人民币币种、累计列的元和填列精度都不能证明一般本月的单位',t=>{
+  const cli=vatCli(t);
+  const old=original(csvBody.replaceAll('（元）',''));
+  const preview=cli.read(old.bytes);
+  assert.equal(preview.status,0,preview.stderr);
+  const layout=JSON.parse(preview.stdout);
+  assert.equal(layout.sourceSha256,old.sha256);
+  assert.equal(layout.planValidated,undefined);
+  assert(layout.rows.find(r=>r.row===4).cells.some(c=>c.column===6 && c.type==='generalCurrent'));
+  const rejected=cli.read(old.bytes,planFor(old));
+  assert.equal(rejected.status,3);
+  assert.equal(JSON.parse(rejected.stderr).code,missingUnit);
+  missingAt(review(withPlan(old,planFor(old))),6);
+  for (const source of [unitForm(),unitForm({currency:'人民币'}),unitForm({currency:'人民币元'}),
+    unitForm({header:unitHeader.replace('一般项目本年累计','一般项目本年累计（元）'),currency:'CNY'}),
+    unitForm({header:unitHeader.replace('一般项目本月数','一般项目本月数（列至角分）'),currency:'人民币'})]) {
+    const oldPlan=planFor(source,unitColumns,1);
+    for (const bundle of [[source],withPlan(source,oldPlan)]) {
+      const checked=reconcileLedger(bundle,yuanLedger);
+      missingAt(checked,4);
+      assert.equal(checked.coverage.ledgerRows,0);
+    }
+    assert.throws(()=>inspectReturnSource(source,{readPlan:oldPlan}),{code:missingUnit});
+  }
+  assert(!existsSync(cli.db));
+});
+
+test('填表人后的 B7 留白，C7 独立约束 D 列，E1 的元只属于即征即退；补证后保留万元差额',t=>{
+  const cli=vatCli(t),general=unitPosition(7,3,'generalCurrent'),refund=unitPosition(1,5,'refundCurrent');
+  for (const unit of ['万元','元']) {
+    const source=original(formWithPreparer({unit,amounts:printedAmounts}));
+    const base=planFor(source,preparerFormColumns,1);
+    const incomplete={...base,moneyUnits:[refund]};
+    const rejected=cli.read(source.bytes,incomplete);
+    assert.equal(rejected.status,3);
+    const error=JSON.parse(rejected.stderr);
+    assert.equal(error.code,missingUnit);
+    assert.equal(error.location.column,4);
+    assert(Number.isSafeInteger(error.location.row));
+    assert.match(error.hint,/单位/);
+    for (const local of [name,printedAmounts[0],'填表人']) assert(!rejected.stderr.includes(local));
+    const checked=reconcileLedger(withPlan(source,incomplete),yuanLedger);
+    missingAt(checked,4);
+    assert.equal(checked.coverage.ledgerRows,0);
+
+    const covered={...base,moneyUnits:[general,refund]};
+    const accepted=cli.read(source.bytes,covered);
+    assert.equal(accepted.status,0,accepted.stderr);
+    assert.equal(JSON.parse(accepted.stdout).planValidated,true);
+    const full=reconcileLedger(withPlan(source,covered),yuanLedger);
+    if (unit==='万元') {
+      const partiallyCovered={...base,moneyUnits:[general]};
+      const partial=reconcileLedger(withPlan(source,partiallyCovered),yuanLedger);
+      missingAt(partial,5);
+      assert.throws(()=>inspectReturnSource(source,{readPlan:partiallyCovered}),{code:missingUnit});
+      for (const result of [partial,full]) {
+        const gap=result.issues.find(i=>i.code==='vat_ledger_reconciliation' && i.location==='本期应纳 / 第24栏');
+        assert.deepEqual([gap?.actual,gap?.expected,gap?.differenceMinor],['1864','18640000','-18638136']);
+      }
+      assert(!codes(full).includes(missingUnit));
+      for (const legacy of [[source],withPlan(source,base)]) {
+        assert(codes(reconcileLedger(legacy,yuanLedger)).includes('vat_form_amount_scope_unverified'));
+      }
+    } else {
+      assert.deepEqual(full,{issues:[],coverage:{originals:1,originalLines:5,workpapers:1,ledgerRows:4}});
+      for (const legacy of [[source],withPlan(source,base)]) assert.deepEqual(reconcileLedger(legacy,yuanLedger).issues,[]);
+    }
+    const misapplied={...base,moneyUnits:[{...general,appliesTo:'table'},refund]};
+    assert.throws(()=>inspectReturnSource(source,{readPlan:misapplied}),{code:'vat_form_amount_scope_unverified'});
+  }
+});
+
+test('同样印着元，备注可以约束本表，受托方和历史所属期的声明各归原主语',()=>{
+  const source=unitForm({notes:['备注,金额单位：元']});
+  const plan=unitPlan(source,unitPosition(7,2,'table'));
+  assert.deepEqual(reconcileLedger(withPlan(source,plan),yuanLedger).issues,[]);
+  for (const [note,column] of [
+    ['上期说明,金额单位：元',2],
+    ['上期所属期,2026-08,金额单位：元',3],
+    ['受托机构名称：合成代办；金额单位：元',1],
+  ]) {
+    const other=unitForm({notes:[note]}), mapping=unitPlan(other,unitPosition(7,column,'table'));
+    assert.throws(()=>inspectReturnSource(other,{readPlan:mapping}),{code:'vat_form_amount_scope_unverified'});
+    assert(codes(reconcileLedger(withPlan(other,mapping),yuanLedger)).includes('vat_form_amount_scope_unverified'));
+  }
+});
+
+test('空白即退本月无需折算，印有零的即退本月仍要独立证明其单位',()=>{
+  const header=unitHeader.replace('一般项目本月数','一般项目本月数（元）');
+  const current=unitPosition(1,4,'generalCurrent');
+  for (const refundCurrent of ['','—','0.00','1.00']) {
+    const source=unitForm({header,refundCurrent}), plan=unitPlan(source,current);
+    const result=reconcileLedger(withPlan(source,plan),yuanLedger);
+    if (refundCurrent==='' || refundCurrent==='—') {
+      assert.equal(inspectReturnSource(source,{readPlan:plan}).planValidated,true);
+      assert.deepEqual(result.issues,[]);
+    } else {
+      assert.throws(()=>inspectReturnSource(source,{readPlan:plan}),{code:missingUnit});
+      missingAt(result,6);
+    }
+  }
+});
+
+test('逐行单位按实际坐标覆盖，缺证的零值与币种不能兜底，其他已证行的账差仍须披露',t=>{
+  const all=unitForm({rowUnit:'元',currency:'人民币'}),oldPlan=planFor(all,unitColumns,1);
+  for (const bundle of [[all],withPlan(all,oldPlan),withPlan(all,unitPlan(all))]) {
+    assert.deepEqual(reconcileLedger(bundle,yuanLedger).issues,[]);
+  }
+  const cli=vatCli(t), positions=items.map((_,i)=>unitPosition(i+2,10,'table'));
+  for (const [unit,ledger] of [['元',yuanLedger],['万元',wanLedger]]) {
+    const source=unitForm({rowUnit:unit,currency:'人民币'});
+    const plan=unitPlan(source,...positions);
+    const accepted=cli.read(source.bytes,plan);
+    assert.equal(accepted.status,0,accepted.stderr);
+    assert.equal(JSON.parse(accepted.stdout).planValidated,true);
+    assert.deepEqual(reconcileLedger(withPlan(source,plan),ledger).issues,[]);
+    const four=unitPlan(source,...positions.slice(0,-1));
+    const partial=reconcileLedger(withPlan(source,four),ledger);
+    missingAt(partial,4,6);
+    missingAt(partial,6,6);
+    assert.equal(partial.coverage.ledgerRows,3);
+    assert.throws(()=>inspectReturnSource(source,{readPlan:four}),err=>err.code===missingUnit && err.location?.row===6);
+  }
+  for (const [label,missingColumn,ledgerRows] of [['一般项目本月数',6,4],['即征即退项目本月数',4,0]]) {
+    const scoped=original(all.bytes.toString('utf8').replace('金额计量单位',label+'金额计量单位'));
+    const result=reconcileLedger(withPlan(scoped,planFor(scoped,unitColumns,1)),yuanLedger);
+    missingAt(result,missingColumn);
+    assert.equal(result.coverage.ledgerRows,ledgerRows);
+  }
+  const rowUnit=['元','元','','元','元'];
+  const partial=unitForm({rowUnit,currency:'人民币',amounts:['19.64',...printedAmounts.slice(1)]});
+  const plan=planFor(partial,unitColumns,1);
+  for (const bundle of [[partial],withPlan(partial,plan)]) {
+    const result=reconcileLedger(bundle,yuanLedger);
+    missingAt(result,4,4);
+    missingAt(result,6,4);
+    const gap=result.issues.find(i=>i.code==='vat_ledger_reconciliation' && i.location==='本期应纳 / 第24栏');
+    assert.deepEqual([gap?.actual,gap?.expected,gap?.differenceMinor],['1864','1964','-100']);
+  }
+  assert.throws(()=>inspectReturnSource(partial,{readPlan:plan}),err=>err.code===missingUnit && err.location?.column===4 && err.location.row===4);
+  const supplemented=unitForm({rowUnit,currency:'人民币',notes:['本表金额单位：元']});
+  const footer=unitPosition(7,1,'table');
+  assert.deepEqual(reconcileLedger(withPlan(supplemented,unitPlan(supplemented,footer)),yuanLedger).issues,[]);
+  const contradiction=unitForm({rowUnit:'万元',notes:['本表金额单位：元']});
+  for (const positionsToCheck of [[footer],[...positions,footer]]) {
+    assert.throws(()=>inspectReturnSource(contradiction,{readPlan:unitPlan(contradiction,...positionsToCheck)}),{code:'vat_form_amount_scope_unverified'});
+  }
+  const mixedRows=unitForm({rowUnit:['元','万元','元','元','元']});
+  assert.throws(()=>inspectReturnSource(mixedRows,{readPlan:unitPlan(mixedRows,...positions)}),{code:'vat_form_amount_scope_unverified'});
+});
 
 test('A7 备注的万元约束全表，18.64 万元与 186,400 元核平，原数照录到账保留四项差额',t=>{
   const source=unitForm({notes:['备注：本表金额均以万元列示']});
@@ -263,8 +428,39 @@ function pdfSource(pages) {
   assert.equal(run.status,0,run.stderr.toString());
   return original(run.stdout,'.pdf');
 }
-test('文本 PDF 在同一原表的合并项目、两级表头和原页坐标重新取数',()=>{
+
+test('PDF 按原页实际合并范围继承单位，纵向合并结束后的空格及另一个列组均须独立有据',()=>{
   const page={name,id:taxpayerId,rows:pdfRows};
+  const unmarked=pdfSource([page]), old=planFor(unmarked,pdfColumns,2);
+  assert.equal(inspectReturnSource(unmarked).sourceSha256,unmarked.sha256);
+  assert.throws(()=>inspectReturnSource(unmarked,{readPlan:old}),{code:missingUnit});
+  for (const bundle of [[unmarked],withPlan(unmarked,old)]) missingAt(review(bundle),7);
+
+  const grouped=pdfSource([{...page,generalGroup:'一般项目（元）',refundGroup:'即征即退项目（元）'}]);
+  const refund=unitPosition(1,4,'refundCurrent');
+  const both={...planFor(grouped,pdfColumns,2),moneyUnits:[unitPosition(1,6,'generalCurrent'),refund]};
+  assert.deepEqual(review(withPlan(grouped,both)).issues,[]);
+  const one={...both,moneyUnits:[refund]};
+  missingAt(review(withPlan(grouped,one)),7);
+
+  const rowUnits=['元','','','',''];
+  const covered=pdfSource([{...page,rowUnits,unitSpan:[3,7]}]);
+  const base=planFor(covered,pdfColumns,2),anchor=unitPosition(3,8,'table');
+  for (const plan of [base,{...base,moneyUnits:[anchor]}]) assert.deepEqual(review(withPlan(covered,plan)).issues,[]);
+  const blankInside={...base,moneyUnits:[unitPosition(4,8,'table')]};
+  assert.throws(()=>inspectReturnSource(covered,{readPlan:blankInside}),{code:'vat_form_amount_scope_unverified'});
+  const cut=pdfSource([{...page,rowUnits,unitSpan:[3,6]}]);
+  const cutBase=planFor(cut,pdfColumns,2);
+  for (const plan of [cutBase,{...cutBase,moneyUnits:[anchor]}]) {
+    const missing=review(withPlan(cut,plan));
+    missingAt(missing,7,7);
+    missingAt(missing,4,7);
+    assert(missing.issues.filter(i=>i.code===missingUnit).every(i=>i.location.includes('第1页')));
+  }
+});
+
+test('文本 PDF 在同一原表的合并项目、两级表头和原页坐标重新取数',()=>{
+  const page={name,id:taxpayerId,rows:pdfRows,margin:[[25,40,0,'本表金额单位：元']]};
   const source=pdfSource([page]);
   const columns=pdfColumns;
   const plan=planFor(source,columns,2);
@@ -306,7 +502,8 @@ test('逐行单位、表尾金额声明和金额字面值均从同一份原表�
   }
   evaluate(body);
   evaluate(body+'\n金额单位：人民币元（列至角分）');
-  for (const unit of ['万元','分','USD','']) evaluate(body.replace(',元\n',','+unit+'\n'),'vat_form_amount_scope_unverified');
+  for (const unit of ['万元','分','USD']) evaluate(body.replace(',元\n',','+unit+'\n'),'vat_form_amount_scope_unverified');
+  evaluate(body.replace(',元\n',',\n'),'vat_form_amount_unit_missing');
   for (const headerName of ['金额单位（请填写）','附加栏']) {
     evaluate(body.replace('金额计量单位',headerName).replace(',元\n',',万元\n'),'vat_form_amount_scope_unverified');
   }
@@ -317,7 +514,7 @@ test('逐行单位、表尾金额声明和金额字面值均从同一份原表�
 });
 
 test('受托方和办理月可与纳税人及税款所属期并列，位置计划不能覆盖原件角色',()=>{
-  const roles='受托申报机构名称,申报月份,栏次,表内项目,一般项目本月数';
+  const roles='受托申报机构名称,申报月份,栏次,表内项目,一般项目本月数（元）';
   const header='纳税人名称（公章）：'+name+'\n税款所属时间：自2026年9月1日至2026年9月30日';
   const body=[header,roles,...items.map(([line,item,amount])=>['合成代理机构','2026-10',line,item,amount].join(','))].join('\n');
   const columns={line:3,item:4,generalCurrent:5};
@@ -335,7 +532,7 @@ test('受托方和办理月可与纳税人及税款所属期并列，位置计�
     const bad=original(body.replace(from,to));
     for (const bundle of [[bad],withPlan(bad,planFor(bad,columns,3))]) assert(codes(review(bundle)).includes(code));
   }
-  const transposed=original(body.replace(header,'纳税人名称（公章）,税款所属时间,金额单位\n'+name+',2026年9月,元'));
+  const transposed=original(body.replace(header,'纳税人名称（公章）,税款所属时间,金额单位\n'+name+',2026年9月,元').replace('本月数（元）','本月数'));
   const joined=original(body.replace(header,'纳税人名称（公章）：'+name+'税款所属时间：2026年9月'));
   for (const [sample,n] of [[transposed,3],[joined,2]]) {
     assert.deepEqual(review([sample]).issues,[]);
