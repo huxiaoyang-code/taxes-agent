@@ -16,6 +16,10 @@ pdf = canvas.Canvas(output, pagesize=(820, 600))
 pdfmetrics.registerFont(UnicodeCIDFont("STSong-Light"))
 for page in fixture:
     pdf.setFont("STSong-Light", 13)
+    if "cover" in page:
+        pdf.drawString(24, 560, page["cover"])
+        pdf.showPage()
+        continue
     pdf.drawString(24, 560, "增值税及附加税费申报表（一般纳税人适用）")
     pdf.drawString(24, 535, "纳税人名称：" + page["name"])
     if page.get("nameContinuation"):

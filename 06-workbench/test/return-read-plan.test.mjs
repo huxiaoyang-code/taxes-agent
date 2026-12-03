@@ -27,8 +27,8 @@ function withPlan(source,plan) {
   const bytes=Buffer.from(JSON.stringify(plan));
   return [source,{name:source.name+'.read-plan.json',bytes,sha256:digest(bytes)}];
 }
-function review(sources,files=[{name:'税费底稿.csv',bytes:Buffer.from(paper)}]) {
-  return reviewDeliveryVat({period,enterpriseName:name,taxpayerId,vatLedger,sources,files});
+function review(sources,files=[{name:'税费底稿.csv',bytes:Buffer.from(paper)}],ledger=vatLedger) {
+  return reviewDeliveryVat({period,enterpriseName:name,taxpayerId,vatLedger:ledger,sources,files});
 }
 const codes=result=>result.issues.map(i=>i.code);
 
@@ -50,25 +50,148 @@ test('CSV 计划按原物理行与重排列重读，布局回执保留字段类�
   assert.equal(review([],withPlan(source,plan)).coverage.originals,0);
 });
 
-test('本机 CLI 对原件位置计划给出验证回执，文件变更后给出稳定错误码',t=>{
+function vatCli(t) {
   const dir=mkdtempSync(join(tmpdir(),'synthetic-vat-reader-'));
   t.after(()=>rmSync(dir,{recursive:true,force:true}));
-  const source=original(csvBody), sourcePath=join(dir,'合成税表.csv'), planPath=sourcePath+'.read-plan.json';
-  writeFileSync(sourcePath,source.bytes);
-  writeFileSync(planPath,JSON.stringify(planFor(source)));
+  const sourcePath=join(dir,'合成税表.csv'), planPath=sourcePath+'.read-plan.json';
   const entry=fileURLToPath(new URL('../server/source-read.mjs',import.meta.url)), db=join(dir,'unused.sqlite');
-  const invoke=()=>spawnSync(process.execPath,[entry,'--kind','vat','--source',sourcePath,'--plan',planPath,'--limit','2'],{
-    env:{...process.env,FINANCE_SOURCE_ROOT:dir,FINANCE_DATABASE_PATH:db},encoding:'utf8',windowsHide:true});
-  const ok=invoke();
+  return {db,read(bytes,plan) {
+    writeFileSync(sourcePath,bytes);
+    writeFileSync(planPath,JSON.stringify(plan));
+    return spawnSync(process.execPath,[entry,'--kind','vat','--source',sourcePath,'--plan',planPath,'--limit','2'],{
+      env:{...process.env,FINANCE_SOURCE_ROOT:dir,FINANCE_DATABASE_PATH:db},encoding:'utf8',windowsHide:true});
+  }};
+}
+
+test('本机 CLI 对原件位置计划给出验证回执，文件变更后给出稳定错误码',t=>{
+  const cli=vatCli(t),source=original(csvBody),plan=planFor(source);
+  const ok=cli.read(source.bytes,plan);
   assert.equal(ok.status,0,ok.stderr);
   const view=JSON.parse(ok.stdout);
   assert.deepEqual([view.planValidated,view.sourceSha256,view.rows.length],[true,digest(source.bytes),2]);
   for (const privateValue of [name,taxpayerId,'LOCAL_ONLY_RETURN_HEADING','归属月份']) assert(!ok.stdout.includes(privateValue));
-  writeFileSync(sourcePath,csvBody+'\n');
-  const stale=invoke();
+  const stale=cli.read(csvBody+'\n',plan);
   assert.equal(stale.status,3);
   assert.equal(JSON.parse(stale.stderr).code,'source_read_plan_source_changed');
-  assert(!existsSync(db));
+  assert(!existsSync(cli.db));
+});
+
+const unitColumns={line:1,item:2,taxpayerName:3,generalCurrent:4,generalYtd:5,refundCurrent:6,refundYtd:7,period:8,taxpayerId:9};
+const unitHeader='栏次,项目,纳税人名称,一般项目本月数,一般项目本年累计,即征即退项目本月数,即征即退项目本年累计,税款所属期,纳税人识别号';
+const printedAmounts=['18.64','4.37','0','7.20','15.81'];
+const yuanLedger={currentMinor:'1864',openingMinor:'437',paidMinor:'720',closingMinor:'1581'};
+const wanLedger={currentMinor:'18640000',openingMinor:'4370000',paidMinor:'7200000',closingMinor:'15810000'};
+
+function unitForm({header=unitHeader,amounts=printedAmounts,ytd='103.82',refundCurrent='0',refundYtd='81',rowUnit,notes=[]}={}) {
+  const rows=items.map(([line,item],i)=>{
+    const cells=[line,item,name,amounts[i],ytd,refundCurrent,refundYtd,period,taxpayerId];
+    if (rowUnit!==undefined) cells.push(rowUnit);
+    return cells.join(',');
+  });
+  return original([rowUnit===undefined?header:header+',金额计量单位',...rows,...notes].join('\n'));
+}
+function unitPosition(row,column,appliesTo,area='body') {
+  return {table:1,area,row,column,appliesTo};
+}
+function unitPlan(source,...positions) {
+  return {...planFor(source,unitColumns,1),moneyUnits:positions};
+}
+// 底稿把四个栏次各自与账簿对平。只有重开原表取数才能辨别两本账哪本正确。
+function reconcileLedger(sources,ledger) {
+  const rows=[['本期应纳',24,'currentMinor'],['期初未缴',25,'openingMinor'],['本期已缴',27,'paidMinor'],['期末未缴',32,'closingMinor']];
+  const workpaper=[paper.split('\n')[0],...rows.map(([label,line,key])=>{
+    const amount=(Number(ledger[key])/100).toFixed(2);
+    return ['增值税',label,line,amount,label,amount].join(',');
+  })].join('\n');
+  return review(sources,[{name:'合成账税核对.csv',bytes:Buffer.from(workpaper)}],ledger);
+}
+
+test('A7 备注的万元约束全表，18.64 万元与 186,400 元核平，原数照录到账保留四项差额',t=>{
+  const source=unitForm({notes:['备注：本表金额均以万元列示']});
+  const plan=unitPlan(source,unitPosition(7,1,'table')),bundle=withPlan(source,plan);
+  const cli=vatCli(t).read(source.bytes,plan);
+  assert.equal(cli.status,0,cli.stderr);
+  assert.equal(JSON.parse(cli.stdout).planValidated,true);
+  const result=returnValues(readReturnOriginal(source,{readPlan:plan}));
+  assert.deepEqual(result,{values:{24:'18640000',25:'4370000',26:'0',27:'7200000',32:'15810000'},findings:[]});
+
+  const wrong=reconcileLedger(bundle,yuanLedger);
+  assert.deepEqual(wrong.issues.filter(i=>i.code==='vat_ledger_reconciliation').map(i=>[i.location,i.actual,i.expected,i.differenceMinor]),[
+    ['本期应纳 / 第24栏','1864','18640000','-18638136'],['期初未缴 / 第25栏','437','4370000','-4369563'],
+    ['本期已缴 / 第27栏','720','7200000','-7199280'],['期末未缴 / 第32栏','1581','15810000','-15808419']]);
+  assert.equal(wrong.issues.find(i=>i.code==='vat_workpaper_value_mismatch').expected,'原表 186400.00 元 / 账库 18.64 元');
+  assert.deepEqual(reconcileLedger(bundle,wanLedger),{issues:[],coverage:{originals:1,originalLines:5,workpapers:1,ledgerRows:4}});
+  for (const legacy of [[source],withPlan(source,planFor(source,unitColumns,1))]) {
+    const receipt=reconcileLedger(legacy,yuanLedger);
+    assert(codes(receipt).includes('vat_form_amount_scope_unverified'),JSON.stringify(receipt));
+  }
+  const reworded=unitForm({notes:['附注：上列数值的度量口径是万元']});
+  assert.deepEqual(reconcileLedger(withPlan(reworded,unitPlan(reworded,unitPosition(7,1,'table'))),wanLedger).issues,[]);
+  assert(codes(reconcileLedger([reworded],yuanLedger)).includes('vat_form_amount_scope_unverified'));
+});
+
+test('D1 元及列至角分允许按元核账，各金额栏单独标注的万元只适用于原列',t=>{
+  const precisionHeader=unitHeader.replace('一般项目本月数','一般项目本月数（元，列至角分）');
+  const source=unitForm({header:precisionHeader,rowUnit:'元（列至角分）'});
+  const current=unitPosition(1,4,'generalCurrent'), plan=unitPlan(source,current);
+  const cli=vatCli(t).read(source.bytes,plan);
+  assert.equal(cli.status,0,cli.stderr);
+  assert.equal(JSON.parse(cli.stdout).rows[0].cells.find(c=>c.column===4).type,'generalCurrent');
+  for (const bundle of [[source],withPlan(source,planFor(source,unitColumns,1)),withPlan(source,plan)])
+    assert.deepEqual(reconcileLedger(bundle,yuanLedger).issues,[]);
+
+  const splitHeader=precisionHeader.replaceAll('本年累计','本年累计（万元）').replace('即征即退项目本月数','即征即退项目本月数（万元）');
+  const split={header:splitHeader,ytd:'0.000001',refundCurrent:'0.000000',refundYtd:'0.000002'};
+  const mixed=unitForm(split), ytd=unitPosition(1,5,'generalYtd');
+  const refunds=[unitPosition(1,6,'refundCurrent'),unitPosition(1,7,'refundYtd')];
+  assert.deepEqual(reconcileLedger(withPlan(mixed,unitPlan(mixed,current,ytd,...refunds)),yuanLedger).issues,[]);
+  for (const appliesTo of ['table','generalCurrent']) {
+    const widened=unitPlan(mixed,current,{...ytd,appliesTo},...refunds);
+    assert.throws(()=>inspectReturnSource(mixed,{readPlan:widened}),{code:'vat_form_amount_scope_unverified'});
+    assert(codes(reconcileLedger(withPlan(mixed,widened),yuanLedger)).includes('vat_form_amount_scope_unverified'));
+  }
+  for (const [value,code] of [['0.000001','vat_other_tax_scope_requires_review'],['0.0000001','vat_form_field_unverified']]) {
+    const refund=unitForm({...split,refundCurrent:value}), readPlan=unitPlan(refund,current,ytd,...refunds);
+    const issues=reconcileLedger(withPlan(refund,readPlan),yuanLedger).issues;
+    const issue=issues.find(i=>i.code===code);
+    assert.match(issue?.location ?? '',/24栏.*第2行第6列/,JSON.stringify({value,issues}));
+    if (code==='vat_form_field_unverified') assert.throws(()=>inspectReturnSource(refund,{readPlan}),{code});
+  }
+});
+
+test('引用金额、币种、精度和人为倍率均不能代替原件计量单位，漏掉相反声明也要拦截',()=>{
+  const wan='备注：本表金额均以万元列示', footer=unitPosition(7,1,'table');
+  const cases=[
+    [unitForm({notes:[wan]}),unitPosition(2,4,'table')],
+    [unitForm({notes:['币种：人民币']}),footer],
+    [unitForm({notes:['填列精度：列至角分']}),footer],
+    [unitForm({notes:[wan+'；本期不适用上述示例']}),footer],
+    [unitForm({notes:[wan,'备注：本表金额均以人民币元列示']}),footer],
+    [unitForm({notes:[wan,'币种：美元']}),footer],
+  ];
+  for (const [source,position] of cases) {
+    const plan=unitPlan(source,position);
+    assert.throws(()=>inspectReturnSource(source,{readPlan:plan}),{code:'vat_form_amount_scope_unverified'});
+    assert(codes(reconcileLedger(withPlan(source,plan),yuanLedger)).includes('vat_form_amount_scope_unverified'));
+  }
+  const source=unitForm({notes:[wan]}), forged=unitPlan(source,{...footer,multiplier:1});
+  assert.throws(()=>inspectReturnSource(source,{readPlan:forged}),{code:'source_read_plan_invalid'});
+  assert(codes(reconcileLedger(withPlan(source,forged),yuanLedger)).includes('source_read_plan_invalid'));
+});
+
+test('万元的小数须先按原单位换算，正负一分可以核平，次分须退回',()=>{
+  const note='备注：本表金额均以万元列示', unit=unitPosition(7,1,'table');
+  const source=unitForm({notes:[note],amounts:['0.000001','-0.000001','0','0','0']});
+  const plan=unitPlan(source,unit);
+  assert.deepEqual(returnValues(readReturnOriginal(source,{readPlan:plan})),{values:{24:'1',25:'-1',26:'0',27:'0',32:'0'},findings:[]});
+  const ledger={currentMinor:'1',openingMinor:'-1',paidMinor:'0',closingMinor:'0'};
+  assert.deepEqual(reconcileLedger(withPlan(source,plan),ledger).issues,[]);
+  const cents=unitForm({notes:['本表金额单位：分'],amounts:['1','-1','0','0','0'],ytd:'10382'});
+  assert.deepEqual(reconcileLedger(withPlan(cents,unitPlan(cents,unit)),ledger).issues,[]);
+  const fractional=unitForm({notes:[note],amounts:['0.0000001','-0.0000001','0','0','0']});
+  const bad=unitPlan(fractional,unit);
+  assert.throws(()=>inspectReturnSource(fractional,{readPlan:bad}),{code:'vat_form_field_unverified'});
+  assert(codes(reconcileLedger(withPlan(fractional,bad),ledger)).includes('vat_form_field_unverified'));
 });
 
 test('读取计划不能改原值、跳过表块、遗漏已印栏或把累计及即征即退作为一般项目本月',()=>{
@@ -131,6 +254,8 @@ test('逐份原件、计划及当前账套和所属期独立复核，两版原�
   }
 });
 
+const pdfColumns={item:1,line:3,refundCurrent:4,refundYtd:5,generalYtd:6,generalCurrent:7};
+const pdfRows=items.map(([line,item,amount],i)=>['税款',item,line,'0',String(80+i),String(170+i),amount]);
 function pdfSource(pages) {
   const python=process.env.FINANCE_PYTHON_PATH || (process.platform==='win32'?'python':'python3');
   const fixture=fileURLToPath(new URL('./helpers/return-read-pdf-fixture.py',import.meta.url));
@@ -139,10 +264,9 @@ function pdfSource(pages) {
   return original(run.stdout,'.pdf');
 }
 test('文本 PDF 在同一原表的合并项目、两级表头和原页坐标重新取数',()=>{
-  const pdfRows=items.map(([line,item,amount],i)=>['税款',item,line,'0',(80+i).toString(),(170+i).toString(),amount]);
   const page={name,id:taxpayerId,rows:pdfRows};
   const source=pdfSource([page]);
-  const columns={item:1,line:3,refundCurrent:4,refundYtd:5,generalYtd:6,generalCurrent:7};
+  const columns=pdfColumns;
   const plan=planFor(source,columns,2);
   const structure=inspectReturnSource(source,{readPlan:plan});
   assert.equal(structure.planValidated,true);
@@ -237,17 +361,48 @@ test('表内项目分组及表尾抬头共同支持重排的 CSV，本月与累�
 });
 
 test('文本 PDF 核验表格以外的页首、页脚和侧边金额单位，保留原页位置',()=>{
-  const rows=items.map(([line,item,amount],i)=>['税款',item,line,'0',String(80+i),String(170+i),amount]);
-  const columns={item:1,line:3,refundCurrent:4,refundYtd:5,generalYtd:6,generalCurrent:7};
   for (const [x,y,angle,unit] of [[550,570,0,'万元'],[25,40,0,'万元'],[799,110,90,'万元'],[770,208,-90,'万元'],[25,40,0,'元']]) {
-    const source=pdfSource([{name,id:taxpayerId,rows,margin:[[x,y,angle,'单位：'+unit]]}]);
-    const plan=planFor(source,columns,2);
+    const source=pdfSource([{name,id:taxpayerId,rows:pdfRows,margin:[[x,y,angle,'单位：'+unit]]}]);
+    const plan=planFor(source,pdfColumns,2);
     if (unit==='元') assert.equal(inspectReturnSource(source,{readPlan:plan}).planValidated,true);
     else assert.throws(()=>inspectReturnSource(source,{readPlan:plan}),{code:'vat_form_amount_scope_unverified'});
     for (const sources of [[source],withPlan(source,plan)]) {
       const result=review(sources);
       if (unit==='元') assert.deepEqual(result.issues,[]);
       else assert.match(result.issues.find(i=>i.code==='vat_form_amount_scope_unverified')?.location ?? '',/第1页/);
+    }
+    if (y===40 && unit==='万元') {
+      const footer=unitPosition(5,1,'table','metadata');
+      const anchored={...plan,moneyUnits:[footer]};
+      assert.equal(inspectReturnSource(source,{readPlan:anchored}).planValidated,true);
+      const gap=review(withPlan(source,anchored)).issues.find(i=>i.location==='本期应纳 / 第24栏');
+      assert.deepEqual([gap?.actual,gap?.expected],['2000','20000000']);
+      const wrongArea={...plan,moneyUnits:[{...footer,area:'body'}]};
+      assert.throws(()=>inspectReturnSource(source,{readPlan:wrongArea}),{code:'vat_form_amount_scope_unverified'});
+    }
+  }
+});
+
+test('PDF 无表封面须从原件明确指向申报页，错页与其他报表的单位不可跨用',()=>{
+  const page={name,id:taxpayerId,rows:pdfRows};
+  const cases=[
+    ['本文件第二页《增值税及附加税费申报表》金额单位：万元',true],
+    ['本文件第一页《增值税及附加税费申报表》金额单位：万元',false],
+    ['本文件第二页《合成销售统计表》金额单位：万元',false],
+  ];
+  for (const [cover,matches] of cases) {
+    const source=pdfSource([{cover},page]),layout=inspectReturnSource(source);
+    const printed=layout.rows.find(r=>r.page===1 && r.area==='metadata' && r.row===1);
+    assert.ok(printed,'原件布局需列出封面的第 1 行');
+    const position={table:printed.table,area:printed.area,row:printed.row,column:1,appliesTo:'table'};
+    const plan={...planFor(source,pdfColumns,2),moneyUnits:[position]};
+    if (matches) {
+      assert.equal(inspectReturnSource(source,{readPlan:plan}).planValidated,true);
+      const ledger={currentMinor:'20000000',openingMinor:'-1000000',paidMinor:'20000000',closingMinor:'-1000000'};
+      assert.deepEqual(reconcileLedger(withPlan(source,plan),ledger).issues,[]);
+    } else {
+      assert.throws(()=>inspectReturnSource(source,{readPlan:plan}),{code:'vat_form_amount_scope_unverified'});
+      assert(codes(review(withPlan(source,plan))).includes('vat_form_amount_scope_unverified'));
     }
   }
 });
