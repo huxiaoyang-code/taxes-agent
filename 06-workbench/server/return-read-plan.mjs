@@ -217,7 +217,10 @@ function scalarMetadata(label) {
 }
 
 // 只有指向某一期间、对象、栏次或附带条件的抬头才能限定邻格。普通标题和分隔线不产生作用域。
-const otherSection=/(?:上|前|下|往)(?:一|个)?(?:年度?|季度?|月|期)|去年|明年|历史|原申报|更正前|受托|代理|代办|对方|他方|第三方|供应商|客户|[购销](?:买|售)?方|扣缴义务人|示例|样例|样表|范例|举例|例如|演示|附表|(?:另(?:一[份张个]?)?|其他)(?:报|申报)?表/u;
+const otherPeriod=/(?:上|前|下|往)(?:一|个)?(?:年度?|季度?|月|期)|去年|明年|历史|原申报|更正前/u;
+const otherParty=/受托|代理|代办|对方|他方|第三方|供应商|客户|[购销](?:买|售)?方|扣缴义务人|(?:其他|其它|其余|另一|别的)(?:纳税人|申报人|企业|主体|单位)|外(?:部单位|单位|企业)/u;
+const otherForm=/示例|样例|样表|范例|举例|例如|演示|附表|(?:另(?:一[份张个]?)?|其他)(?:报|申报)?表/u;
+const externalCaption=text=>otherPeriod.test(text) || otherParty.test(text) || otherForm.test(text);
 const conditional=/方可|方能|才(?:能|可|生效)|(?:需|须|尚待|有待).*(?:审批|核准|确认|同意|签章)|(?:批准|审批|核准|签章)后(?:适用|生效)/u;
 const qualification=/仅|只(?:限|供|适用)|不(?:适用|采用|计入|包含|含|属)|除外|以外|例外|假设|如果|若|专用|适用范围|限定|部分|专栏/u;
 const unsettled=/可能|或许|暂定|待(?:核|定|确|明)|未(?:定|知|核|明|确认|确定)|不确定|不一定|另行(?:核|定|确)|(?:需|须|有待)确认|以.+为准/u;
@@ -227,14 +230,21 @@ const currentUnsettled=/(?:本期|当期|当前|目前|本表)[^;,。]*(?:可能
 const tableSubject=/(?:[本全整该此](?:申报|报)?表|主表|表中|表内|[上下]列(?:金额|数字|数值|数据)|增值税(?:及附加税费|纳税)?申报(?:主)?表)/u;
 const separator=/^[\p{Pd}_=*·.…─━]{2,}$/u;
 const documentTitle=/^(?:标题|(?:文件|报表|表单|表格|文档|表)(?:名(?:称)?|标题))$/u;
-const subdivision=/(?:[区组类栏]|组别|类别|栏目|栏位|分部)(?:的?(?:资料|信息|说明|附注|备注|口径))?$/u;
 const formTitle=/增值税(?:及附加税费|纳税)?申报(?:主|原)?表/u;
-const neutralCaption=/^(?:本期|当期|当前|本月|本次|合成|验收用|报送|月度|业务|工作|原始|本表|填写|填表|编表|制表|编制|资料来源|异形)*(?:资料(?:汇总|[甲乙丙丁])?|底表|月报|说明|附注|须知)$/u;
+const printedMonth=/\d{4}[-/.年]\d{1,2}月?/gu;
+const namedOrganization=/公司|企业|事务所|合作社|营业部|分支机构/u;
+const currentPeriod=/本期|当期|当前|本月/u;
+const neutralCaption=/^(?:本期|当期|当前|本月|本次|合成|验收用|报送|申报|月度|业务|工作|原始|本表|补充|填写|填表|编表|制表|编制|资料来源|异形)*(?:资料(?:汇总|[甲乙丙丁])?|材料汇编|底表|月报|说明|附注|须知)$/u;
+// 单纯的他方／他期抬头可以被重新印明的同一项身份替代。复句中不明的附加要求必须保留。
+function additionalRestriction(title) {
+  if (conditional.test(title) || qualification.test(title) || unsettled.test(title)) return true;
+  return title.split(/[,;。!？]/u).slice(1).some(clause=>clause && !neutralCaption.test(clause));
+}
 function printedTitleOwner(title,{name,period}) {
   let words=title;
   if (name) words=words.replaceAll(name,'');
   let otherMonth=false;
-  words=words.replace(/\d{4}[-/.年]\d{1,2}月?/gu,date=>{
+  words=words.replace(printedMonth,date=>{
     if (!period || taxMonth(date)!==period) otherMonth=true;
     return '';
   });
@@ -246,39 +256,41 @@ function printedTitleOwner(title,{name,period}) {
   } else {
     if (!words || neutralCaption.test(words)) return;
   }
-  if (otherSection.test(words) || /公司|企业|事务所|合作社|营业部|分支机构/u.test(words)) return 'external';
-  // 资料集的短题签只标明分区。单位须另有独立、明示本表的主语；带时期或条件的题签仍待核。
-  const collection=/^(\p{Script=Han}{2,6})(?:资料汇总|材料汇编)$/u.exec(words);
-  if (collection && !/[年月季周期日方须需待限审]/u.test(collection[1])) return 'section';
+  if (externalCaption(words) || namedOrganization.test(words)) return 'external';
+  // 汇总题签可以省略企业全称的后缀，但所印简称须逐字对应本表唯一主体。未知分区不能授权邻格。
+  const collection=/^(.{2,})(?:资料汇总|材料汇编)$/u.exec(words);
+  if (collection && name?.startsWith(collection[1])) return;
   return 'unverified';
 }
 function unresolvedBasis(text) {
-  return basis.test(text) && unsettled.test(text) && (!otherSection.test(text) || currentUnsettled.test(text));
+  return basis.test(text) && unsettled.test(text) && (!externalCaption(text) || currentUnsettled.test(text));
 }
 function qualifiesPrevious(part) {
   if (!part) return false;
   const text=noteLabel.test(part.label) ? part.inline ?? '' : part.text;
-  return unresolvedBasis(text) || conditional.test(text) || (backReference.test(text) && (otherSection.test(text) || qualification.test(text))) ||
+  const separate=[otherPeriod,otherParty,otherForm].some(kind=>kind.exec(text)?.index===0);
+  if (separate && !backReference.test(text) && !/本期|当期|本表|本申报表/u.test(text)) return false;
+  return unresolvedBasis(text) || conditional.test(text) || (backReference.test(text) && (externalCaption(text) || qualification.test(text))) ||
     /^(?:仅|只)(?:作|供|限|用于|适用于)|^不适用于(?:本表|本期)/u.test(text);
 }
 function declarationOwner({label,field,inline}) {
   if (field==='otherPeriod' || field==='otherParty' && /(?:名称|全称|识别号|税号|代码)$/u.test(label)) return 'externalField';
-  if (field==='otherParty') return /(?:金额|税额|货币|计量|计价)单位$/u.test(label) ? undefined : 'external';
+  if (field==='otherParty') return /(?:金额|税额|货币|计量|计价)单位$/u.test(label) ? undefined : 'otherParty';
   if (field || noteLabel.test(label)) return;
   const title=documentTitle.test(label) ? inline : inline ? label+':'+inline : label;
   if (!title || separator.test(title)) return;
   // 具名表可能先于纳税人、所属期印出。等取到同一张表的原文后再定归属。
   if (formTitle.test(title) && !basis.test(title)) return {title};
-  if (otherSection.test(title)) {
+  if (externalCaption(title)) {
     // 另一期间或主体自己已写完的金额声明不接管下一格的新声明。
     if (basis.test(title) && (unsettled.test(title) || /列示|填列|列报|折算为|换算为/u.test(title))) return;
-    return 'external';
+    return {title};
   }
   const role=amountRole(label);
   if (amounts.includes(role)) return role;
   if (role || qualification.test(title) || conditional.test(title) ||
       (unsettled.test(title) && (basis.test(title) || /适用|归属|条件|主体|期间|范围/u.test(title)))) return 'unverified';
-  if (subdivision.test(label) && unitColumnScope(label)!=='table') return 'section';
+  if (neutralCaption.test(title) && !currentPeriod.test(title)) return;
   return {title};
 }
 
@@ -339,7 +351,7 @@ function neighboringLines(first,next,throughRow) {
   return nextTop>top && nextBottom>bottom && nextTop-bottom<height*1.8 && Math.abs(nextX-x)<=height*2;
 }
 
-function readScopeMetadata(rows,scope,money,context,{planned=false,margin=false}={}) {
+function readScopeMetadata(rows,scope,context,{planned=false,margin=false}={}) {
   const parts=rows.map(row=>metadataParts(row,context));
   const byRow=new Map(rows.map((r,i)=>[r.location.row ?? r.location.line,i]));
   const consumed=new Set(),captions=new Map();
@@ -351,11 +363,10 @@ function readScopeMetadata(rows,scope,money,context,{planned=false,margin=false}
   function statement(part,text=part.text,valuePart=part) {
     const {location}=valuePart;
     const owners=new Set([...(captions.get(part) ?? []),...(captions.get(valuePart) ?? [])]);
-    if (context.local && !scalarMetadata(part.label) && !owners.has('external') && unresolvedBasis(text)) throw amountScopeError(location);
-    const exception=[valuePart.right,below(valuePart)].some(qualifiesPrevious);
-    if (!owners.size && !exception) return readMoneyStatement(text,location,context,money);
+    if (context.local && !scalarMetadata(part.label) && unresolvedBasis(text))
+      context.uncertainties.push({owners,location});
     return readMoneyStatement(text,location,context,{measure(value,scope,at,options) {
-      context.declarations.push({value,scope,at,options,owners,exception,explicit:scope!=='table' || tableSubject.test(text)});
+      context.declarations.push({value,scope,at,options,owners,exception:followingCondition(valuePart),explicit:scope!=='table' || tableSubject.test(text)});
     }});
   }
   function rowBelow(part) {
@@ -365,12 +376,28 @@ function readScopeMetadata(rows,scope,money,context,{planned=false,margin=false}
   function below(part) {
     return rowBelow(part).find(p=>p.location.column===part.location.column && p.throughColumn===part.throughColumn);
   }
+  function followingCondition(part) {
+    const pending=[part.right,below(part)],seen=new Set();
+    while (pending.length) {
+      const next=pending.pop();
+      if (!next || seen.has(next)) continue;
+      seen.add(next);
+      if (qualifiesPrevious(next)) return true;
+      const title=noteLabel.test(next.label) || documentTitle.test(next.label) ? next.inline ?? next.label : next.text;
+      if (noteLabel.test(title) || neutralCaption.test(title)) pending.push(next.right,below(next));
+    }
+    return false;
+  }
   function qualifyNeighbors(owner,part) {
     function qualify(neighbor,subject=owner) {
       if (!captions.has(neighbor)) captions.set(neighbor,new Set());
       captions.get(neighbor).add(subject);
     }
-    if (part.right) qualify(part.right);
+    const right=part.right;
+    // 两列分别印抬头并各有下格时属于并排区域。同格换行或横向抬头后直接印单位仍保持相邻。
+    const parallel=right && right.location.column>part.location.column && below(part) && below(right) &&
+      !right.field && !noteLabel.test(right.label) && declarationOwner(right) && !independent(right);
+    if (right && !parallel) qualify(right);
     for (const next of rowBelow(part)) if (next.location.column<=part.throughColumn && next.throughColumn>=part.location.column)
       qualify(next,next.location.column>=part.location.column && next.throughColumn<=part.throughColumn ? owner : 'unverified');
     // 纵向合并的分区抬头也覆盖其每一行的右邻格，止于印刷的下边界。
@@ -378,6 +405,13 @@ function readScopeMetadata(rows,scope,money,context,{planned=false,margin=false}
       const next=parts[byRow.get(row)]?.find(p=>p.location.column===part.throughColumn+1);
       if (next) qualify(next,next.throughRow<=part.throughRow ? owner : 'unverified');
     }
+  }
+  function passHeading(part,owner,text) {
+    const caption=documentTitle.test(part.label) && part.inline ? part.inline : text;
+    if (!owner && !noteLabel.test(caption) && !neutralCaption.test(caption)) return;
+    const heading={owner,parents:[...(captions.get(part) ?? [])]};
+    context.headings.push(heading);
+    qualifyNeighbors(heading,part);
   }
   for (let index=0; index<rows.length; index++) {
     const printed=parts[index];
@@ -391,8 +425,7 @@ function readScopeMetadata(rows,scope,money,context,{planned=false,margin=false}
       const neighbors=[part.right,below(part)].filter(Boolean);
       const owner=declarationOwner(part);
       if (!scalar && !unit && !note && statement(part)) continue;
-      if (owner) qualifyNeighbors(owner,part);
-      if (note && !inline) for (const subject of captions.get(part) ?? []) qualifyNeighbors(subject,part);
+      if (!note || !inline) passHeading(part,owner,label);
       if (!unit && !note && !scalar) {
         if (/^(?:本表)?(?:纳税人(?:单位)?(?:名称|识别号|全称)|(?:税款|税收)(?:归属|所属))/u.test(label))
           throw locatedError('vat_form_scope_unverified',location);
@@ -411,7 +444,7 @@ function readScopeMetadata(rows,scope,money,context,{planned=false,margin=false}
           value=neighbor.text;
           valuePart=neighbor;
           consumed.add(neighbor);
-          if (owner) qualifyNeighbors(owner,neighbor);
+          if (owner) passHeading(neighbor,owner,neighbor.text);
           break;
         }
       }
@@ -425,7 +458,7 @@ function readScopeMetadata(rows,scope,money,context,{planned=false,margin=false}
       if (note) {
         if (value && !statement(part,value,valuePart)) {
           const subject=declarationOwner({label:value});
-          if (subject) qualifyNeighbors(subject,valuePart);
+          passHeading(valuePart,subject,value);
         }
         continue;
       }
@@ -452,23 +485,61 @@ function readScopeMetadata(rows,scope,money,context,{planned=false,margin=false}
   }
 }
 
-function resolvePrintedTitles({declarations,unclaimed},rows,money) {
+function resolvePrintedTitles({declarations,unclaimed,headings,uncertainties},rows,money) {
   const first=rows[0]?.row;
   const name=rows.every(({row})=>row.taxpayerName===first.taxpayerName) ? first?.taxpayerName : undefined;
   const period=rows.every(({row})=>row.period===first.period) ? first?.period : undefined;
   const original={name,period};
   for (const part of unclaimed) if (printedTitleOwner(part.text,original)==='unverified')
     throw locatedError('source_read_plan_skipped_data',part.location);
-  for (const {value,scope,at,options,owners,exception,explicit} of declarations) {
-    const applicable=new Set();
-    for (const caption of owners) {
-      const owner=caption.title ? printedTitleOwner(caption.title,original) : caption;
-      // 具名的他方身份字段有自己的值，紧邻的独立本表声明可以另行取证。
-      if (owner && !(explicit && (owner==='externalField' || owner==='section'))) applicable.add(owner);
+  function inheritedLimits(parents) {
+    const limits=new Set();
+    for (const parent of parents) {
+      if (parent==='unverified') limits.add(parent);
+      else for (const limit of parent.limits) limits.add(limit);
     }
-    if (exception || applicable.size>1 || applicable.has('unverified') || applicable.has('section')) throw amountScopeError(at);
+    return limits;
+  }
+  const outside=limits=>limits.has('otherParty') || limits.has('otherPeriod') || limits.has('external');
+  // 按原件顺序分别传递主体、期间和使用条件。新标题只重立它实际印明的那一项。
+  for (const heading of headings) {
+    const limits=inheritedLimits(heading.parents);
+    const {owner}=heading;
+    heading.limits=limits;
+    if (!owner) continue;
+    if (!owner.title) {
+      if (amounts.includes(owner)) for (const field of amounts) limits.delete(field);
+      limits.add(owner);
+      continue;
+    }
+    const {title}=owner, status=printedTitleOwner(title,original);
+    const words=name ? title.replaceAll(name,'') : title;
+    const months=[...words.matchAll(printedMonth)].map(([raw])=>taxMonth(raw));
+    if (status==='external') {
+      const party=otherParty.test(words) || namedOrganization.test(words);
+      const time=otherPeriod.test(words) || months.some(v=>v!==period);
+      if (party) limits.add('otherParty');
+      if (time) limits.add('otherPeriod');
+      if ((!party && !time) || otherForm.test(words)) limits.add('external');
+      if (additionalRestriction(words)) limits.add('unverified');
+    } else if (status) limits.add(status);
+    else {
+      const party=Boolean(name && title.includes(name));
+      const time=currentPeriod.test(words) || months.includes(period);
+      if (party) limits.delete('otherParty');
+      if (time) limits.delete('otherPeriod');
+    }
+  }
+  for (const {owners,location} of uncertainties)
+    if (!outside(inheritedLimits(owners))) throw amountScopeError(location);
+  for (const {value,scope,at,options,owners,exception,explicit} of declarations) {
+    const applicable=inheritedLimits(owners);
+    if (outside(applicable)) continue;
+    // 已印完值的独立他方姓名/日期不能取得旁边明确写着“本表”的新声明。
+    if (explicit) applicable.delete('externalField');
+    if (exception || applicable.size>1 || applicable.has('unverified')) throw amountScopeError(at);
     const [owner]=applicable;
-    if (owner==='external' || owner==='externalField') continue;
+    if (owner==='externalField') continue;
     if (owner && explicit && owner!==scope) throw amountScopeError(at);
     money.measure(value,owner ?? scope,at,options);
   }
@@ -495,15 +566,16 @@ function readRows(tables,readPlan) {
   const known=cells.map(classify);
   const columns=readPlan?.columns ?? Object.fromEntries(known.flatMap((field,i)=>fields.includes(field)?[[field,i+1]]:[]));
   const scope={}, money=returnMoneyEvidence(readPlan?.moneyUnits,amounts.filter(field=>columns[field]));
-  const body={table:selection.table,area:'body',local:true,page:table.page,selectedPage:table.page,declarations:[],unclaimed:[]};
+  const body={table:selection.table,area:'body',local:true,page:table.page,selectedPage:table.page,
+    declarations:[],unclaimed:[],headings:[],uncertainties:[]};
   for (const [i,other] of tables.entries()) {
     const context={...body,table:i+1,page:other.page,local:other===table};
-    if (other.metadata) readScopeMetadata(other.metadata,scope,money,{...context,area:'metadata'},{margin:true});
-    if (other!==table) readScopeMetadata(other.rows,scope,money,context);
+    if (other.metadata) readScopeMetadata(other.metadata,scope,{...context,area:'metadata'},{margin:true});
+    if (other!==table) readScopeMetadata(other.rows,scope,context);
   }
-  readScopeMetadata(table.rows.slice(0,grouped?index-1:index),scope,money,body,{planned:Boolean(readPlan)});
+  readScopeMetadata(table.rows.slice(0,grouped?index-1:index),scope,body,{planned:Boolean(readPlan)});
   // 表尾声明也管辖其上方的申报数字。先收齐原件所有抬头、落款及单位，再取任一笔。
-  if (columns.line) readScopeMetadata(dataRows.filter(r=>!sourceNumber(r.cells[columns.line-1]) && !hasReturnData(r)),scope,money,body);
+  if (columns.line) readScopeMetadata(dataRows.filter(r=>!sourceNumber(r.cells[columns.line-1]) && !hasReturnData(r)),scope,body);
   const required=['line','item','generalCurrent'];
   for (const field of ['taxpayerName','period']) if (!scope[field]) required.push(field);
   try {

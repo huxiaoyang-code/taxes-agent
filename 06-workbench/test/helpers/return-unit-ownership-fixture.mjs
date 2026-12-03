@@ -19,7 +19,8 @@ export function noteUnitCases({enterprise,month,amounts}) {
   }
   return [
     sample('冻结样式 A1 标题、A2 完整本表声明',[title,note],2,1),
-    sample('只更换 A1 的中性标题',['合成青禾资料汇总',note],2,1),
+    sample('资料汇总简称与实印主体互核',['合成青禾资料汇总',note],2,1,enterprise==='合成青禾器材有限公司'?undefined:scopeIssue),
+    sample('通用的资料汇总标题',['资料汇总',note],2,1),
     sample('相邻抬头和完整本表声明移至 C2、C3',['',',,'+title,',,'+note],3,3),
     sample('不同措辞的完整本表声明',[title,'附注：本申报表金额均以元填列'],2,1),
     sample('受托方声明位于中性标题后',[title,'备注：受托方金额单位为元'],2,1,scopeIssue),
@@ -29,10 +30,28 @@ export function noteUnitCases({enterprise,month,amounts}) {
     sample('通用文种「本表编制说明」下的本表声明',['本表编制说明',note],2,1),
     sample('已印元后 A3 又声明本表单位待确认',[title,note,'本表单位待确认'],2,1,scopeIssue),
     ...['上季度增值税申报表','去年同期增值税申报表','第三方报价单','须经审批后方可适用',
+        '其他纳税人资料汇总','未注明归属的甲组','其他纳税人分部','不明来源材料汇编',
         '用途无法核实的任意标题','另一家器材有限公司增值税申报表',enterprise+'第一分公司增值税申报表',
         '增值税申报表（2025年9月）'].map(caption=>sample(caption,[caption,note],2,1,scopeIssue)),
     sample('准确企业及年月均与五笔原文吻合',[enterprise+'增值税申报表（'+month+'）',note],2,1),
     sample('条件印在独立声明之后',['本期增值税申报表',note,'须经审批后方可适用'],2,1,scopeIssue),
+    sample('后段独立说明上季度的审批条件',['本期增值税申报表',note,'上季度金额须经审批后方可适用'],2,1),
+    sample('后段明确将上述单位限于上季度',['本期增值税申报表',note,'以上单位仅在上季度获准后方可适用'],2,1,scopeIssue),
+    sample('上一季的抬头经过填写说明后仍属上季',['上季度增值税申报表','填写说明',note],3,1,scopeIssue),
+    sample('注释换行并经过两个排版标题仍属第三方',['第三方报价单','编表说明','附注',note],4,1,scopeIssue),
+    sample('须经审批后方可使用的本期表仍缺批准依据',['须经审批后方可适用','本期增值税申报表','填写须知',note],4,1,scopeIssue),
+    sample('本期新表的填写说明下印元',['上季度增值税申报表','本期增值税申报表','填写说明',note],4,1),
+    sample('他方区域内重印通用表名',['其他纳税人资料区','增值税纳税申报表（一般纳税人适用）',note],3,1,scopeIssue),
+    sample('同时限他方与上季度，只重新印出企业',['其他纳税人上季度申报资料',enterprise+'增值税申报表',note],3,1,scopeIssue),
+    sample('同时限他方与上季度，只重新印出月份',['其他纳税人上季度申报资料',month+'增值税申报表',note],3,1,scopeIssue),
+    sample('重新印出本企业和本月',['其他纳税人上季度申报资料',enterprise+month+'增值税申报表',note],3,1),
+    sample('只限他方时实名本企业已足够',['其他纳税人资料区',enterprise+'增值税申报表',note],3,1),
+    sample('只限上季时明印本月已足够',['上季度申报资料',month+'增值税申报表',note],3,1),
+    sample('以下各表仍需核准，具名本期表没有批准回执',[
+      '上季度资料区，以下各表须经审批后方可采用',enterprise+month+'增值税申报表',note],3,1,scopeIssue),
+    sample('演示表即使照填本企业和本月也不能签出',['以下均为演示样表',enterprise+month+'增值税申报表',note],3,1,scopeIssue),
+    sample('正式本期材料的正常标题',['本期申报资料',enterprise+month+'增值税申报表',note],3,1),
+    sample('经过补充说明后，后置条件仍指向本表的元',[note,'补充说明','上文的金额单位须待主管核准后方可采用'],1,1,scopeIssue),
     sample('左右并列的本期、上季度分别印元和万元，计划只引本期',[
       '本期增值税申报表,上季度增值税申报表',note+',备注：本表金额均以万元列示'],2,1),
     sample('同一对表头，引用上季度的万元',[
