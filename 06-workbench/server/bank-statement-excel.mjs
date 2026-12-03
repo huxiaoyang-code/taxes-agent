@@ -16,13 +16,50 @@ function calendarFormat(format) {
   return /y/.test(pattern) && /m/.test(pattern) && /d/.test(pattern);
 }
 
+// 41、43 是不带币种的会计排版。5–8、42、44 等跟随 Excel 地区显示币种，不能据此确认人民币。
+const unitlessBuiltinFormats = new Set([0, 1, 2, 3, 4, 11, 12, 13, 37, 38, 39, 40, 41, 43, 48, 49, 59, 60, 61, 62, 69, 70]);
+const formatControls = /^(?:black|blue|cyan|green|magenta|red|white|yellow|color\s*[1-9]\d?|[黑蓝藍青绿綠紫红紅白黄黃]色?|颜(?:色)?\s*\d+|顏色\s*\d+|(?:dbnum|natnum)\d+|(?:<=|>=|<>|<|>|=)[+-]?\d+(?:\.\d+)?(?:e[+-]?\d+)?)$/iu;
+const yuanSymbol = /^(?:(?:CNY|RMB|CN)\s*¥|CNY|RMB|人民币(?:元|圆)?|人民幣(?:元|圓)?|[元圆圓¥])$/iu;
+
 function nonMoneyFormat(format) {
-  if (typeof format === 'number') return [9, 10, 18, 19, 20, 21, 32, 33, 45, 46, 47].includes(format);
-  const displayed = String(format ?? '');
-  if (/[%‰]|万元|千元|亿元|USD|EUR|HKD|JPY|GBP|美元|欧元|港币|港元|日元|英镑|[€£]/i.test(displayed)) return true;
-  const formatBody = displayed.replace(/"[^"]*"|\\.|_./g, '').toLowerCase();
-  // 占位符末尾的逗号按千缩放，内部逗号只分组。带时间的日历值早已转成日期文本。
-  return /[0#?],+(?=[;\s]|$)/.test(formatBody) || /\[[hms]+\]|[hm]+:[ms]+/.test(formatBody);
+  if (typeof format === 'number') return !unitlessBuiltinFormats.has(format);
+  const parts = [''];
+  let literals = '', japaneseLocale = false;
+  // 引号和反斜杠显示原文；下划线只留字宽；星号重复下一字符。第 4 段仅用于文本。
+  const tokens = String(format ?? '').normalize('NFKC').match(/"[^"]*"|\\.|_.|\*.|\[[^\]]*\]|;|[^"\\_*[\];]+|./gsu) ?? [];
+  for (const token of tokens) {
+    if (token === ';') {
+      if (parts.length === 3) break;
+      parts.push('');
+      literals += ' ';
+      continue;
+    }
+    const section = parts.length - 1;
+    if (token.startsWith('_')) continue;
+    if (token.startsWith('[')) {
+      const control = token.slice(1, -1);
+      if (formatControls.test(control)) continue;
+      const currency = /^\$([^-]*)(?:-([a-z\d]+(?:-[a-z\d]+)*))?$/iu.exec(control);
+      if (!currency || (!currency[1] && !currency[2])) return true;
+      if (currency[1] && !yuanSymbol.test(currency[1].trim())) return true;
+      japaneseLocale ||= /^(?:0*411|ja(?:-|$))/iu.test(currency[2] ?? '');
+      literals += currency[1];
+    } else if (token.startsWith('"') || token.startsWith('\\') || token.startsWith('*')) {
+      literals += token.startsWith('"') ? token.slice(1, -1) : token.slice(1);
+    } else {
+      const pattern = token.replace(/General|G\/通用格式|常[规規]/giu, '0');
+      parts[section] += pattern;
+      literals += pattern.replace(/[Ee](?=[+-][0#?])|[0#?@.,/()+\s-]+/gu, ' ');
+      continue;
+    }
+    parts[section] += ' ';
+  }
+  if (japaneseLocale && literals.includes('¥') && !/CNY|RMB|人民币|人民幣|CN¥/iu.test(literals)) return true;
+  const otherUnits = literals.replace(/CNY|RMB|CN¥|人民币|人民幣|[元圆圓]整?|[¥零]/giu, '');
+  if (!/^[\s().,+/:\-−—–]*$/u.test(otherUnits)) return true;
+  // 只有整数部分、夹在数字占位符之间的逗号用于分组。其余逗号可将金额缩放千倍。
+  return !parts.some(part => /[0#?@]/u.test(part)) ||
+    parts.some(part => /(?<![0#?]),|,(?![0#?])|\.[^;]*,/u.test(part));
 }
 
 function excelDate(raw, date1904) {

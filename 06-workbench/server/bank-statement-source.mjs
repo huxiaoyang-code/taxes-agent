@@ -5,6 +5,7 @@ import { extname } from 'node:path';
 import { BANK_CSV_LIMITS, formatCents, normalizeBankRow, normalizeMapping, parseDateByFormat } from './bank-import.mjs';
 import { readBankExcelTables } from './bank-statement-excel.mjs';
 import { readBankVisualTables } from './bank-statement-visual.mjs';
+import { statementAccountDigest } from './bank-statement-account.mjs';
 
 const excelTypes = new Set(['.xlsx', '.xls']);
 const visualTypes = new Set(['.pdf', '.png', '.jpg', '.jpeg']);
@@ -84,7 +85,7 @@ function layoutFor(cells, manual) {
   const directed = indices.has('amount') && indices.has('direction');
   const signed = indices.has('signed');
   if (ambiguous || Number(split) + Number(directed) + Number(signed) !== 1 ||
-      (split && (indices.has('amount') || indices.has('signed'))) ||
+      (split && (indices.has('amount') || indices.has('direction') || indices.has('signed'))) ||
       (!split && (indices.has('debit') || indices.has('credit'))) ||
       (signed && (indices.has('amount') || indices.has('direction')))) {
     return { problem:'statement_header_ambiguous' };
@@ -100,7 +101,7 @@ function layoutFor(cells, manual) {
     directionLabels: directions, negativeAmount:signed ? 'reverse_direction' : 'reject',
     thousandsSeparator:',', allowCurrencySymbol:true,
   });
-  return { indices, mapping:mapping.mapping, signed };
+  return mapping.ok ? { indices, mapping:mapping.mapping, signed } : { problem:'statement_header_ambiguous' };
 }
 
 function normalizedDate(value) {
@@ -116,15 +117,59 @@ function looksLikeTransaction(cells) {
     /^[-+]?(?:[\d,]+)(?:\.\d{1,2})?$/.test(String(value ?? '').trim()));
 }
 
-function incompatibleUnit(cells) {
-  const values = cells.map(value => String(value ?? '').normalize('NFKC').trim()).filter(Boolean);
-  const label = /^(?:金额单位|货币单位|金额币种|单位|币种|币别|currency|unit)\s*(?::|=)\s*(.+)$/i;
-  const plainLabel = /^(?:金额单位|货币单位|金额币种|单位|币种|币别|currency|unit)[:=]?$/i;
+const unitHeading = /^(?:金额单位|货币单位|金额币种|单位|币种(?:代码)?|币别|(?:amount\s+)?unit|currency(?:\s+code)?)$/iu;
+const yuanUnit = /^(?:元|(?:人民币|CNY|RMB)(?:元)?|yuan)$/iu;
+const unitText = value => String(value ?? '').normalize('NFKC').trim();
+
+function joinUnitParts(value) {
+  // 保留币种后注明的实际单位，例如「人民币（万元）」不能在左括号处截成「人民币」。
+  return value.replace(/(人民币|CNY|RMB|元)\s*\(\s*([^()]+?)\s*\)/giu, '$1$2')
+    .replace(/(人民币|CNY|RMB)\s+((?:百万元|千万元|万元|千元|亿元|元|角|分))/giu, '$1$2');
+}
+
+// 只认本方标记。流水的对方账号可能每行都不同，不能拿它核对本方账库。
+const ownAccountLabel = /(?:(?:(?:本方|本户|本单位)?(?:银行)?)(?:账号|帐号|账户号(?:码)?)|(?:本方|本户)账户|银行卡号|卡号|account\s*(?:number|no\.?))/iu;
+const ownAccountHeading = new RegExp('^(?:' + ownAccountLabel.source + ')$', 'iu');
+const ownAccountDeclaration = new RegExp('(?:^|[\\s(,;、])(?:' + ownAccountLabel.source + ')\\s*[:=]\\s*(.+?)(?=$|[,;)、]|\\s+[^\\d\\s-]+[:=])', 'giu');
+
+function observeAccount(value, numeric, location, accounts, errors) {
+  const digest = numeric ? null : statementAccountDigest(value);
+  if (!digest) {
+    errors.push({code:'statement_bank_account_unverified', location});
+  } else if (!accounts.has(digest)) {
+    accounts.set(digest, {digest, location});
+  }
+}
+
+function headerAccounts(row, isTableHeader, accounts, errors) {
+  for (const [i, original] of row.cells.entries()) {
+    const value = unitText(original);
+    for (const [, number] of value.matchAll(ownAccountDeclaration)) {
+      observeAccount(number, false, row.location, accounts, errors);
+    }
+    if (!isTableHeader && ownAccountHeading.test(value.replace(/[:=]$/u, '').trim())) {
+      observeAccount(row.cells[i+1], row.numericColumns?.includes(i+1), row.location, accounts, errors);
+    }
+  }
+}
+
+function incompatibleUnit(cells, header = false) {
+  const values = cells.map(value => joinUnitParts(unitText(value)));
+  // 单位可能印在标题括号里，也可能单列在页眉。表头的「币种」列名不能把旁边的「余额」误作币种。
   for (const [i, value] of values.entries()) {
-    const unit = label.exec(value)?.[1] ?? (plainLabel.test(value) ? values[i+1] : undefined);
-    if (unit && !/^(?:元|人民币|人民币元|CNY|RMB|yuan)$/i.test(unit)) return true;
+    const declarations = value.matchAll(/(?:金额单位|货币单位|金额币种|币种(?:代码)?|币别|(?:^|[\s(,;、])单位|\bcurrency(?:\s+code)?|\b(?:amount\s+)?unit)\s*[:=]\s*[(\[]*\s*([^\s()[\],;、]+)/giu);
+    for (const [, declared] of declarations) if (!yuanUnit.test(declared)) return true;
+    if (!header && unitHeading.test(value.replace(/[:=]$/u, '').trim()) && !yuanUnit.test(values[i + 1] ?? '')) return true;
   }
   return false;
+}
+
+function incompatibleAmountHeading(cells, indices) {
+  if (!indices) return false;
+  return ['debit','credit','amount','balance'].some(field => {
+    const label = unitText(cells[indices.get(field)]);
+    return /[百千万亿]元|外币|美元|美金|欧元|港[元币]|日[元圆]|英镑|\b(?:USD|EUR|HKD|JPY|GBP)\b|[$€£]|[(/\[]\s*[分角]\s*[)\]]?$/iu.test(label);
+  });
 }
 
 const canonicalHeaders = ['date','direction','amount','refId','summary','balance','currency'];
@@ -173,6 +218,7 @@ function isFooter(cells) {
 
 export function projectStatementTables({ tables, issues = [] }, { period, mapping, sheet, headerRow } = {}, verified = new Map()) {
   const locations = [], lines = [csvLine(canonicalHeaders)];
+  const accounts = new Map();
   let manual;
   if (mapping !== undefined) {
     const checked = normalizeMapping(mapping);
@@ -186,7 +232,11 @@ export function projectStatementTables({ tables, issues = [] }, { period, mappin
     t.rows.forEach((row, i) => {
       if (headerRow !== undefined && row.location.row !== headerRow) return;
       const layout = layoutFor(row.cells, manual);
-      if (layout) headers.set(i, layout);
+      if (layout) {
+        layout.unitColumns = row.cells.flatMap((cell, index) => unitHeading.test(unitText(cell)) ? [index] : []);
+        layout.accountColumns = row.cells.flatMap((cell, index) => ownAccountHeading.test(unitText(cell)) ? [index] : []);
+        headers.set(i, layout);
+      }
     });
     return { ...t, headers };
   });
@@ -201,6 +251,8 @@ export function projectStatementTables({ tables, issues = [] }, { period, mappin
   const errors = issues.filter(issue => issue.location?.sheet === undefined || activeNames.has(issue.location.sheet));
   for (const table of activeTables) {
     let layout;
+    let titleUnitInvalid = false;
+    let headerUnitInvalid = false;
     if (!table.headers.size) {
       errors.push({ code:'statement_header_missing', location:table.sheet !== undefined ? {sheet:table.sheet} : {page:table.page} });
       continue;
@@ -208,19 +260,33 @@ export function projectStatementTables({ tables, issues = [] }, { period, mappin
     for (const [i, row] of table.rows.entries()) {
       if (table.headers.has(i)) {
         layout = table.headers.get(i);
+        headerAccounts(row, true, accounts, errors);
         if (layout.problem) errors.push({ code:layout.problem, location:row.location });
+        headerUnitInvalid = incompatibleUnit(row.cells, true) || incompatibleAmountHeading(row.cells, layout.indices);
+        if (headerUnitInvalid) errors.push({code:'statement_currency_or_unit_unsupported', location:row.location});
         continue;
       }
       if (!layout) {
-        if (incompatibleUnit(row.cells)) errors.push({code:'statement_currency_or_unit_unsupported', location:row.location});
+        headerAccounts(row, false, accounts, errors);
+        if (incompatibleUnit(row.cells)) {
+          titleUnitInvalid = true;
+          errors.push({code:'statement_currency_or_unit_unsupported', location:row.location});
+        }
         // 页眉可包含打印日期。若页眉区出现独立交易日期和金额，必须人工复核。
         if (looksLikeTransaction(row.cells)) {
           errors.push({code:'statement_row_before_header', location:row.location});
         }
         continue;
       }
-      if (layout.problem || isFooter(row.cells)) continue;
+      if (titleUnitInvalid || headerUnitInvalid || layout.problem || isFooter(row.cells)) continue;
       const cells = [...row.cells];
+      for (const index of layout.accountColumns) {
+        observeAccount(cells[index], row.numericColumns?.includes(index), row.location, accounts, errors);
+      }
+      if (layout.unitColumns.some(index => !yuanUnit.test(joinUnitParts(unitText(cells[index]))))) {
+        errors.push({code:'statement_currency_or_unit_unsupported', field:'currency', location:row.location});
+        continue;
+      }
       const {indices} = layout;
       const dateIndex = indices.get('date');
       const rawDate = String(cells[dateIndex] ?? '');
@@ -262,7 +328,7 @@ export function projectStatementTables({ tables, issues = [] }, { period, mappin
     }
   }
   if (!locations.length && !errors.length) errors.push({code:'statement_no_transactions'});
-  return { csvText:lines.join('\n'), mapping:canonicalMapping, locations, errors };
+  return { csvText:lines.join('\n'), mapping:canonicalMapping, locations, errors, accountNumbers:[...accounts.values()] };
 }
 
 export async function extractBankStatement(source, options = {}, readAmounts) {
@@ -286,7 +352,7 @@ export async function extractBankStatement(source, options = {}, readAmounts) {
     const verified = new Map(projection.errors.map((issue,i) => [amountKey(issue.location,issue.field),values[i]]));
     projection = projectStatementTables(parsed, options, verified);
   }
-  const {csvText, mapping, locations, errors} = projection;
+  const {csvText, mapping, locations, errors, accountNumbers} = projection;
   const format = source.extension === '.jpeg' ? 'jpg' : source.extension.slice(1);
-  return { csvText, mapping, errors, statement:{sha256, format, locations} };
+  return { csvText, mapping, errors, statement:{sha256, format, locations, ...(accountNumbers.length && {accountNumbers})} };
 }

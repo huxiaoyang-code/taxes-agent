@@ -10,6 +10,8 @@ const reviewHints = {
   statement_excel_date_format:'日期是未声明日历格式的数值，请核对原件。',
   statement_excel_amount_format:'单元格的显示单位与货币金额不符。',
   statement_currency_or_unit_unsupported:'原件声明的币种或金额单位与人民币元账户不符。',
+  statement_bank_account_mismatch:'原件所列本方银行账号与所选银行账户的登记号码不符，请核对账户。',
+  statement_bank_account_unverified:'请核对原件及银行账户登记中的完整本方账号，确保前导零可辨。',
   statement_ocr_amount_review:'OCR 的小数位不明确，办理导入时须对照原件输入金额。',
 };
 const moneyNames = {debit:'收入', credit:'支出', amount:'金额', balance:'余额'};

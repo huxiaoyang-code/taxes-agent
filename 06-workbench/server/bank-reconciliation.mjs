@@ -2,7 +2,8 @@ import { assertBankPublicAdmission } from './bank-storage.mjs';
 import { hasActiveAuditExecution,deferBankImportFailure,auditConnectionQuarantined } from './local-audit-storage.mjs';
 import { runDomainOperation,operationErrorEvidence,copyDomainRequest,currentDomainOperationMetadata } from './local-audit-coordinator.mjs';
 import { auditCanonicalDigest } from './local-audit.mjs';
-import { compareStatementRows, requireStatementConfirmation, statementAmbiguityFields, verifyStatementResolution } from './bank-statement-comparison.mjs';
+import { compareStatementRows, findBankImportReference, requireStatementConfirmation, statementAmbiguityFields,
+  statementReferenceIndex, verifyStatementResolution } from './bank-statement-comparison.mjs';
 // bank-reconciliation.mjs — LOCAL-04 银行流水落库、持久对账、人工匹配与余额调节领域逻辑。
 //
 // 关键边界：
@@ -44,7 +45,6 @@ import {
   findActiveMatchForEntry,
   findActiveMatchForTransaction,
   findBatchByFile,
-  findTransactionByRefId,
   getAmbiguity,
   getBankAccount,
   getBatch,
@@ -465,7 +465,10 @@ function importBankBatchBody(db, options = {}, reviewed = null) {
         });
       }
       const priorMap = new Map();
+      let reviewedReferences;
       if (!reviewed) {
+        reviewedReferences = statementReferenceIndex(db, {accountSetId: setId, bankAccountId: current.account.bank_account_id,
+          sourceId: source}, preview.rows).references;
         const priorRows = db.prepare(`SELECT id, row_fingerprint FROM bank_transactions
                                      WHERE account_set_id=? AND bank_account_id=? AND source_id=?
                                      ORDER BY id`)
@@ -487,9 +490,8 @@ function importBankBatchBody(db, options = {}, reviewed = null) {
         if (row.refId && decision?.status !== 'suspected') {
           const existingTxn = decision?.status === 'duplicate'
             ? getTransaction(db, {accountSetId: setId, bankAccountId: scope.account.bank_account_id, transactionId: decision.transactionId})
-            : findTransactionByRefId(db, {
-            accountSetId: setId, bankAccountId: scope.account.bank_account_id, sourceId: source, bankRefId: row.refId,
-          });
+            : findBankImportReference(db, {accountSetId: setId, bankAccountId: scope.account.bank_account_id,
+              sourceId: source, bankRefId: row.refId}, reviewedReferences?.get(row.refId));
           if (existingTxn) {
             // 新原件已在同一事务核对稳定号；人工 same 的号来自歧义原行，旧流水字段保留原样。
             if (decision?.status !== 'duplicate' && existingTxn.content_fingerprint !== row.contentFingerprint) {

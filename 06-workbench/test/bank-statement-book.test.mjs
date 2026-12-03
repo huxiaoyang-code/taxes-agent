@@ -8,6 +8,7 @@ import {fileURLToPath} from 'node:url';
 import {backup, DatabaseSync} from 'node:sqlite';
 import {withRequestMetadata} from '../server/local-audit-coordinator.mjs';
 import {previewStatementBook, importStatementBook} from '../server/bank-statement-book.mjs';
+import {statementAccountDigest} from '../server/bank-statement-account.mjs';
 import {claimFreshDatabase, initializeFreshDatabaseCore, ensureBankSchema} from '../server/bank-storage.mjs';
 import {registerBankAccount, importBankBatch, listBatchesView, resolveAmbiguity} from '../server/bank-reconciliation.mjs';
 
@@ -19,6 +20,7 @@ process.env.WORKBENCH_DATA_DIR = directory;
 process.env.FINANCE_DATABASE_PATH = file;
 let db, setId, otherSet;
 const bankAccountId = 'SYN-BANK', sourceId = 'SYN-BANK-EXPORT', period = '2026-01';
+const accountNumber = '0012345678900123', otherNumber = '0098765432100999';
 const mapping = {columns: {date: 'date', amount: 'amount', direction: 'flow', refId: 'reference'},
   amountMode: 'amount_direction', directionLabels: {inflow: ['in'], outflow: ['out']}, currency: 'CNY'};
 const sha = text => createHash('sha256').update(text).digest('hex');
@@ -33,7 +35,8 @@ before(async () => {
   const makeSet = key => createAccountSet({enterprise: {enterpriseKey: key}, name: key, start_period: period}).id;
   setId = makeSet('SYN-STATEMENT-A');
   otherSet = makeSet('SYN-STATEMENT-B');
-  for (const accountSetId of [setId, otherSet]) registerBankAccount(db, {accountSetId, bankAccountId, sourceId, glAccountCode: '1002'});
+  for (const accountSetId of [setId, otherSet]) registerBankAccount(db, {accountSetId, bankAccountId, sourceId,
+    glAccountCode: '1002', bankAccountNo: accountSetId === setId ? accountNumber : otherNumber});
 });
 
 after(() => {
@@ -109,6 +112,57 @@ test('同原件换批次、同一操作重启重放只留一笔，原页和行�
   assert.equal(count('bank_transactions'), after);
   const history = listBatchesView(db, request).find(batch => batch.batchId === 'replay-file');
   assert.deepEqual(history.result.statement.locations, request.statement.locations);
+});
+
+test('原件列出本方账号时只核对本账套登记，错号、缺少登记和确认后变更均不写账', () => {
+  const match = statementAccountDigest('００１２ ３４５６－７８９０ ０１２３');
+  assert.equal(match, sha(accountNumber));
+  assert.notEqual(statementAccountDigest(accountNumber.slice(1)), match);
+  for (const invalid of [null, 123456789, '', '0123', '前4后4', '0012****0123', '1.234E+18']) {
+    assert.equal(statementAccountDigest(invalid), null);
+  }
+  const request = item('account-proof', ['2026-01-24,16.73,in,SYN-ACCOUNT']);
+  const header = {page: 1, line: 1};
+  const second = {page: 2, line: 1};
+  const own = {digest: match, location: header};
+  const foreign = {digest: sha(otherNumber), location: second};
+  const writeCounts = () => ['bank_batches', 'bank_transactions', 'bank_audit_events', 'audit_operations'].map(count);
+  const before = writeCounts();
+  const numberless = previewStatementBook(db, request);
+  assert.equal(numberless.ok, true);
+  request.statement.accountNumbers = [own, foreign];
+  const mixed = previewStatementBook(db, request);
+  assert.deepEqual([mixed.ok, mixed.confirmDigest, mixed.rows[0].status], [false, null, 'conflict']);
+  assert.deepEqual(mixed.errors, [{code: 'statement_bank_account_mismatch', location: second}]);
+  assert.throws(() => importStatementBook(db, {...request, confirmDigest: numberless.confirmDigest}), {code: 'bank_statement_confirmation_changed'});
+  assert.deepEqual(writeCounts(), before);
+  request.statement.accountNumbers = [own];
+  const accepted = previewStatementBook(db, request);
+  assert.equal(accepted.ok, true);
+  const op = () => act('account-proof-confirmed', () => importStatementBook(db, {...request, confirmDigest: accepted.confirmDigest}));
+  const change = db.prepare('UPDATE bank_accounts SET bank_account_no=? WHERE account_set_id=? AND bank_account_id=?');
+  try {
+    for (const saved of ['', '****0123', otherNumber]) {
+      change.run(saved, setId, bankAccountId);
+      const seen = previewStatementBook(db, request);
+      assert.deepEqual([seen.ok, seen.confirmDigest], [false, null]);
+      assert.deepEqual(seen.errors, [{code: saved === otherNumber ? 'statement_bank_account_mismatch' : 'statement_bank_account_unverified', location: header}]);
+      assert.throws(op, {code: 'bank_statement_confirmation_changed'});
+    }
+    assert.deepEqual(writeCounts(), before);
+    change.run(accountNumber, setId, bankAccountId);
+    const receipt = op();
+    assert.equal(receipt.batch.importedRows, 1);
+    assert.deepEqual(receipt.batch.result.statement.accountNumbers, [own]);
+    assert.equal(JSON.stringify(receipt).includes(accountNumber), false);
+    const posted = writeCounts();
+    change.run(otherNumber, setId, bankAccountId);
+    assert.throws(op, {code: 'bank_statement_confirmation_changed'});
+    assert.deepEqual(writeCounts(), posted);
+    change.run(accountNumber, setId, bankAccountId);
+    assert.deepEqual(op(), receipt);
+    assert.deepEqual(writeCounts(), posted);
+  } finally { change.run(accountNumber, setId, bankAccountId); }
 });
 
 test('原件金额核验记录限制字段、长度和小数位，变更已核对金额须重新确认', () => {
@@ -204,6 +258,19 @@ test('跨格式同日同向同额且有一侧缺流水号：人工 same 复用�
   assert.equal(originalRow.summary, '到 账');
   assert.equal(submit(source('other-copy', '2026-01-14', 'SYN-LATER-101', '到账', '103.74'), 'duplicate').batch.reusedRows, 1);
   assert.equal(submit(source('different-stable-id', '2026-01-14', 'SYN-LATER-102', '到账', '103.74'), 'new').batch.importedRows, 1);
+
+  const {statement, ...legacy} = source('legacy-same', '2026-01-14', 'SYN-LATER-101', '到账', '103.74');
+  const beforeLegacy = count('bank_transactions');
+  const reused = importBankBatch(db, legacy);
+  assert.deepEqual([reused.batch.importedRows, reused.batch.reusedRows, reused.rows[0].transaction_id], [0, 1, first]);
+  assert.throws(() => importBankBatch(db, {...legacy, batchId: 'legacy-content-conflict',
+    csvText: legacy.csvText.replace('27.36', '27.37')}), {code: 'source_transaction_content_changed'});
+  assert.equal(count('bank_transactions'), beforeLegacy);
+  for (const scope of [{accountSetId: otherSet}, {sourceId: 'SYN-OTHER-SOURCE'}]) {
+    const own = importBankBatch(db, {...legacy, ...scope, batchId: 'legacy-own-source'});
+    assert.equal(own.batch.importedRows, 1);
+    assert.notEqual(own.rows[0].transaction_id, first);
+  }
 
   const next = source('photo-to-distinguish', '2026-01-15', '', '清 算', '57.92');
   submit(next, 'new');

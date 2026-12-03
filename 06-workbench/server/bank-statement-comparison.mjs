@@ -2,7 +2,8 @@ import { auditCanonicalDigest, auditResultDigest } from './local-audit.mjs';
 import { readAuditDatabasePath } from './local-audit-storage.mjs';
 import { isRestoreUuid, plainRestorePath, restorePathKey } from './local-restore-control.mjs';
 import { BANK_CSV_LIMITS } from './bank-import.mjs';
-import { bankError, findBatchByFile, findTransactionByRefId, getBatch, listBatchRows } from './bank-storage.mjs';
+import { statementAccountDigest } from './bank-statement-account.mjs';
+import { bankError, findBatchByFile, findTransactionByRefId, getBatch, getTransaction, listBatchRows } from './bank-storage.mjs';
 
 const digestPattern = /^[a-f0-9]{64}$/;
 const excelFormats = new Set(['xls', 'xlsx']);
@@ -50,7 +51,7 @@ function rowKey(location) {
 }
 
 function originOf(statement) {
-  const {format, sha256, locations} = statement ?? {};
+  const {format, sha256, locations, accountNumbers} = statement ?? {};
   const excel = excelFormats.has(format);
   if (!(excel || visualFormats.has(format)) || !digestPattern.test(sha256) ||
       !Array.isArray(locations) || locations.length > BANK_CSV_LIMITS.maxRows) {
@@ -60,7 +61,22 @@ function originOf(statement) {
   if (new Set(checked.map(rowKey)).size !== checked.length) {
     throw bankError('bank_statement_location_invalid', '同一原件行被提取了多次');
   }
-  return {format, sha256, locations: checked};
+  const origin = {format, sha256, locations: checked};
+  if (accountNumbers !== undefined) {
+    if (!Array.isArray(accountNumbers) || accountNumbers.length > BANK_CSV_LIMITS.maxRows) {
+      throw bankError('bank_statement_origin_invalid', '原件的本方账号核验记录无效');
+    }
+    const accounts = new Map();
+    for (const entry of accountNumbers) {
+      if (typeof entry?.digest !== 'string' || !digestPattern.test(entry.digest)) {
+        throw bankError('bank_statement_origin_invalid', '原件的本方账号核验记录无效');
+      }
+      const location = sourceLocation(entry.location, excel);
+      if (!accounts.has(entry.digest)) accounts.set(entry.digest, {digest: entry.digest, location});
+    }
+    if (accounts.size) origin.accountNumbers = [...accounts.values()];
+  }
+  return origin;
 }
 
 // 两份由复制得到的库可以有相同的企业、账套号甚至实例号。确认同时绑定实际打开的物理文件。
@@ -74,7 +90,8 @@ function bookIdentity(db, scope) {
       FROM import_enterprise_account_sets e JOIN account_sets a ON a.id=e.account_set_id
       JOIN bank_accounts b ON b.account_set_id=a.id WHERE a.id=? AND b.bank_account_id=?`).all(scope.accountSetId, scope.bankAccountId);
     if (instances.length !== 1 || !isRestoreUuid(instances[0].instance_id) || binding.length !== 1 || !binding[0].enterprise_key) throw unbound();
-    return [restorePathKey(path), dev, ino, instances[0].instance_id, binding[0], scope];
+    return {identity: [restorePathKey(path), dev, ino, instances[0].instance_id, binding[0], scope],
+      registeredAccountNo: binding[0].bank_account_no};
   } catch (error) {
     // 老库可能已有银行组件，仍没有当前企业映射或实例登记；预检不给它补建表。
     if (error.errcode === 1) throw unbound();
@@ -96,12 +113,44 @@ function completedBatchSource(batch) {
 function resolvedReferences(db, accountSetId, bankAccountId, sourceId) {
   return db.prepare(`SELECT json_extract(p.value, '$.refId') AS bank_ref_id,
       a.resolved_transaction_id AS id, a.content_fingerprint
-    FROM bank_batches b JOIN json_each(b.result_json, '$.statement.pendingRows') p
-    JOIN bank_ambiguities a ON a.account_set_id=b.account_set_id AND a.bank_account_id=b.bank_account_id
-      AND a.batch_id=b.batch_id AND a.row_index=CAST(p.key AS INTEGER)
+    FROM bank_ambiguities a JOIN bank_batches b ON a.account_set_id=b.account_set_id
+      AND a.bank_account_id=b.bank_account_id AND a.batch_id=b.batch_id
+    JOIN json_each(CASE WHEN json_valid(b.result_json) THEN b.result_json END, '$.statement.pendingRows') p
+      ON a.row_index=CAST(p.key AS INTEGER)
     WHERE b.account_set_id=? AND b.bank_account_id=? AND b.source_id=? AND a.source_id=b.source_id
       AND a.status='resolved_same' AND json_extract(p.value, '$.refId') IS NOT NULL`)
     .iterate(accountSetId, bankAccountId, sourceId);
+}
+
+function rememberReference(references, stored) {
+  if (!references.has(stored.bank_ref_id)) return;
+  const prior = references.get(stored.bank_ref_id);
+  if (prior && (prior.id !== stored.id || prior.content_fingerprint !== stored.content_fingerprint)) prior.conflict = true;
+  else if (!prior) references.set(stored.bank_ref_id, stored);
+}
+
+export function statementReferenceIndex(db, {accountSetId, bankAccountId, sourceId}, rows) {
+  const references = new Map();
+  for (const row of rows) if (row.refId) references.set(row.refId, null);
+  const numberedByReview = new Set();
+  if (references.size) {
+    for (const claim of resolvedReferences(db, accountSetId, bankAccountId, sourceId)) {
+      numberedByReview.add(claim.id);
+      rememberReference(references, claim);
+    }
+  }
+  return {references, numberedByReview};
+}
+
+// 旧 CSV 后来带来同一稳定号时，沿用人工裁定的原行指纹；原流水的摘要、余额和无号状态保持原样。
+export function findBankImportReference(db, scope, claim) {
+  const direct = findTransactionByRefId(db, scope);
+  if (!claim) return direct;
+  const target = direct ?? getTransaction(db, {...scope, transactionId: claim.id});
+  if (claim.conflict || !target || target.id !== claim.id || (direct && direct.content_fingerprint !== claim.content_fingerprint)) {
+    throw bankError('bank_statement_reference_bound', '该银行流水号与已保存的人工判定不一致，请核对原件');
+  }
+  return {...target, content_fingerprint: claim.content_fingerprint};
 }
 
 // 新原件将歧义表没有的稳定号和余额保存在同一事务的批次回执。判定前以原行指纹复核字段。
@@ -175,11 +224,10 @@ function classify(db, options, rows, previous) {
   }
 
   // 与导入事务相同，只把本批之前已经入库的流水作为候选。每个来源只扫描一次。
-  const references = new Map();
+  const {references, numberedByReview} = statementReferenceIndex(db, options, rows);
   const amounts = new Map();
   const amountKey = (date, direction, cents) => `${date}|${direction}|${cents}`;
   for (const row of rows) {
-    if (row.refId) references.set(row.refId, null);
     const key = amountKey(row.date, row.direction, row.amountCents);
     if (!amounts.has(key)) {
       amounts.set(key, {rows: 0, firstRow: row.rowNumber, includesUnnumbered: false,
@@ -189,23 +237,10 @@ function classify(db, options, rows, previous) {
     group.rows++;
     if (!row.refId) group.includesUnnumbered = true;
   }
-  function remember(stored) {
-    if (!references.has(stored.bank_ref_id)) return;
-    const prior = references.get(stored.bank_ref_id);
-    if (prior && (prior.id !== stored.id || prior.content_fingerprint !== stored.content_fingerprint)) prior.conflict = true;
-    else if (!prior) references.set(stored.bank_ref_id, stored);
-  }
-  const numberedByReview = new Set();
-  if (references.size) {
-    for (const claim of resolvedReferences(db, options.accountSetId, options.bankAccountId, options.sourceId)) {
-      numberedByReview.add(claim.id);
-      remember(claim);
-    }
-  }
   const transactions = db.prepare(`SELECT id, bank_ref_id, content_fingerprint, txn_date, direction, amount_cents FROM bank_transactions
     WHERE account_set_id=? AND bank_account_id=? AND source_id=? ORDER BY id`);
   for (const stored of transactions.iterate(options.accountSetId, options.bankAccountId, options.sourceId)) {
-    remember(stored);
+    rememberReference(references, stored);
     const group = amounts.get(amountKey(stored.txn_date, stored.direction, stored.amount_cents));
     if (!group) continue;
     for (const set of stored.bank_ref_id || numberedByReview.has(stored.id) ? [group.all] : [group.all, group.unnumbered]) {
@@ -233,7 +268,7 @@ export function compareStatementRows(db, options, {scope, preview}) {
   if (scope.registeredSourceId !== options.sourceId || scope.bankAccountId !== options.bankAccountId) {
     throw bankError('bank_statement_source_mismatch', '本次来源及账户必须与已登记的银行账户一致');
   }
-  const binding = bookIdentity(db, scope);
+  const {identity, registeredAccountNo} = bookIdentity(db, scope);
   const errors = preview.errors.map(({code, field, rowNumber}) => ({code, field, location: origin.locations[rowNumber - 1] ?? null}));
   if (preview.ok && (origin.locations.length !== preview.rows.length ||
       preview.rows.some((row, index) => row.rowNumber !== index + 1))) {
@@ -241,9 +276,14 @@ export function compareStatementRows(db, options, {scope, preview}) {
   }
   const mappingFingerprint = auditResultDigest(['bank-statement/1', origin.format, origin.locations.map(rowKey), preview.mappingFingerprint,
     preview.rows.map(row => [row.rowNumber, row.contentFingerprint])]);
-  const inputDigest = auditResultDigest([binding, options.batchId, options.period, origin, mappingFingerprint]);
-  const previous = preview.ok ? findPrevious(db, options, origin, mappingFingerprint) : {};
-  if (previous.error) errors.push({code: previous.error});
+  const inputDigest = auditResultDigest([identity, options.batchId, options.period, origin, mappingFingerprint]);
+  const registeredDigest = origin.accountNumbers && statementAccountDigest(registeredAccountNo);
+  const accountErrors = (origin.accountNumbers ?? []).filter(entry => entry.digest !== registeredDigest).map(({location}) =>
+    ({code: registeredDigest ? 'statement_bank_account_mismatch' : 'statement_bank_account_unverified', location}));
+  errors.push(...accountErrors);
+  // 归属尚未核实，不从该目标库列出候选流水，所有行都不能进入写入事务。
+  const previous = accountErrors.length ? {error: accountErrors[0].code} : preview.ok ? findPrevious(db, options, origin, mappingFingerprint) : {};
+  if (previous.error && !accountErrors.length) errors.push({code: previous.error});
   const decisions = classify(db, options, preview.rows, previous);
   const counts = {new: 0, duplicate: 0, suspected: 0, conflict: 0, repeatedWithinFile: 0};
   const rows = preview.rows.map((row, i) => {

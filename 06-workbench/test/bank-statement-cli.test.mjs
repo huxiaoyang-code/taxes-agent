@@ -62,6 +62,36 @@ test('银行表头和行级待核保留原位置，未达明确方向的金额�
   assert.throws(() => projectStatementTables(layouts,{period:'2026-01'}), {code:'statement_sheet_ambiguous'});
 });
 
+test('币种和计量单位按原件标题、表头及每一行核对', () => {
+  const parse = values => projectStatementTables({tables:[{sheet:'流水', rows:rowsOf(values)}]}, {period:'2026-01'});
+  const headers = ['日期','收入','支出'];
+  const row = ['2026-01-08','1.25',''];
+  for (const [values, sourceRow] of [
+    [[['中国银行账户交易明细（金额单位：万元）'], headers, row], 1],
+    [[['金额单位：人民币（万元）'], headers, row], 1],
+    [[['金额单位：（万元）'], headers, row], 1],
+    [[['金额单位：人民币 万元'], headers, row], 1],
+    [[['银行结单 币种：美元'], headers, row], 1],
+    [[[...headers,'单位：万元'], row], 1],
+    [[[...headers,'金额单位'], [...row,'万元']], 2],
+    [[[...headers,'金额单位'], [...row,'']], 2],
+    [[[...headers,'币种'], [...row,'USD']], 2],
+  ]) {
+    const result = parse(values);
+    assert.equal(result.errors[0].code, 'statement_currency_or_unit_unsupported');
+    assert.equal(result.errors[0].location.row, sourceRow);
+    assert.deepEqual(result.locations, []);
+  }
+  const yuan = parse([['银行结单（金额单位：人民币（元））'], [...headers,'币种','金额单位'], [...row,'CNY','元']]);
+  assert.deepEqual(yuan.errors, []);
+  assert.deepEqual(yuan.locations, [{sheet:'流水',row:3}]);
+  const mapped = projectStatementTables({tables:[{sheet:'流水',rows:rowsOf([['日期','收入（万元）','支出（万元）'],row])}]},
+    {period:'2026-01',mapping:{columns:{date:'日期', debit:'收入（万元）', credit:'支出（万元）'},amountMode:'debit_credit',currency:'CNY'}});
+  assert.equal(mapped.errors[0].code, 'statement_currency_or_unit_unsupported');
+  assert.deepEqual(mapped.locations, []);
+  assert.equal(parse([[...headers,'收支方向'],[...row,'收入']]).errors[0].code, 'statement_header_ambiguous');
+});
+
 test('图片小数点缺失、分段或小数位不足都需要对照原件输入，保留原读数', () => {
   for (const observed of ['9327', '93 27', '93.', '93.2']) {
     const tables = [{page:1, rows:[
@@ -105,11 +135,37 @@ test('同一合成流水的 Excel、PDF 和照片经真实入口预览、确认�
     db.close();
     const args = ['--db',dbPath,'--account-set',String(account.id),'--bank-account','BANK01','--source','STMT'];
     const otherArgs = ['--db',dbPath,'--account-set',String(extra.id),'--bank-account','BANK01','--source','STMT'];
-    json(['account-register',...args,'--gl-code','1002']);
+    json(['account-register',...args,'--gl-code','1002','--number','001145671234']);
     json(['account-register',...otherArgs,'--gl-code','1002']);
     const baseline = snapshot(dbPath);
     const files = ['statement.xlsx','statement.pdf','statement.png','statement.xls','statement.jpg','statement-scan.pdf'];
     const input = file => [...args,'--period','2026-01','--statement',join(root,file)];
+    const headers = ['日期','收入','支出','流水号'];
+    const transaction = ['2026-01-08',93.27,null,'A1001'];
+    async function workbookPreview(name, rows, expectedCode, moneyFormat) {
+      const workbook = new ExcelJS.Workbook();
+      const worksheet = workbook.addWorksheet('原始流水');
+      worksheet.addRows(rows);
+      if (moneyFormat) worksheet.getCell('B2').numFmt = moneyFormat;
+      await workbook.xlsx.writeFile(join(root,name));
+      const review = json(['import-preview',...input(name)],expectedCode ? 3 : 0);
+      if (expectedCode) {
+        assert.equal(review.ok,false,name);
+        assert.equal(review.confirmDigest,null,name);
+        assert.ok(review.errors.some(error => error.code === expectedCode && error.location.sheet === '原始流水'),name);
+      } else {
+        assert.equal(review.ok,true,name);
+        assert.equal(review.rows[0].amountCents,9327,name);
+      }
+    }
+    await workbookPreview('万元标题.xlsx',[['银行交易明细（金额单位：万元）'],headers,transaction],'statement_currency_or_unit_unsupported');
+    await workbookPreview('万元逐行.xlsx',[[...headers,'金额单位'],[...transaction,'万元']],'statement_currency_or_unit_unsupported');
+    await workbookPreview('美元格式.xlsx',[headers,transaction],'statement_excel_amount_format','"$"#,##0.00');
+    await workbookPreview('本方账号不符.xlsx',[['账号：999988887777'],headers,transaction],'statement_bank_account_mismatch');
+    await workbookPreview('本方账号遮挡.xlsx',[['账号：********1234'],headers,transaction],'statement_bank_account_unverified');
+    await workbookPreview('本方分列.xlsx',[[...headers,'本方银行账号'],[...transaction,'999988887777']],'statement_bank_account_mismatch');
+    await workbookPreview('本方账号相符.xlsx',[['本方账号：００１１-４５６７-１２３４'],[...headers,'对方账号','金额单位'],[...transaction,'999988887777','元']]);
+    assert.deepEqual(snapshot(dbPath),baseline);
     const tty = (file, answer, status = 0) => {
       const result = run(python, [join(helpers,'bank-statement-terminal.py'),answer,process.execPath,cli,'import',...input(file)]);
       assert.equal(result.status,status,result.stdout + result.stderr);
