@@ -82,6 +82,46 @@ c.save()
 c = canvas.Canvas(str(root / "statement-scan.pdf"), pagesize=(690, 175))
 c.drawImage(ImageReader(image), 0, 0, 690, 175)
 c.save()
+
+# 表体始终是可选文字，图像页眉与页尾独立于表内金额。沿用独审反例的尺寸和字体。
+def margin_banner(title, damage=False):
+    from PIL import ImageFilter
+    banner = Image.new("RGB", (1290, 100), "white")
+    face = head_font if any(ord(char) > 127 for char in title) else old_font
+    ImageDraw.Draw(banner).text((6, 5), title, fill="black", font=face)
+    if damage:
+        banner = banner.resize((80, 9)).resize(banner.size).filter(ImageFilter.GaussianBlur(5))
+    return ImageReader(banner)
+
+
+foreign = margin_banner("Currency: USD   Account No: 999988887777")
+own = margin_banner("Currency: CNY   Account No: 001145671234")
+wrong = margin_banner("Currency: CNY   Account No: 999988887777")
+unit_fen = margin_banner("计量单位：分" if chinese else "Unit: fen")
+unit_yuan = margin_banner("计量单位：人民币元" if chinese else "Unit: yuan")
+decoration = ImageReader(Image.new("RGB", (1290, 100), "#5394a4"))
+unread = margin_banner("Currency: USD   Account No: 999988887777", True)
+fine_print = Image.new("RGB", (4000, 310), "white")
+ImageDraw.Draw(fine_print).text((15, 15), "Currency: USD", fill="#a0a0a0")
+for name, pages in [
+    ("margin-usd", [(foreign, "header")]), ("margin-cny", [(own, "header")]),
+    ("margin-account", [(wrong, "footer")]), ("margin-fen", [(unit_fen, "footer")]),
+    ("margin-yuan", [(unit_yuan, "header")]), ("margin-unread", [(unread, "header")]),
+    ("margin-decoration", [(decoration, "header")]),
+    ("margin-fine-print", [(ImageReader(fine_print), "header")]),
+    ("margin-side", [(foreign, "side")]),
+    ("margin-repeated", [(own, "header"), (own, "footer"), (foreign, "footer")]),
+]:
+    c = canvas.Canvas(str(root / (name + ".pdf")), pagesize=(1400 if name == "margin-side" else 690, 260))
+    for p, (banner, place) in enumerate(pages, start=1):
+        x, y = {"header": (24, 192), "footer": (24, 8), "side": (650, 83)}[place]
+        c.drawImage(banner, x, y, 645, 50)
+        for i, row in enumerate([["Date", "Inflow", "Outflow", "Ref"], ["2026-01-30", "41.95", "", "P" + str(p)]]):
+            c.setFont("Helvetica", 20)
+            for x, value in zip([24, 245, 390, 525], row):
+                c.drawString(x, 148 - i * 52, value)
+        c.showPage()
+    c.save()
 c = canvas.Canvas(str(root / "continued.pdf"), pagesize=page_size)
 page(c, only=records[:1])
 c.showPage()

@@ -56,7 +56,7 @@ const labels = {
   summary: ['摘要','交易摘要','用途','备注','summary','description','narrative'],
   refId: ['流水号','交易流水号','银行流水号','交易序号','交易参考号','reference','reference number','transaction id','ref','refid'],
   balance: ['余额','账户余额','交易后余额','账户交易后余额','balance','running balance'],
-  currency: ['币种','币别','货币','交易币种','币种代码','货币代码','currency','currency code','ccy'],
+  currency: ['币种','币别','貨幣','幣別','幣種','货币','交易币种','交易货币','交易貨幣','结算币种','结算货币','币种代码','货币代码','currency','currency code','ccy'],
 };
 const standardHeading = value => String(value ?? '').normalize('NFKC').trim().toLowerCase().replace(/\s+/gu, '').replace(/[(](?:人民币元|人民币|元|cny)[)]$/u, '');
 const knownHeadings = new Map(Object.entries(labels).flatMap(([key, values]) => values.map(value => [standardHeading(value), key])));
@@ -117,12 +117,65 @@ function looksLikeTransaction(cells) {
     /^[-+]?(?:[\d,]+)(?:\.\d{1,2})?$/.test(String(value ?? '').trim()));
 }
 
-const unitHeading = /^(?:金额单位|货币单位|金额币种|单位|币种(?:代码)?|币别|(?:amount\s+)?unit|currency(?:\s+code)?)$/iu;
-const yuanUnit = /^(?:元|(?:人民币|CNY|RMB)(?:元)?|yuan)$/iu;
+const unitHeading = /^(?:(?:金额|计量|货币)?单位|金额币种|币种(?:代码)?|币别|(?:amount\s+)?unit|currency(?:\s+code)?)$/iu;
+const yuanUnit = /^(?:[元圆圓]|(?:人民[币幣]|CNY|RMB)(?:[元圆圓])?|(?:Chinese\s+)?yuan|renminbi)$/iu;
 const foreignOrScaled = /^(?:(?:人民币|CNY|RMB)?[十百千万亿]+元|外币|美元|美金|欧元|港[元币]|日[元圆]|英镑|[$€£₩₹])$/iu;
 const foreignCurrencyCodes = new Set(Intl.supportedValuesOf('currency').filter(code => code !== 'CNY'));
-const unitText = value => String(value ?? '').normalize('NFKC').trim();
-const isUnitHeading = value => unitHeading.test(value) || knownHeadings.get(standardHeading(value)) === 'currency';
+const unitText = value => String(value ?? '').normalize('NFKC').trim().replace(/(?<=\p{Script=Han})[ \t\u200b]+(?=\p{Script=Han})/gu,'');
+function isUnitHeading(value) {
+  const parts = value.split(/[()[\]]/u).map(v => v.trim()).filter(Boolean);
+  return parts.length > 0 && parts.every(part => unitHeading.test(part) || knownHeadings.get(standardHeading(part)) === 'currency');
+}
+const currencyNameKey = value => unitText(value).toLowerCase().replace(/[\s.·’'\-]/gu, '');
+const foreignCurrencyNames = new Set();
+for (const locale of ['zh-CN','zh-TW','en']) {
+  for (const style of ['long','short']) {
+    const names = new Intl.DisplayNames(locale,{type:'currency',style});
+    for (const code of foreignCurrencyCodes) foreignCurrencyNames.add(currencyNameKey(names.of(code)));
+  }
+}
+const statementTitle = /交易(?:明细|明細|流水|清单|清單|记录|記錄)|(?:银行|銀行|账户|帳戶).{0,10}(?:明细|明細|流水|账单|帳單)|对账单|對賬單|结单|結單|(?:bank|account)\s+statement|transaction\s+(?:details?|history|statement)|account\s+activity/iu;
+const minorUnit = /^(?:[分角厘毫]|cents?|fen|jiao|thousands?|millions?|billions?)$/iu;
+
+function knownOtherUnit(value) {
+  if (yuanUnit.test(value)) return false;
+  return foreignOrScaled.test(value) || foreignCurrencyCodes.has(value) ||
+    foreignCurrencyNames.has(currencyNameKey(value)) && !/^[a-z]{3}$/u.test(value);
+}
+
+const titleBrackets = new Map([['(',')'], ['[',']'], ['【','】'], ['〔','〕']]);
+function titleAnnotations(value) {
+  const notes = [], expected = [];
+  let start = 0;
+  for (let i = 0; i < value.length; i++) {
+    const char = value[i];
+    if (titleBrackets.has(char)) {
+      if (!expected.length) start = i+1;
+      expected.push(titleBrackets.get(char));
+    } else if (expected.length && char === expected.at(-1)) {
+      expected.pop();
+      if (!expected.length) notes.push(value.slice(start,i).trim());
+    }
+  }
+  if (expected.length) notes.push(value.slice(start).trim() || '?');
+  return notes;
+}
+
+// 标题括注只有能解释为人民币元、日期、机构或版式才可略过。陌生币名、缩写或单位都须回看原件。
+function unresolvedTitleNote(value, amountHeading = false) {
+  if (!amountHeading && !statementTitle.test(value)) return false;
+  for (const note of titleAnnotations(value)) {
+    if (yuanUnit.test(note)) continue;
+    if (amountHeading && /^(?:收入为正支出为负|借方|贷方|收方|付方|收入|支出)$/u.test(note)) continue;
+    if (/^(?:电子版|電子版|打印版|原件|正本|副本|续页|續頁|含摘要|明细|明細|企业版|企業版|对公|對公|个人|個人|活期|定期|电子回单|電子回單|中国|中國|第[\d一二三四五六七八九十]+页|PDF|electronic copy|original|copy|continued|page\s+\d+)$/iu.test(note)) continue;
+    if (/^(?:[\d年月日季度 ./~至—-]+|.{1,30}(?:分行|支行|公司))$/u.test(note)) continue;
+    if (/^(?:账号|帐号|本方(?:银行)?账号|银行账户|户名|戶名|开户行|账期|期間|期间|account\s+(?:name|number|no\.?))\s*[:=]/iu.test(note)) continue;
+    const declaration = /^(?:(?:金额|计量|货币)?单位|(?:交易)?币种|币别|currency(?:\s+code)?|ccy|units?)\s*(?:[:=为是]|\s)\s*(.+)$/iu.exec(note);
+    if (declaration && yuanUnit.test(declaration[1].trim())) continue;
+    return true;
+  }
+  return false;
+}
 
 function joinUnitParts(value) {
   // 保留币种后注明的实际单位，例如「人民币（万元）」不能在左括号处截成「人民币」。
@@ -131,12 +184,19 @@ function joinUnitParts(value) {
 }
 
 // 只认本方标记。流水的对方账号可能每行都不同，不能拿它核对本方账库。
-const ownAccountLabel = /(?:(?:本方|本户|本单位|己方)?(?:银行|结算)?(?:账号|帐号|账户(?:号(?:码)?)?)|银行卡号|卡号|bank\s+account(?:\s*(?:number|no\.?))?|account\s*(?:number|no\.?|#))/iu;
+const ownAccountLabel = /(?:(?:本方|本户|本单位|己方)?(?:开户)?(?:银行|结算)?(?:账号|帐号|账户(?:号(?:码)?)?)|银行卡号|卡号|bank\s+account(?:\s*(?:number|no\.?))?|account\s*(?:number|no\.?|#))/iu;
 const ownAccountHeading = new RegExp('^(?:' + ownAccountLabel.source + ')$', 'iu');
-const ownAccountDeclaration = new RegExp('(?:^|[\\s(,;、])(?:' + ownAccountLabel.source + ')(?:\\s*[:=#为是(]\\s*|\\s+|(?=[0-9*]))(.+?)(?=$|[,;)、]|\\s+[^\\d\\s-]+[:=])', 'giu');
+const ownAccountDeclaration = new RegExp('(?:^|[\\s(,;、|/])(?:' + ownAccountLabel.source + ')(?:\\s*[:=#为是(]\\s*|\\s+|(?=[0-9*]))(.+?)(?=$|[,;)、|/]|\\s+[^\\d\\s-]+[:=])', 'giu');
 const counterpartyPrefix = /(?:对方|对手|收款人|付款人|counterparty|beneficiary|payee|payer|recipient|sender)(?:\s+bank)?\s*$/iu;
+const fieldLabel = value => unitText(value).replace(/[:=]$/u,'').trim();
+function metadataHeading(value) {
+  const label = fieldLabel(value);
+  return ownAccountHeading.test(label) || isUnitHeading(label) || knownHeadings.has(standardHeading(label)) ||
+    /^(?:开户行|户名|账户名称|对方账号|开户日期|account name|bank name)$/iu.test(label);
+}
 
 function observeAccount(value, numeric, location, accounts, errors) {
+  if (!String(value ?? '').trim()) return;
   const digest = numeric ? null : statementAccountDigest(value);
   if (!digest) {
     errors.push({code:'statement_bank_account_unverified', location});
@@ -151,34 +211,52 @@ function headerAccounts(row, isTableHeader, accounts, errors) {
     for (const match of value.matchAll(ownAccountDeclaration)) {
       if (!counterpartyPrefix.test(value.slice(0, match.index))) observeAccount(match[1], false, row.location, accounts, errors);
     }
-    if (!isTableHeader && ownAccountHeading.test(value.replace(/[:=]$/u, '').trim())) {
+    if (!isTableHeader && ownAccountHeading.test(fieldLabel(value)) && !metadataHeading(row.cells[i+1])) {
       observeAccount(row.cells[i+1], row.numericColumns?.includes(i+1), row.location, accounts, errors);
     }
   }
 }
 
-function incompatibleUnit(cells, header = false) {
+// 没有声明时保留空值，直到本机操作者补核。列映射的默认 CNY 只用于预览数值。
+function declaredUnit(cells, header = false) {
   const values = cells.map(value => joinUnitParts(unitText(value)));
+  let unit;
   // 单位可能印在标题括号里，也可能单列在页眉。表头的「币种」列名不能把旁边的「余额」误作币种。
   for (const [i, value] of values.entries()) {
     if (isUnitHeading(value.replace(/[:=]$/u, '').trim())) {
-      if (!header && !yuanUnit.test(values[i + 1] ?? '')) return true;
+      if (!header && values[i + 1] && !metadataHeading(values[i + 1])) {
+        if (!yuanUnit.test(values[i + 1])) return 'unsupported';
+        unit = 'CNY';
+      }
       continue;
     }
     // 标题中的独立标记（例如「交易明细（万元）」）与单列声明具有相同效力。
     const parts = value.split(/[\s()[\]{}:,;、|/·—–-]+/u);
-    if (parts.some(part => foreignOrScaled.test(part) || foreignCurrencyCodes.has(part))) return true;
-    const declarations = value.matchAll(/(?:金额单位|货币(?:单位|代码)?|金额币种|(?:交易)?币种(?:代码)?|币别|(?:^|[\s(,;、])单位|\bcurrency(?:\s+code)?|\bccy|\b(?:amount\s+)?units?)(?:\s*[:=为是]\s*|\s+|(?=人民币|[十百千万亿元角分]|[A-Z]{3}\b))[(\[]*\s*([^\s()[\],;、]+)/giu);
-    for (const [, declared] of declarations) if (!yuanUnit.test(declared)) return true;
+    if (parts.some(knownOtherUnit) || unresolvedTitleNote(value)) return 'unsupported';
+    const title = statementTitle.exec(value);
+    if (title) {
+      const suffix = value.slice(title.index + title[0].length).replace(/^[\s:/·—–-]+/u, '').trim();
+      if (knownOtherUnit(suffix) || (/^[a-z]{3}$/iu.test(suffix) && foreignCurrencyCodes.has(suffix.toUpperCase())) || minorUnit.test(suffix) ||
+          (!yuanUnit.test(suffix) && /^[\p{Script=Han}]{1,8}[元圆圓币幣]$/u.test(suffix))) return 'unsupported';
+      if (yuanUnit.test(suffix) || titleAnnotations(suffix).some(note => yuanUnit.test(note))) unit = 'CNY';
+    }
+    const declarations = value.matchAll(/(?:(?:金额|计量)单位|货币(?:单位|代码)?|金额币种|(?:交易)?币种(?:代码)?|币别|(?:^|[\s(,;、])单位|\bcurrency(?:\s+code)?|\bccy|\b(?:amount\s+)?units?)(?:\s*[:=为是]\s*|\s+|(?=人民币|[十百千万亿元角分]|[A-Z]{3}\b))[(\[]*\s*([^\s()[\],;、]+)/giu);
+    for (const match of declarations) {
+      const declared = match[1];
+      if (!yuanUnit.test(declared)) return 'unsupported';
+      const subject = value.slice(0,match.index).split(/[(\[,:;|、/]/u).at(-1).trim();
+      if (!subject || /^(?:本方|本户|本账户|账户|本币|交易|结算|记账|余额|account|transaction|settlement)$/iu.test(subject)
+          || statementTitle.test(subject)) unit = 'CNY';
+    }
   }
-  return false;
+  return unit;
 }
 
 function incompatibleAmountHeading(cells, indices) {
   if (!indices) return false;
   return ['debit','credit','amount','balance'].some(field => {
     const label = unitText(cells[indices.get(field)]);
-    return /[百千万亿]元|外币|美元|美金|欧元|港[元币]|日[元圆]|英镑|\b(?:USD|EUR|HKD|JPY|GBP)\b|[$€£]|[(/\[]\s*[分角]\s*[)\]]?$/iu.test(label);
+    return unresolvedTitleNote(label, true) || /[百千万亿]元|外币|美元|美金|欧元|港[元币]|日[元圆]|英镑|\b(?:USD|EUR|HKD|JPY|GBP)\b|[$€£]|[(/\[]\s*[分角]\s*[)\]]?$/iu.test(label);
   });
 }
 
@@ -229,6 +307,7 @@ function isFooter(cells) {
 export function projectStatementTables({ tables, issues = [] }, { period, mapping, sheet, headerRow } = {}, verified = new Map()) {
   const locations = [], lines = [csvLine(canonicalHeaders)];
   const accounts = new Map();
+  let documentUnit, firstRowUnit, missingRowUnit = false;
   let manual;
   if (mapping !== undefined) {
     const checked = normalizeMapping(mapping);
@@ -241,7 +320,7 @@ export function projectStatementTables({ tables, issues = [] }, { period, mappin
       if (headerRow !== undefined && row.location.row !== headerRow) return;
       const layout = layoutFor(row.cells, manual);
       if (layout) {
-        layout.unitColumns = row.cells.flatMap((cell, index) => isUnitHeading(unitText(cell)) ? [index] : []);
+        layout.unitColumns = row.cells.flatMap((cell, index) => isUnitHeading(unitText(cell).split(/[([]/u,1)[0].trim()) ? [index] : []);
         layout.accountColumns = row.cells.flatMap((cell, index) => ownAccountHeading.test(unitText(cell)) ? [index] : []);
         layout.directionColumns = row.cells.flatMap((cell, index) => knownHeadings.get(standardHeading(cell)) === 'direction' ? [index] : []);
         headers.set(i, layout);
@@ -260,24 +339,53 @@ export function projectStatementTables({ tables, issues = [] }, { period, mappin
   if (possibleSheets.length > 1) throw statementError('statement_sheet_ambiguous', '多个工作表可能含有银行流水，请用 --sheet 选择。', { sheets:possibleSheets.map(t => t.sheet) });
   const activeTables = sheets.length ? sheets : selected;
   const activeNames = new Set(activeTables.map(t => t.sheet));
-  const errors = issues.filter(issue => issue.location?.sheet === undefined || activeNames.has(issue.location.sheet));
-  function inspectMetadata(row) {
+  const included = annotated.filter(t => activeNames.has(t.sheet) || !t.headers.size);
+  const evidenceNames = new Set(included.map(t => t.sheet));
+  const errors = issues.filter(issue => issue.location?.sheet === undefined || evidenceNames.has(issue.location.sheet));
+  function inspectMetadata(row, below) {
     headerAccounts(row, false, accounts, errors);
-    if (!incompatibleUnit(row.cells)) return false;
-    errors.push({code:'statement_currency_or_unit_unsupported', location:row.location});
-    return true;
+    const unit = declaredUnit(row.cells);
+    if (unit === 'CNY') documentUnit ??= row.location;
+    let invalid = unit === 'unsupported';
+    if (invalid) errors.push({code:'statement_currency_or_unit_unsupported', location:row.location});
+    // 金额单位和账号既可能写在标签右侧，也可能在同一列的下一行。交易表头不充当标签值。
+    const here = row.location, next = below?.location;
+    const adjacent = next && ((here.row !== undefined && here.sheet === next.sheet && here.row+1 === next.row) ||
+      (here.line !== undefined && here.page === next.page && here.line+1 === next.line));
+    if (adjacent) for (const [column, cell] of row.cells.entries()) {
+      if (unitText(row.cells[column+1]) && !metadataHeading(row.cells[column+1])) continue;
+      const label = fieldLabel(cell), value = below.cells[column];
+      if (!unitText(value) || metadataHeading(value)) continue;
+      if (ownAccountHeading.test(label)) observeAccount(value, below.numericColumns?.includes(column), next, accounts, errors);
+      if (isUnitHeading(label)) {
+        if (yuanUnit.test(joinUnitParts(unitText(value)))) documentUnit ??= next;
+        else {
+          invalid = true;
+          errors.push({code:'statement_currency_or_unit_unsupported', location:next});
+        }
+      }
+    }
+    return invalid;
   }
   let coverUnitInvalid = false;
+  const sheetNameRow = table => ({cells:[table.sheet], location:{sheet:table.sheet, section:'sheetName'}});
   // 选明细表只限定交易来源。没有交易的首页、说明页仍可声明整份结单的本方账号和单位。
   for (const table of annotated) {
     if (table.sheet === undefined || activeNames.has(table.sheet) || table.headers.size) continue;
-    for (const row of [...(table.metadata ?? []), ...table.rows]) if (inspectMetadata(row)) coverUnitInvalid = true;
+    if (issues.some(issue => issue.location?.sheet === table.sheet)) coverUnitInvalid = true;
+    const cover = [sheetNameRow(table), ...(table.metadata ?? []), ...table.rows];
+    for (const [i,row] of cover.entries()) if (inspectMetadata(row,cover[i+1])) coverUnitInvalid = true;
   }
   for (const table of activeTables) {
     let layout;
-    let titleUnitInvalid = coverUnitInvalid;
+    const firstHeaderRow = table.rows[table.headers.keys().next().value]?.location.row;
+    let titleUnitInvalid = coverUnitInvalid || (firstHeaderRow !== undefined && issues.some(issue =>
+      issue.location?.sheet === table.sheet && issue.location.row <= firstHeaderRow));
     let headerUnitInvalid = false;
-    for (const row of table.metadata ?? []) if (inspectMetadata(row)) titleUnitInvalid = true;
+    if (table.sheet !== undefined && inspectMetadata(sheetNameRow(table))) titleUnitInvalid = true;
+    for (const [i,row] of (table.metadata ?? []).entries()) {
+      if (inspectMetadata(row,table.metadata[i+1])) titleUnitInvalid = true;
+    }
     if (!table.headers.size) {
       errors.push({ code:'statement_header_missing', location:table.sheet !== undefined ? {sheet:table.sheet} : {page:table.page} });
       continue;
@@ -287,12 +395,16 @@ export function projectStatementTables({ tables, issues = [] }, { period, mappin
         layout = table.headers.get(i);
         headerAccounts(row, true, accounts, errors);
         if (layout.problem) errors.push({ code:layout.problem, location:row.location });
-        headerUnitInvalid = incompatibleUnit(row.cells, true) || incompatibleAmountHeading(row.cells, layout.indices);
+        const headerUnit = declaredUnit(row.cells, true);
+        layout.unitLocation = headerUnit === 'CNY' ? row.location : undefined;
+        layout.yuanHeaders = row.cells.map(label => titleAnnotations(unitText(label)).some(note => yuanUnit.test(note)));
+        layout.headerLocation = row.location;
+        headerUnitInvalid = headerUnit === 'unsupported' || incompatibleAmountHeading(row.cells, layout.indices);
         if (headerUnitInvalid) errors.push({code:'statement_currency_or_unit_unsupported', location:row.location});
         continue;
       }
       if (!layout) {
-        if (inspectMetadata(row)) titleUnitInvalid = true;
+        if (inspectMetadata(row,table.headers.has(i+1) ? undefined : table.rows[i+1])) titleUnitInvalid = true;
         // 页眉可包含打印日期。若页眉区出现独立交易日期和金额，必须人工复核。
         if (looksLikeTransaction(row.cells)) {
           errors.push({code:'statement_row_before_header', location:row.location});
@@ -304,7 +416,8 @@ export function projectStatementTables({ tables, issues = [] }, { period, mappin
       for (const index of layout.accountColumns) {
         observeAccount(cells[index], row.numericColumns?.includes(index), row.location, accounts, errors);
       }
-      if (layout.unitColumns.some(index => !yuanUnit.test(joinUnitParts(unitText(cells[index]))))) {
+      const units = layout.unitColumns.map(index => joinUnitParts(unitText(cells[index]))).filter(Boolean);
+      if (units.some(unit => !yuanUnit.test(unit))) {
         errors.push({code:'statement_currency_or_unit_unsupported', field:'currency', location:row.location});
         continue;
       }
@@ -330,7 +443,9 @@ export function projectStatementTables({ tables, issues = [] }, { period, mappin
       }
       if (indices.has('currency')) {
         const n = indices.get('currency');
-        if (['人民币','人民币元','RMB','CNY'].includes(String(cells[n] ?? '').trim().toUpperCase())) cells[n] = 'CNY';
+        const original = joinUnitParts(unitText(cells[n]));
+        if (yuanUnit.test(original)) units.push(original);
+        if (!original || yuanUnit.test(original)) cells[n] = 'CNY';
       }
       const priorErrors = errors.length;
       const location = checkOcrAmounts(cells, indices, row.location, verified, errors);
@@ -350,13 +465,23 @@ export function projectStatementTables({ tables, issues = [] }, { period, mappin
         errors.push({code:'statement_direction_conflict', field:'direction', location:row.location});
         continue;
       }
+      const moneyColumns = ['amount','debit','credit','balance'].map(field => indices.get(field))
+        .filter(index => index !== undefined && unitText(row.cells[index]));
+      let rowUnit = layout.unitLocation;
+      if (!rowUnit && units.length) rowUnit = row.location;
+      if (!rowUnit && moneyColumns.length && moneyColumns.every(index => layout.yuanHeaders[index])) rowUnit = layout.headerLocation;
+      if (!rowUnit && moneyColumns.length && moneyColumns.every(index => layout.yuanHeaders[index] ||
+          row.yuanColumns?.includes(index) || /^(?:CNY|RMB|CN¥|人民币|人民幣)\s*[+-]?\d/iu.test(unitText(row.cells[index])))) rowUnit = row.location;
+      if (rowUnit) firstRowUnit ??= rowUnit;
+      else missingRowUnit = true;
       locations.push(location);
       lines.push(canonicalLine(normalized.row));
       if (locations.length > BANK_CSV_LIMITS.maxRows) throw statementError('statement_row_limit', '单次导入的流水行数过多。');
     }
   }
   if (!locations.length && !errors.length) errors.push({code:'statement_no_transactions'});
-  return { csvText:lines.join('\n'), mapping:canonicalMapping, locations, errors, accountNumbers:[...accounts.values()] };
+  const unitLocation = documentUnit ?? (missingRowUnit ? undefined : firstRowUnit);
+  return { csvText:lines.join('\n'), mapping:canonicalMapping, locations, errors, accountNumbers:[...accounts.values()], unitLocation };
 }
 
 export async function extractBankStatement(source, options = {}, readAmounts) {
@@ -380,7 +505,7 @@ export async function extractBankStatement(source, options = {}, readAmounts) {
     const verified = new Map(projection.errors.map((issue,i) => [amountKey(issue.location,issue.field),values[i]]));
     projection = projectStatementTables(parsed, options, verified);
   }
-  const {csvText, mapping, locations, errors, accountNumbers} = projection;
+  const {csvText, mapping, locations, errors, accountNumbers, unitLocation} = projection;
   const format = source.extension === '.jpeg' ? 'jpg' : source.extension.slice(1);
-  return { csvText, mapping, errors, statement:{sha256, format, locations, ...(accountNumbers.length && {accountNumbers})} };
+  return { csvText, mapping, errors, statement:{sha256, format, locations, ...(accountNumbers.length && {accountNumbers}), ...(unitLocation && {unitLocation})} };
 }

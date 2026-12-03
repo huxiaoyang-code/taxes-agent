@@ -9,6 +9,7 @@ import {backup, DatabaseSync} from 'node:sqlite';
 import {withRequestMetadata} from '../server/local-audit-coordinator.mjs';
 import {previewStatementBook, importStatementBook} from '../server/bank-statement-book.mjs';
 import {statementAccountDigest} from '../server/bank-statement-account.mjs';
+import {redactStatementDisplay} from '../server/bank-statement-comparison.mjs';
 import {claimFreshDatabase, initializeFreshDatabaseCore, ensureBankSchema} from '../server/bank-storage.mjs';
 import {registerBankAccount, importBankBatch, listBatchesView, resolveAmbiguity} from '../server/bank-reconciliation.mjs';
 
@@ -44,11 +45,16 @@ after(() => {
   rmSync(directory, {recursive: true, force: true, maxRetries: 5, retryDelay: 50});
 });
 
+function declaredSource(location = {page: 1, line: 1}) {
+  return {accountNumbers: [{digest: sha(accountNumber), location}], unitLocation: location};
+}
+
 function item(batchId, lines, source = batchId) {
   return {
     accountSetId: setId, bankAccountId, sourceId, period, batchId, mapping,
     csvText: ['date,amount,flow,reference', ...lines].join('\n'),
-    statement: {sha256: sha(source), format: 'pdf', locations: lines.map((_, i) => ({page: 1, line: i + 4, bbox: [10, i * 20, 300, i * 20 + 14], unit: 'pt', ocr: false}))},
+    statement: {sha256: sha(source), format: 'pdf', ...declaredSource(),
+      locations: lines.map((_, i) => ({page: 1, line: i + 4, bbox: [10, i * 20, 300, i * 20 + 14], unit: 'pt', ocr: false}))},
   };
 }
 
@@ -128,13 +134,13 @@ test('原件列出本方账号时只核对本账套登记，错号、缺少登�
   const foreign = {digest: sha(otherNumber), location: second};
   const writeCounts = () => ['bank_batches', 'bank_transactions', 'bank_audit_events', 'audit_operations'].map(count);
   const before = writeCounts();
-  const numberless = previewStatementBook(db, request);
-  assert.equal(numberless.ok, true);
+  const original = previewStatementBook(db, request);
+  assert.equal(original.ok, true);
   request.statement.accountNumbers = [own, foreign];
   const mixed = previewStatementBook(db, request);
   assert.deepEqual([mixed.ok, mixed.confirmDigest, mixed.rows[0].status], [false, null, 'conflict']);
   assert.deepEqual(mixed.errors, [{code: 'statement_bank_account_mismatch', location: second}]);
-  assert.throws(() => importStatementBook(db, {...request, confirmDigest: numberless.confirmDigest}), {code: 'bank_statement_confirmation_changed'});
+  assert.throws(() => importStatementBook(db, {...request, confirmDigest: original.confirmDigest}), {code: 'bank_statement_confirmation_changed'});
   assert.deepEqual(writeCounts(), before);
   request.statement.accountNumbers = [own];
   const accepted = previewStatementBook(db, request);
@@ -185,10 +191,141 @@ test('原件金额核验记录限制字段、长度和小数位，变更已核�
   }
 });
 
+test('缺账号或元单位只预览原件行；本机补核绑定登记、来源方式和批次，确认可安全重试', () => {
+  const request = item('operator-proof', ['2026-01-25,17.36,out,SYN-OPERATOR']);
+  const evidence = {...request.statement};
+  delete request.statement.accountNumbers;
+  delete request.statement.unitLocation;
+  const checked = {bankAccountDigest: sha(accountNumber), yuanUnit: 'CNY'};
+  const verify = operatorChecks => previewStatementBook(db, {...request, operatorChecks});
+  const writes = () => ['bank_batches', 'bank_transactions', 'bank_audit_events', 'audit_operations'].map(count);
+  const before = writes();
+  for (const [supplied, required] of [
+    [{}, ['bankAccount', 'yuanUnit']], [{bankAccountDigest: checked.bankAccountDigest}, ['yuanUnit']],
+    [{yuanUnit: 'CNY'}, ['bankAccount']],
+  ]) {
+    const pending = verify(supplied);
+    assert.deepEqual([pending.ok, pending.errors, pending.confirmDigest, pending.requiredChecks], [false, [], null, required]);
+    assert.deepEqual([pending.rows[0].amountCents, pending.rows[0].status, pending.rows[0].candidateIds], [1736, 'unverified', undefined]);
+    assert.equal(pending.counts.unverified, 1);
+  }
+  for (const [supplied, code] of [
+    [{...checked, bankAccountDigest: sha(otherNumber)}, 'statement_bank_account_mismatch'],
+    [{...checked, bankAccountDigest: accountNumber}, 'statement_operator_checks_invalid'],
+    [{...checked, bankAccountNo: accountNumber}, 'statement_operator_checks_invalid'],
+    [{...checked, yuanUnit: 'USD'}, 'statement_currency_or_unit_unsupported'],
+    [null, 'statement_operator_checks_invalid'],
+  ]) {
+    const invalid = verify(supplied);
+    assert.equal(invalid.ok, false);
+    assert.equal(invalid.errors[0].code, code);
+    assert.equal(invalid.requiredChecks, undefined);
+    assert.equal(invalid.confirmDigest, null);
+    assert.equal(JSON.stringify(invalid).includes(accountNumber), false);
+  }
+  const ready = verify(checked);
+  assert.equal(ready.ok, true);
+  assert.equal(ready.requiredChecks, undefined);
+  assert.equal(ready.rows[0].status, 'new');
+  const confirm = {...request, operatorChecks: checked, confirmDigest: ready.confirmDigest};
+  for (const change of [{batchId: 'operator-other'}, {operatorChecks: {}}, {statement: evidence, operatorChecks: {}},
+    {operatorChecks: {...checked, bankAccountDigest: sha(otherNumber)}}]) {
+    assert.throws(() => importStatementBook(db, {...confirm, ...change}), {code: 'bank_statement_confirmation_changed'});
+  }
+  const registration = db.prepare('UPDATE bank_accounts SET bank_account_no=? WHERE account_set_id=? AND bank_account_id=?');
+  try {
+    registration.run('****0123', setId, bankAccountId);
+    for (const supplied of [{}, checked]) {
+      const invalid = verify(supplied);
+      assert.deepEqual(invalid.errors, [{code: 'statement_bank_account_unverified'}]);
+      assert.equal(invalid.requiredChecks, undefined);
+      assert.equal(invalid.confirmDigest, null);
+    }
+    assert.throws(() => importStatementBook(db, confirm), {code: 'bank_statement_confirmation_changed'});
+  } finally { registration.run(accountNumber, setId, bankAccountId); }
+  assert.deepEqual(writes(), before);
+  const submit = () => act('proof-with-local-checks', () => importStatementBook(db, confirm));
+  const receipt = submit();
+  const source = receipt.batch.result.statement;
+  assert.equal(receipt.batch.importedRows, 1);
+  assert.deepEqual(source.operatorChecks, checked);
+  assert.equal(source.accountNumbers, undefined);
+  assert.equal(source.unitLocation, undefined);
+  assert.equal(JSON.stringify([ready, receipt]).includes(accountNumber), false);
+  const posted = writes();
+  assert.deepEqual(submit(), receipt);
+  assert.deepEqual(writes(), posted);
+
+  // 历史回执保留当时已有的取证字段。查询不补写人工证明或单位定位。
+  const previousJson = db.prepare('SELECT result_json FROM bank_batches WHERE batch_id=?').get(request.batchId).result_json;
+  const historical = JSON.parse(previousJson);
+  delete historical.statement.operatorChecks;
+  const revise = db.prepare('UPDATE bank_batches SET result_json=? WHERE batch_id=?');
+  try {
+    revise.run(JSON.stringify(historical), request.batchId);
+    const seen = listBatchesView(db, request).find(batch => batch.batchId === request.batchId);
+    assert.deepEqual(seen.result.statement, historical.statement);
+    assert.equal(db.prepare('SELECT result_json FROM bank_batches WHERE batch_id=?').get(request.batchId).result_json, JSON.stringify(historical));
+  } finally { revise.run(previousJson, request.batchId); }
+});
+
+test('原件已有声明时不能重复补核，即使两者相同；单项补核的回执保留另一项的原位置', () => {
+  const request = item('source-and-operator', ['2026-01-25,22.15,in,SYN-MIXED']);
+  const checked = {bankAccountDigest: sha(accountNumber), yuanUnit: 'CNY'};
+  const origin = {...request.statement};
+  const verify = (statement, operatorChecks) => previewStatementBook(db, {...request, statement, operatorChecks});
+  const overridden = verify(origin, checked);
+  assert.deepEqual(overridden.errors, [
+    {code: 'statement_operator_check_override', field: 'bankAccount'}, {code: 'statement_operator_check_override', field: 'yuanUnit'},
+  ]);
+  assert.equal(overridden.confirmDigest, null);
+  const declared = verify(origin, {});
+  const misplaced = {...origin, unitLocation: {page: 8, line: 3}};
+  assert.throws(() => importStatementBook(db, {...request, statement: misplaced, confirmDigest: declared.confirmDigest}),
+    {code: 'bank_statement_confirmation_changed'});
+  assert.throws(() => verify({...origin, unitLocation: {page: 1}}, {}), {code: 'bank_statement_location_invalid'});
+  const {unitLocation, ...onlyAccount} = origin;
+  const yuan = {yuanUnit: 'CNY'};
+  assert.deepEqual(verify(onlyAccount, {}).requiredChecks, ['yuanUnit']);
+  const seen = verify(onlyAccount, yuan);
+  const result = importStatementBook(db, {...request, statement: onlyAccount, operatorChecks: yuan, confirmDigest: seen.confirmDigest});
+  assert.deepEqual(result.batch.result.statement.operatorChecks, yuan);
+  assert.deepEqual(result.batch.result.statement.accountNumbers, origin.accountNumbers);
+  assert.equal(result.batch.result.statement.unitLocation, undefined);
+});
+
+test('业务别名、工作表和流水号若含完整登记账号只在展示时脱敏，真实定位和去重号仍可回查', async () => {
+  const {createAccountSet} = await import('../server/accounting.mjs');
+  const set = createAccountSet({enterprise: {enterpriseKey: 'SYN-BANK-DISPLAY'}, name: '企业' + accountNumber, start_period: period}).id;
+  const source = 'STMT-' + accountNumber;
+  registerBankAccount(db, {accountSetId: set, bankAccountId: accountNumber, sourceId: source, bankAccountNo: accountNumber, glAccountCode: '1002'});
+  const request = item('display-proof', ['2026-01-26,6.05,in,ID-' + accountNumber]);
+  Object.assign(request, {accountSetId: set, bankAccountId: accountNumber, sourceId: source});
+  const sheet = '明细' + accountNumber;
+  request.statement = {...request.statement, format: 'xlsx', ...declaredSource({sheet, row: 1}), locations: [{sheet, row: 3}]};
+  const seen = previewStatementBook(db, request);
+  assert.equal(seen.ok, true);
+  const masked = '****0123';
+  assert.deepEqual([seen.scope.accountSetName, seen.scope.bankAccountId, seen.scope.registeredSourceId, seen.sourceId],
+    ['企业' + masked, masked, 'STMT-' + masked, 'STMT-' + masked]);
+  assert.deepEqual([seen.rows[0].location.sheet, seen.rows[0].refId], ['明细' + masked, 'ID-' + masked]);
+  const receipt = importStatementBook(db, {...request, confirmDigest: seen.confirmDigest});
+  assert.deepEqual(receipt.batch.result.statement.locations, [{sheet, row: 3}]);
+  assert.equal(db.prepare('SELECT bank_ref_id FROM bank_transactions WHERE id=?').get(receipt.transactionIds[0]).bank_ref_id, 'ID-' + accountNumber);
+  assert.equal(JSON.stringify(redactStatementDisplay(receipt, accountNumber)).includes(accountNumber), false);
+  const decorated = '００１２　３４５６－７８９０　０１２３';
+  const sample = {name: decorated + '.xlsx', rows: [{summary: '借 ' + accountNumber}], confirmDigest: accountNumber.padEnd(64, 'a'), value: null};
+  assert.deepEqual(redactStatementDisplay(sample, accountNumber), {
+    name: masked + '.xlsx', rows: [{summary: '借 ' + masked}], confirmDigest: sample.confirmDigest, value: null,
+  });
+  assert.equal(sample.name, decorated + '.xlsx');
+});
+
 test('Excel 打印页眉页脚的账号定位原样留存，流水仍须具备真实工作表行号', () => {
   const request = item('account-print', ['2026-01-27,31.06,out,SYN-PRINT']);
   request.statement.format = 'xlsx';
   request.statement.locations = [{sheet: '银行明细', row: 8}];
+  request.statement.unitLocation = {sheet: '银行明细', section: 'sheetName'};
   for (const section of ['printHeader', 'printFooter']) {
     for (const variant of ['odd', 'even', 'first', 'all']) {
       const location = {sheet: '银行明细', section, variant};
@@ -303,7 +440,7 @@ test('同 PDF 不会因 OCR 行号完全漂移而重复入库，同 Excel 可分
   assert.equal(previewStatementBook(db, moved).errors[0].code, 'bank_statement_interpretation_changed');
   const sheet = (batchId, name, amount) => {
     const x = item(batchId, [`2026-01-13,${amount},out,`], 'one workbook');
-    x.statement = {sha256: x.statement.sha256, format: 'xlsx', locations: [{sheet: name, row: 3}]};
+    x.statement = {sha256: x.statement.sha256, format: 'xlsx', ...declaredSource({sheet: name, row: 1}), locations: [{sheet: name, row: 3}]};
     return x;
   };
   for (const request of [sheet('sheet-one', '账户明细一', '3.57'), sheet('sheet-two', '账户明细二', '6.81')]) {
@@ -321,7 +458,7 @@ test('跨格式同日同向同额且有一侧缺流水号：人工 same 复用�
     const q = item(batchId, []);
     q.mapping = {...mapping, columns: {...mapping.columns, summary: 'memo', balance: 'balance'}};
     q.csvText = `date,amount,flow,reference,memo,balance\n${date},27.36,in,${reference},${memo},${balance}`;
-    q.statement = {sha256: sha(batchId), format: reference ? 'xlsx' : 'png',
+    q.statement = {sha256: sha(batchId), format: reference ? 'xlsx' : 'png', ...declaredSource(reference ? {sheet: '账户明细', row: 1} : {page: 1, line: 1}),
       locations: [reference ? {sheet: '账户明细', row: 4} : {page: 1, line: 4}]};
     return q;
   }

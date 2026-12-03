@@ -111,8 +111,18 @@ function readFormats(bytes) {
   return formats.map(id => codes.get(id) ?? id);
 }
 
+function cellPosition(reference) {
+  const match = /^\$?([A-Z]{1,3})\$?([1-9]\d{0,6})$/.exec(reference);
+  requireXml(match);
+  const column = [...match[1]].reduce((n, c) => n * 26 + c.charCodeAt(0) - 64, 0) - 1;
+  const row = Number(match[2]);
+  requireXml(column < 16384 && row <= 1048576);
+  return { row, column };
+}
+
 function readWorksheet(bytes, formats, strings) {
   const rows = [], printFields = [];
+  const formulaLastRow = new Uint32Array(256);
   const printPath = 'worksheet/headerFooter/';
   let useEven = false, useFirst = false, printText = '';
   let row, cell, lastRow = 0, lastColumn = -1;
@@ -136,14 +146,27 @@ function readWorksheet(bytes, formats, strings) {
       } else if (key === cellPath) {
         let column = lastColumn + 1;
         if (attributes.r) {
-          const match = /^([A-Z]{1,3})([1-9]\d*)$/.exec(attributes.r.value);
-          requireXml(match && Number(match[2]) === row.number);
-          column = [...match[1]].reduce((n, c) => n * 26 + c.charCodeAt(0) - 64, 0) - 1;
+          const position = cellPosition(attributes.r.value);
+          requireXml(position.row === row.number);
+          column = position.column;
         }
         requireXml(column > lastColumn && column < 256);
         lastColumn = column;
         cell = { column, type: attributes.t?.value ?? 'n', style: Number(attributes.s?.value ?? 0), value: '', formula: false };
-      } else if (key === cellPath + '/f') cell.formula = true;
+      } else if (key === cellPath + '/f') {
+        cell.formula = true;
+        // 数组和模拟运算表只在左上格存公式，区域内其余格可只存看似普通的数值或文字缓存。
+        if (['array', 'dataTable'].includes(attributes.t?.value)) {
+          const references = (attributes.ref?.value ?? '').split(':');
+          requireXml(references.length <= 2);
+          const first = cellPosition(references[0]), last = cellPosition(references.at(-1));
+          requireXml(first.row === row.number && first.column === cell.column &&
+            last.row >= first.row && last.column >= first.column);
+          for (let col = first.column; col <= last.column && col < formulaLastRow.length; col++) {
+            formulaLastRow[col] = Math.max(formulaLastRow[col], last.row);
+          }
+        }
+      }
     },
     text(path, chunk) {
       const key = path.join('/');
@@ -168,7 +191,7 @@ function readWorksheet(bytes, formats, strings) {
       if (key === cellPath) {
         const { column, type, style, value, formula } = cell;
         while (row.cells.length <= column) row.cells.push('');
-        if (formula) row.invalidCells.push([column, 'statement_excel_formula']);
+        if (formula || row.number <= formulaLastRow[column]) row.invalidCells.push([column, 'statement_excel_formula']);
         else if (type === 's') {
           requireXml(/^(0|[1-9]\d*)$/.test(value) && Number(value) < strings.length);
           row.cells[column] = strings[Number(value)];

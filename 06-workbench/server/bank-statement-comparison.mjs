@@ -13,6 +13,22 @@ const finalStates = new Set(['completed', 'pending_review']);
 const positiveIndex = value => Number.isSafeInteger(value) && value > 0;
 const amountFields = new Set(['debit', 'credit', 'amount', 'balance']);
 
+// 企业可把完整账号用作银行账户标识、来源别名、文件名或摘要。只对展示副本遮蔽它，原始定位和业务哈希照常核对。
+export function redactStatementDisplay(value, registeredAccountNo) {
+  const digits = String(registeredAccountNo ?? '').normalize('NFKC').trim().replace(/[ \u2010-]/gu, '');
+  if (!/^\d{8,34}$/u.test(digits)) return structuredClone(value);
+  const pattern = [...digits].map(d => '[' + d + String.fromCharCode(0xff10 + Number(d)) + ']').join('[\\s‐‑－-]*');
+  const account = new RegExp(pattern, 'gu'), masked = '****' + digits.slice(-4);
+  function display(item, key) {
+    if (Array.isArray(item)) return item.map(entry => display(entry, key));
+    if (item && typeof item === 'object') return Object.fromEntries(Object.entries(item).map(([name, entry]) => [name, display(entry, name)]));
+    if (typeof item !== 'string' || /(?:digest|sha256|fingerprint)$/iu.test(key) ||
+        ['date', 'period', 'accountSetStartPeriod', 'observed', 'confirmed'].includes(key)) return item;
+    return item.replace(account, masked);
+  }
+  return display(value, '');
+}
+
 function verifiedAmountEvidence(entries) {
   const invalid = () => bankError('bank_statement_location_invalid', '原件行的金额核验记录无效');
   if (!Array.isArray(entries) || entries.length > amountFields.size) throw invalid();
@@ -32,6 +48,7 @@ function sourceLocation(location, excel, allowPrintSection = false) {
       location.sheet.length <= 128) {
     const {sheet, row, section, variant} = location;
     if (section === undefined && variant === undefined && positiveIndex(row)) return {sheet, row};
+    if (allowPrintSection && row === undefined && section === 'sheetName' && variant === undefined) return {sheet, section};
     if (allowPrintSection && row === undefined && ['printHeader', 'printFooter'].includes(section) &&
         ['odd', 'even', 'first', 'all'].includes(variant)) return {sheet, section, variant};
   }
@@ -55,7 +72,7 @@ function rowKey(location) {
 }
 
 function originOf(statement) {
-  const {format, sha256, locations, accountNumbers} = statement ?? {};
+  const {format, sha256, locations, accountNumbers, unitLocation} = statement ?? {};
   const excel = excelFormats.has(format);
   if (!(excel || visualFormats.has(format)) || !digestPattern.test(sha256) ||
       !Array.isArray(locations) || locations.length > BANK_CSV_LIMITS.maxRows) {
@@ -66,6 +83,7 @@ function originOf(statement) {
     throw bankError('bank_statement_location_invalid', '同一原件行被提取了多次');
   }
   const origin = {format, sha256, locations: checked};
+  if (unitLocation !== undefined) origin.unitLocation = sourceLocation(unitLocation, excel, true);
   if (accountNumbers !== undefined) {
     if (!Array.isArray(accountNumbers) || accountNumbers.length > BANK_CSV_LIMITS.maxRows) {
       throw bankError('bank_statement_origin_invalid', '原件的本方账号核验记录无效');
@@ -81,6 +99,39 @@ function originOf(statement) {
     if (accounts.size) origin.accountNumbers = [...accounts.values()];
   }
   return origin;
+}
+
+// 原件声明先与实库核对。人工只能补齐缺失的项目，不能代替原件声明，也不能给账库补登记。
+function checkStatementOrigin(origin, supplied, registeredAccountNo) {
+  const errors = [], requiredChecks = [], operatorChecks = {};
+  const registered = statementAccountDigest(registeredAccountNo);
+  const accounts = origin.accountNumbers ?? [];
+  if (supplied !== undefined && (!supplied || typeof supplied !== 'object' || Array.isArray(supplied) ||
+      Object.keys(supplied).some(key => !['bankAccountDigest', 'yuanUnit'].includes(key)))) {
+    return {errors: [{code: 'statement_operator_checks_invalid'}], requiredChecks, operatorChecks};
+  }
+  const provided = supplied ?? {};
+  const hasAccount = Object.hasOwn(provided, 'bankAccountDigest');
+  const hasUnit = Object.hasOwn(provided, 'yuanUnit');
+  for (const entry of accounts) {
+    if (entry.digest !== registered) errors.push({code: registered ? 'statement_bank_account_mismatch' : 'statement_bank_account_unverified',
+      location: entry.location});
+  }
+  if (accounts.length && hasAccount) errors.push({code: 'statement_operator_check_override', field: 'bankAccount'});
+  if (!accounts.length) {
+    if (!registered) errors.push({code: 'statement_bank_account_unverified'});
+    else if (!hasAccount) requiredChecks.push('bankAccount');
+    else if (typeof provided.bankAccountDigest !== 'string' || !digestPattern.test(provided.bankAccountDigest)) {
+      errors.push({code: 'statement_operator_checks_invalid', field: 'bankAccount'});
+    } else if (provided.bankAccountDigest !== registered) errors.push({code: 'statement_bank_account_mismatch', field: 'bankAccount'});
+    else operatorChecks.bankAccountDigest = provided.bankAccountDigest;
+  }
+  if (origin.unitLocation) {
+    if (hasUnit) errors.push({code: 'statement_operator_check_override', field: 'yuanUnit'});
+  } else if (!hasUnit) requiredChecks.push('yuanUnit');
+  else if (provided.yuanUnit !== 'CNY') errors.push({code: 'statement_currency_or_unit_unsupported', field: 'yuanUnit'});
+  else operatorChecks.yuanUnit = 'CNY';
+  return {errors, requiredChecks, operatorChecks};
 }
 
 // 两份由复制得到的库可以有相同的企业、账套号甚至实例号。确认同时绑定实际打开的物理文件。
@@ -273,6 +324,8 @@ export function compareStatementRows(db, options, {scope, preview}) {
     throw bankError('bank_statement_source_mismatch', '本次来源及账户必须与已登记的银行账户一致');
   }
   const {identity, registeredAccountNo} = bookIdentity(db, scope);
+  const checks = checkStatementOrigin(origin, options.operatorChecks, registeredAccountNo);
+  if (Object.keys(checks.operatorChecks).length) origin.operatorChecks = checks.operatorChecks;
   const errors = preview.errors.map(({code, field, rowNumber}) => ({code, field, location: origin.locations[rowNumber - 1] ?? null}));
   if (preview.ok && (origin.locations.length !== preview.rows.length ||
       preview.rows.some((row, index) => row.rowNumber !== index + 1))) {
@@ -281,15 +334,15 @@ export function compareStatementRows(db, options, {scope, preview}) {
   const mappingFingerprint = auditResultDigest(['bank-statement/1', origin.format, origin.locations.map(rowKey), preview.mappingFingerprint,
     preview.rows.map(row => [row.rowNumber, row.contentFingerprint])]);
   const inputDigest = auditResultDigest([identity, options.batchId, options.period, origin, mappingFingerprint]);
-  const registeredDigest = origin.accountNumbers && statementAccountDigest(registeredAccountNo);
-  const accountErrors = (origin.accountNumbers ?? []).filter(entry => entry.digest !== registeredDigest).map(({location}) =>
-    ({code: registeredDigest ? 'statement_bank_account_mismatch' : 'statement_bank_account_unverified', location}));
-  errors.push(...accountErrors);
-  // 归属尚未核实，不从该目标库列出候选流水，所有行都不能进入写入事务。
-  const previous = accountErrors.length ? {error: accountErrors[0].code} : preview.ok ? findPrevious(db, options, origin, mappingFingerprint) : {};
-  if (previous.error && !accountErrors.length) errors.push({code: previous.error});
-  const decisions = classify(db, options, preview.rows, previous);
+  errors.push(...checks.errors);
+  // 补核前只展示原件行，避免把目标库的候选流水暴露给归属、单位尚待核实的原件。
+  const missing = checks.requiredChecks.length > 0;
+  const previous = checks.errors.length ? {error: checks.errors[0].code} :
+    preview.ok && !missing ? findPrevious(db, options, origin, mappingFingerprint) : {};
+  if (previous.error && !checks.errors.length) errors.push({code: previous.error});
+  const decisions = missing && !previous.error ? preview.rows.map(() => ({status: 'unverified'})) : classify(db, options, preview.rows, previous);
   const counts = {new: 0, duplicate: 0, suspected: 0, conflict: 0, repeatedWithinFile: 0};
+  if (missing && !previous.error) counts.unverified = 0;
   const rows = preview.rows.map((row, i) => {
     const {rowNumber, date, direction, amountCents, currency, refId, summary, balanceCents} = row;
     const location = origin.locations[rowNumber - 1];
@@ -299,7 +352,7 @@ export function compareStatementRows(db, options, {scope, preview}) {
     if (decision.status === 'conflict' && !previous.error) errors.push({code: 'source_transaction_content_changed', rowNumber, location});
     return {rowNumber, location, date, direction, amountCents, currency, refId, summary, balanceCents, ...decision};
   });
-  const ok = preview.ok && !errors.length;
+  const ok = preview.ok && !errors.length && !missing;
   let confirmDigest = null;
   if (ok) {
     const saved = previous.sameBatch && completedBatchSource(previous.batch);
@@ -309,8 +362,9 @@ export function compareStatementRows(db, options, {scope, preview}) {
   const pendingRows = Object.fromEntries(rows.filter(row => row.status === 'suspected').map(row =>
     [row.rowNumber, {refId: row.refId, balanceCents: row.balanceCents}]));
   return {
-    view: {ok, scope, batchId: options.batchId, period: options.period, sourceId: options.sourceId,
-      sha256: origin.sha256, format: origin.format, rows, counts, errors, confirmDigest},
+    view: redactStatementDisplay({ok, scope, batchId: options.batchId, period: options.period, sourceId: options.sourceId,
+      sha256: origin.sha256, format: origin.format, rows, counts, errors, confirmDigest,
+      ...(missing && preview.ok && !errors.length && {requiredChecks: checks.requiredChecks})}, registeredAccountNo),
     mappingFingerprint,
     statement: {...origin, inputDigest, confirmDigest, ...(Object.keys(pendingRows).length && {pendingRows})},
   };

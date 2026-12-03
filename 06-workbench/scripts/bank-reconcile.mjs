@@ -620,7 +620,8 @@ async function withCliWrite(ctx, flags, run) {
 async function runStatementCommand(name, flags, ctx) {
   const { readStatementBytes, extractBankStatement, statementError } = await import('../server/bank-statement-source.mjs');
   const { previewStatementBook, importStatementBook } = await import('../server/bank-statement-book.mjs');
-  const { confirmStatementAtTerminal, reviewOcrAmounts } = await import('../server/bank-statement-terminal.mjs');
+  const { redactStatementDisplay } = await import('../server/bank-statement-comparison.mjs');
+  const { confirmStatementAtTerminal, reviewOcrAmounts, reviewStatementField } = await import('../server/bank-statement-terminal.mjs');
   if (!['import-preview','import'].includes(name) || Object.hasOwn(flags, 'csv')) {
     throw statementError('statement_arguments_invalid', '--statement 仅用于预检和导入，请只选择一种原件来源。');
   }
@@ -633,30 +634,48 @@ async function runStatementCommand(name, flags, ctx) {
   if (!IMPORT.isValidPeriod(period) || period < accountSet.start_period) throw statementError('period_invalid', '请选择本账套启用后的有效月份。');
   const path = flagText(flags, 'statement', {required:true});
   const source = readStatementBytes(path);
-  const readAmounts = name === 'import'
-    ? issues => reviewOcrAmounts(issues, {...scope, period, fileName:basename(path)}) : undefined;
-  const extracted = await extractBankStatement(source, {
-    period, sheet:flagText(flags, 'sheet') ?? undefined,
-    headerRow:flagInt(flags, 'header-row', {min:1, max:1048576}) ?? undefined,
-    mapping:flags.mapping === undefined ? undefined : readMapping(flags),
-  }, readAmounts);
-  const {errors, ...payload} = extracted;
-  const batchId = flagText(flags, 'batch') ?? 'file-' + createHash('sha256').update(source.sha256)
-    .update(JSON.stringify(payload.statement.locations)).digest('hex').slice(0,32);
-  const options = {...scope, sourceId, period, batchId, ...payload};
-  let review;
-  if (payload.statement.locations.length) {
-    review = previewStatementBook(ctx.db, options);
-  } else {
-    review = {ok:false, rows:[], errors:[], scope:{...scope, accountSetName:accountSet.name, currency:account.currency}};
+  const display = value => redactStatementDisplay(value, account.bank_account_no);
+  const displayScope = display({...scope, accountSetName:accountSet.name, currency:account.currency});
+  const target = {...displayScope, sourceId:display(sourceId), period, fileName:display(basename(path))};
+  try {
+    const readAmounts = name === 'import' ? issues => reviewOcrAmounts(display(issues), target) : undefined;
+    const {errors, ...payload} = await extractBankStatement(source, {
+      period, sheet:flagText(flags, 'sheet') ?? undefined,
+      headerRow:flagInt(flags, 'header-row', {min:1, max:1048576}) ?? undefined,
+      mapping:flags.mapping === undefined ? undefined : readMapping(flags),
+    }, readAmounts);
+    const batchId = flagText(flags, 'batch') ?? 'file-' + createHash('sha256').update(source.sha256)
+      .update(JSON.stringify(payload.statement.locations)).digest('hex').slice(0,32);
+    const options = {...scope, sourceId, period, batchId, ...payload};
+    function preview() {
+      const view = payload.statement.locations.length ? previewStatementBook(ctx.db, options) :
+        {ok:false, rows:[], errors:[], scope:displayScope, confirmDigest:null};
+      const issues = [...display(errors), ...view.errors];
+      const badUnit = issues.some(issue => issue.field === 'currency' ||
+        ['statement_currency_or_unit_unsupported', 'statement_excel_amount_format'].includes(issue.code));
+      return {...view, period, batchId:view.batchId ?? display(batchId), sourceId:view.sourceId ?? target.sourceId,
+        fileName:target.fileName, statementSha256:source.sha256,
+        yuanUnitVerified:!badUnit && Boolean(payload.statement.unitLocation || (view.ok && options.operatorChecks?.yuanUnit === 'CNY')),
+        ...(issues.length && {ok:false, confirmDigest:null, requiredChecks:[], errors:issues})};
+    }
+    let review = preview();
+    if (name === 'import-preview') return review;
+    for (const field of review.requiredChecks ?? []) {
+      if (review.errors.length || !review.requiredChecks?.includes(field)) break;
+      // 每补一项先回到原账库核对，账号不符时立即结束，也不会再要求操作者重输账号。
+      const check = await reviewStatementField(field, options.operatorChecks ? undefined : review);
+      options.operatorChecks = {...options.operatorChecks, ...check};
+      review = preview();
+    }
+    if (!review.ok) throw statementError('statement_review_required', '原件含待核项目，请核对以下位置并重新预检。', review.errors);
+    await confirmStatementAtTerminal(review);
+    if (readStatementBytes(path).sha256 !== source.sha256) throw statementError('statement_file_changed', '确认时原件已改变，请重新预检。');
+    return display(await withCliWrite(ctx, flags, () => importStatementBook(ctx.db, {...options, confirmDigest:review.confirmDigest})));
+  } catch (error) {
+    if (typeof error.message === 'string') error.message = display(error.message);
+    if (error.details !== undefined) error.details = display(error.details);
+    throw error;
   }
-  review = {...review, period, batchId, sourceId, fileName:basename(path), statementSha256:source.sha256};
-  if (errors.length) review = {...review, ok:false, confirmDigest:null, errors:[...errors, ...review.errors]};
-  if (name === 'import-preview') return review;
-  if (!review.ok) throw statementError('statement_review_required', '原件含待核项目，请核对以下位置并重新预检。', review.errors);
-  await confirmStatementAtTerminal(review);
-  if (readStatementBytes(path).sha256 !== source.sha256) throw statementError('statement_file_changed', '确认时原件已改变，请重新预检。');
-  return withCliWrite(ctx, flags, () => importStatementBook(ctx.db, {...options, confirmDigest:review.confirmDigest}));
 }
 
 async function runCommand(name, flags) {

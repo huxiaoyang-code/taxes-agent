@@ -241,3 +241,83 @@ test('BIFF8 打印记录保留准确位置、分版及动态字段，不将公�
   assert.equal(normal.statement.accountNumbers, undefined);
   assert.match(normal.csvText, /"5\.89".*"CNY"/u);
 });
+
+async function xlsxWithFormulaCover(coverValue) {
+  const workbook = new ExcelJS.Workbook();
+  const cover = workbook.addWorksheet('结单首页');
+  cover.addRow(['户名：合成企业']);
+  cover.getCell('A2').value = coverValue;
+  for (const [name, amount] of [['明细', 1.25], ['公式金额', { formula: '1+0.25', result: 1.25 }]]) {
+    const tab = workbook.addWorksheet(name);
+    tab.addRow(['日期', '收入', '支出', '流水号']);
+    tab.addRow(['2026-01-30', amount, null, 'SYN-COVER']);
+  }
+  return Buffer.from(await workbook.xlsx.writeBuffer());
+}
+
+async function verifyFormulaFiles(extension, unsafeBytes, controlBytes) {
+  const coverIssue = { code: 'statement_excel_formula', location: { sheet: '结单首页', row: 2, column: 1 } };
+  const amountIssue = { code: 'statement_excel_formula', location: { sheet: '公式金额', row: 2, column: 2 } };
+  const { tables, issues } = await readBankExcelTables(unsafeBytes, extension);
+  assert.deepEqual(issues, [coverIssue, amountIssue]);
+  assert.equal(tables[0].rows[1].cells[0], '');
+  assert.equal(tables[2].rows[1].cells[1], '');
+  const selected = (bytes, sheet) => extractBankStatement({ bytes, extension }, { period: '2026-01', sheet });
+  const cover = await selected(unsafeBytes, '明细');
+  assert.deepEqual(cover.errors, [coverIssue]);
+  assert.deepEqual(cover.statement.locations, []);
+  const plain = await selected(controlBytes, '明细');
+  assert.deepEqual(plain.errors, []);
+  assert.deepEqual(plain.statement.locations, [{ sheet: '明细', row: 2 }]);
+  assert.match(plain.csvText, /"1\.25".*"CNY"/u);
+  const formulaAmount = await selected(controlBytes, '公式金额');
+  assert.ok(formulaAmount.errors.some(issue => issue.code === amountIssue.code &&
+    issue.location.sheet === '公式金额' && issue.location.row === 2 && issue.location.column === 2));
+  assert.deepEqual(formulaAmount.statement.locations, []);
+}
+
+test('显式选明细仍核对 XLSX 封面公式；万元、缺缓存及伪造的人民币缓存均待核', async () => {
+  const formula = '"金额单位：万元"';
+  const control = await xlsxWithFormulaCover('金额单位：人民币元');
+  for (const result of ['金额单位：万元', '金额单位：人民币元', undefined]) {
+    const bytes = await xlsxWithFormulaCover({ formula, result });
+    await verifyFormulaFiles('.xlsx', bytes, control);
+  }
+});
+
+test('BIFF8 封面文本公式和交易金额公式即使带真实缓存仍能定位；字面人民币照常通过', async t => {
+  // 两个真实 BIFF8 工作簿只改变首页 A2。负例留有 FORMULA+STRING 文本缓存，金额公式留有数值缓存 1.25。
+  const fixture = name => readFileSync(new URL('./helpers/bank-statement-excel-formula-' + name + '.xls', import.meta.url));
+  try {
+    await verifyFormulaFiles('.xls', fixture('cover'), fixture('control'));
+  } catch (error) {
+    if (error.code !== 'statement_xls_reader_unavailable') throw error;
+    return t.skip('本机没有安装 .xls 可选依赖 xlrd');
+  }
+});
+
+test('XLSX 数组与模拟运算表的从属格只有数值缓存也不能作为交易金额', async () => {
+  const workbook = new ExcelJS.Workbook();
+  const tab = workbook.addWorksheet('流水');
+  tab.addRow(['日期', '收入', '支出', '流水号']);
+  for (const [i, amount] of [1.25, 2.5, 3].entries()) tab.addRow(['2026-01-30', amount, null, 'SYN-' + i]);
+  tab.fillFormula('B2:B3', '{1.25;2.50}', [1.25, 2.5], 'array');
+  const parts = unzipSync(await workbook.xlsx.writeBuffer());
+  const file = 'xl/worksheets/sheet1.xml';
+  const xml = strFromU8(parts[file]);
+  assert.match(xml, /<c r="B3"><v>2\.5<\/v><\/c>/u);
+  for (const type of ['array', 'dataTable']) {
+    if (type === 'dataTable') {
+      const table = xml.replace(/<f t="array" ref="B2:B3">[^<]*<\/f>/u, '<f t="dataTable" ref="B2:B3" r1="D7"/>');
+      assert.notEqual(table, xml);
+      parts[file] = strToU8(table);
+    }
+    const bytes = Buffer.from(zipSync(parts));
+    const { tables, issues } = await readBankExcelTables(bytes, '.xlsx');
+    assert.deepEqual(issues, [2, 3].map(row => ({ code: 'statement_excel_formula', location: { sheet: '流水', row, column: 2 } })));
+    assert.deepEqual(tables[0].rows.slice(1).map(row => row.cells[1]), ['', '', '3']);
+    const preview = await extractBankStatement({ bytes, extension: '.xlsx' }, { period: '2026-01' });
+    assert.deepEqual(preview.statement.locations, [{ sheet: '流水', row: 4 }]);
+    assert.doesNotMatch(preview.csvText, /"1\.25"|"2\.50"/u);
+  }
+});

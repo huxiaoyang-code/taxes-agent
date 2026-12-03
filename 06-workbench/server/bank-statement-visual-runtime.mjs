@@ -360,6 +360,182 @@ def read_image(image, page_no, hints, previous, size, unit):
     return table, issues, layout
 
 
+
+# 页边图里印着的声明和文字表格中的声明具有相同效力。这里核对是否完整读出标签与值，
+# 币种、计量单位是否支持以及本方账号是否匹配均交给同一业务校验。
+MARGIN_LABEL = re.compile(
+    r"(?:本方|本户|己方|本单位)?(?:开户)?(?:银行|结算)?(?:账号|帐号|账户号(?:码)?)|"
+    r"银行卡号|(?:bank\s+)?account\s*(?:number|no\.?|#)|"
+    r"金额单位|货币单位|计量单位|单位|(?:交易)?(?:币种|币别|货币)(?:代码)?|"
+    r"currency(?:\s+code)?|ccy|(?:amount\s+)?units?", re.I)
+
+
+def declaration_values(cells, compare=False):
+    line = unicodedata.normalize("NFKC", " ".join(cells)).strip()
+    line = re.sub(r"(?<=[\u3400-\u9fff])\s+(?=[\u3400-\u9fff])", "", line)
+    if compare:
+        # 词框偶尔把 Account 切成 Accou 与 nt。仅在比对标签时忽略这些断词，原字和业务值均不改写。
+        line = re.sub(r"\ba\s*c\s*c\s*o\s*u\s*n\s*t(?=\s*(?:no|number|#))", "Account", line, flags=re.I)
+    labels = list(MARGIN_LABEL.finditer(line))
+    if not labels or line[:labels[0].start()].strip():
+        return None
+    values = []
+    for i, label in enumerate(labels):
+        stop = labels[i+1].start() if i+1 < len(labels) else len(line)
+        value = line[label.end():stop].strip(" \t;；|、/").lstrip(" :=.·" if compare else " :=")
+        if not value:
+            return None
+        if re.search(r"账号|帐号|账户号|卡号|account", label.group(), re.I):
+            if not re.fullmatch(r"\d(?:[\d -]*\d)?", value):
+                return None
+        elif not re.fullmatch(r"[A-Za-z\u3400-\u9fff¥￥$€£][A-Za-z\u3400-\u9fff¥￥$€£ '\-]{0,35}", value):
+            return None
+        values.append((normalized(label.group()).rstrip("."), value))
+    return values
+
+
+def plain_stripe(image):
+    # 只认纯色或至多两道颜色分界的装饰线。多条竖纹可能是条码，仍需核实。
+    from PIL import Image, ImageChops
+    for line in [image.crop((0, 0, 1, image.height)), image.crop((0, 0, image.width, 1))]:
+        colors = list(line.getdata())
+        if sum(a != b for a, b in zip(colors, colors[1:])) <= 2 and not ImageChops.difference(
+                image, line.resize(image.size, Image.Resampling.NEAREST)).getbbox():
+            return True
+    return False
+
+
+def margin_content(image):
+    from PIL import Image, ImageDraw, ImageFilter, ImageChops
+    if plain_stripe(image):
+        return [], []
+    def read_lines(picture):
+        words, angle = ocr_words(picture)
+        if len(words) > MAX_WORDS:
+            raise ReadError("bank_statement_document_too_complex")
+        scale_words(words, image.width/picture.width, image.height/picture.height)
+        result = [([ocr_cell(cell_text(g)) for g in cell_groups(line)], bounds(line))
+                  for line in visual_lines(words)]
+        return result, words, angle
+
+    all_pixels = [0, 0, *image.size]
+    try:
+        rows, words, angle = read_lines(image)
+        other, _, angle2 = read_lines(image.filter(ImageFilter.SHARPEN))
+        comparison = [[declaration_values(cells, True) for cells, _ in variant] for variant in (rows, other)]
+        if rows and (any(not declaration_values(cells) for cells, _ in rows) or comparison[0] != comparison[1]):
+            # 调整抽样后须仍读出完全相同的每个业务值，只采纳真实识别且标签完整的版本。
+            scaled = image.resize((max(1, round(image.width*.9)), max(1, round(image.height*.9))), Image.Resampling.LANCZOS)
+            third, word3, angle3 = read_lines(scaled)
+            comparison.append([declaration_values(cells, True) for cells, _ in third])
+            if all(comparison[0] == c for c in comparison) and all(declaration_values(cells) for cells, _ in third):
+                rows, words, angle = third, word3, max(abs(angle), abs(angle3))
+    except (ReadError, subprocess.TimeoutExpired):
+        return [], [("bank_statement_image_metadata_unread", all_pixels)]
+    if not rows or abs(angle) > 3 or abs(angle2) > 3:
+        return rows, [("bank_statement_image_metadata_unread", all_pixels)]
+    problems = []
+    if not all(comparison[0] == c for c in comparison):
+        problems.append(("bank_statement_image_metadata_uncertain", all_pixels))
+    for cells, box in rows:
+        if not declaration_values(cells):
+            problems.append(("bank_statement_image_metadata_unclear", box))
+    if any(w.get("confidence", 100) < 45 for w in words):
+        problems.append(("bank_statement_image_metadata_uncertain", all_pixels))
+
+    # 已识别一行不能掩盖另一行未读到的淡色印字。保留所有未被词框解释的色差位置。
+    remaining = image.copy()
+    background = image.getpixel((0, 0))
+    draw = ImageDraw.Draw(remaining)
+    for w in words:
+        h = w["bottom"] - w["top"]
+        padx, pady = max(1, .10*h), max(1, .36*h)
+        draw.rectangle((w["x0"]-padx, w["top"]-pady, w["x1"]+padx, w["bottom"]+pady), fill=background)
+    if not plain_stripe(remaining):
+        diff = ImageChops.difference(remaining, Image.new(image.mode, image.size, background))
+        box = diff.getbbox()
+        if box:
+            problems.append(("bank_statement_image_metadata_unread", list(box)))
+    return rows, problems
+
+
+def transaction_band(table, page_no):
+    here = [r for r in table["rows"] if r["location"]["page"] == page_no]
+    dated = [r for r in here if any(re.match(r"^\d{4}(?:[-/.年]\d|\d{4})", str(c)) for c in r["cells"])]
+    if not dated:
+        return None
+    header = [r for r in here if any(normalized(c) in DATE_HEADERS for c in r["cells"])]
+    boxes = [r["location"]["bbox"] for r in header + dated]
+    return min(b[1] for b in boxes), max(b[3] for b in boxes), min(b[0] for b in boxes), max(b[2] for b in boxes)
+
+
+def margin_evidence(page_view, page_no, band, images, native_words, cache):
+    import hashlib
+    view = page_view.original.convert("RGB")
+    x0, y0, x1, y1 = page_view.bbox
+    sx, sy = view.width / (x1-x0), view.height / (y1-y0)
+    metadata, issues = [], []
+    left_pics = [p for p in images if p["x1"] <= band[2]]
+    right_pics = [p for p in images if p["x0"] >= band[3]]
+    middle = [p for p in images if p["x1"] > band[2] and p["x0"] < band[3]]
+    regions = [(x0,y0,x1,band[0],middle), (x0,band[1],x1,y1,middle),
+               (x0,y0,band[2],y1,left_pics), (band[3],y0,x1,y1,right_pics)]
+    for start, lo, end, hi, pictures in regions:
+        rects = []
+        for pic in pictures:
+            rect = (max(start, pic["x0"]), max(lo, pic["top"]), min(end, pic["x1"]), min(hi, pic["bottom"]))
+            if rect[2] <= rect[0] or rect[3] <= rect[1]:
+                continue
+            rects.append(rect)
+            native = pic.get("srcsize")
+            if native and (native[0] > pic["width"]*sx+1 or native[1] > pic["height"]*sy+1):
+                # 页面尺寸上限迫使缩采样时，即使渲染后成为纯色，原来的细字也不能算装饰。
+                issues.append({"code": "bank_statement_image_metadata_unread", "location": at(page_no, 1, rect, "pt", True)})
+        if not rects:
+            continue
+        # 同一栏的标签和值可能分印在相邻图片或文字层。按可见的整行合读。
+        top, bottom = min(r[1] for r in rects), max(r[3] for r in rects)
+        rects += [bounds([w]) for w in native_words if w["bottom"] > top and w["top"] < bottom
+                  and w["top"] >= lo and w["bottom"] <= hi and w["x0"] >= start and w["x1"] <= end]
+        left = max(0, math.floor((min(r[0] for r in rects)-x0)*sx))
+        up = max(0, math.floor((min(r[1] for r in rects)-y0)*sy))
+        right = min(view.width, math.ceil((max(r[2] for r in rects)-x0)*sx))
+        down = min(view.height, math.ceil((max(r[3] for r in rects)-y0)*sy))
+        if right <= left or down <= up:
+            continue
+        picture = view.crop((left, up, right, down))
+        key = (picture.size, hashlib.sha256(picture.tobytes()).digest())
+        if key not in cache:
+            cache[key] = margin_content(picture)
+        rows, problems = cache[key]
+
+        def location(box):
+            return at(page_no, 1, [x0+(left+box[0])/sx, y0+(up+box[1])/sy,
+                                   x0+(left+box[2])/sx, y0+(up+box[3])/sy], "pt", True)
+        metadata.extend({"cells": cells, "location": location(box)} for cells, box in rows)
+        issues.extend({"code": code, "location": location(box)} for code, box in problems)
+    return metadata, issues
+
+
+def number_metadata(table, issues):
+    # 各页独立编号，重复的 XObject 只复用像素识别结果，绝不复用页码或原件坐标。
+    page = table["page"]
+    native = [r for r in table["rows"] if r["location"]["page"] == page]
+    meta = table["metadata"]
+    ordered = sorted(native + meta, key=lambda r: r["location"]["bbox"][1])
+    positions = []
+    for row in ordered:
+        loc = row["location"]
+        box = loc["bbox"]
+        if not positions or box[1] >= positions[-1][1]:
+            positions.append((box[1], box[3]))
+        loc["line"] = len(positions)
+    for item in issues:
+        loc = item["location"]
+        if loc["page"] == page and positions:
+            loc["line"] = min(range(len(positions)), key=lambda i: abs(positions[i][0] - loc["bbox"][1])) + 1
+
+
 def read(raw, extension, hints):
     from PIL import Image, ImageOps
     tables, issues = [], []
@@ -382,6 +558,7 @@ def read(raw, extension, hints):
         if not 1 <= len(pdf.pages) <= MAX_PAGES:
             raise ReadError("bank_statement_document_too_complex")
         previous = None
+        margin_cache = {}
         for page in pdf.pages:
             size = (page.width, page.height)
             if not all(math.isfinite(n) and 0 < n < 6000 for n in size) or len(page.chars) > 400000:
@@ -391,14 +568,45 @@ def read(raw, extension, hints):
                 raise ReadError("bank_statement_document_too_complex")
             rules = [(edge["x0"], edge["top"], edge["bottom"]) for edge in page.edges if edge["orientation"] == "v"]
             table, found, layout = table_page(words, page.page_number, "pt", False, hints, rules, previous, size)
-            # 页眉有文字、流水是扫描图的混合页也要读实际页面。表头上方的小图标无需 OCR。
-            if not layout or any(pic["bottom"] > layout["location"]["bbox"][1] for pic in page.images):
-                # 有扫描图时优先使用原扫描分辨率，避免无意义的再采样使小数点失真。
-                embedded = [p["srcsize"][0] / p["width"] for p in page.images
-                            if p["width"] >= .7 * size[0] and p["height"] >= .5 * size[1] and p.get("srcsize")]
-                zoom = min(max(embedded, default=3), 3200 / max(size))
-                raster = page.to_image(resolution=72 * zoom, antialias=True, force_mediabox=True).original
-                table, found, layout = read_image(raster, page.page_number, hints, previous, size, "pt")
+            band = transaction_band(table, page.page_number) if layout else None
+            if page.images or not layout:
+                # 扫描表体与数字文字表分开处理。页边图用其实际像素裁读，页眉的外币或错号也能阻断导入。
+                embedded = [max(p["srcsize"][0]/p["width"], p["srcsize"][1]/p["height"]) for p in page.images
+                            if min(p["width"],p["height"]) > 0 and p.get("srcsize")]
+                zoom = min(max(1, max(embedded, default=3)), 3200 / max(size))
+                page_view = page.to_image(resolution=72 * zoom, antialias=True, force_mediabox=True)
+                body_images = [pic for pic in page.images if band and pic["bottom"] > band[0] and pic["top"] < band[1]
+                               and pic["x1"] > band[2] and pic["x0"] < band[3]]
+                if not band or body_images:
+                    original = table
+                    table, found, layout = read_image(page_view.original, page.page_number, hints, previous, size, "pt")
+                    if band:
+                        # 表内的局部图片不能让图片外的可靠文字行随 OCR 改写。图文互相覆盖又不一致时待核。
+                        for row in original["rows"]:
+                            loc = row["location"]
+                            if loc["page"] != page.page_number or not any(re.match(r"^\d{4}(?:[-/.年]\d|\d{4})", c) for c in row["cells"]):
+                                continue
+                            left, top, right, bottom = loc["bbox"]
+                            hits = [i for i, other in enumerate(table["rows"]) if other["location"]["page"] == loc["page"]
+                                    and top < (other["location"]["bbox"][1]+other["location"]["bbox"][3])/2 < bottom]
+                            covered = any(pic["top"] < bottom and pic["bottom"] > top
+                                          and pic["x0"] < right and pic["x1"] > left for pic in body_images)
+                            if covered and (len(hits) != 1 or table["rows"][hits[0]]["cells"] != row["cells"]):
+                                found.append({"code": "bank_statement_pdf_layers_disagree", "location": loc})
+                            if len(hits) == 1:
+                                table["rows"][hits[0]] = row
+                            elif not hits:
+                                table["rows"].append(row)
+                            else:
+                                found.append({"code": "bank_statement_pdf_layers_disagree", "location": loc})
+                        table["rows"].sort(key=lambda r: (r["location"]["page"], r["location"]["bbox"][1]))
+                    band = transaction_band(table, page.page_number)
+                if band and page.images:
+                    metadata, problems = margin_evidence(page_view, page.page_number, band, page.images, words, margin_cache)
+                    if metadata or problems:
+                        table["metadata"] = metadata
+                        found.extend(problems)
+                        number_metadata(table, found)
             tables.append(table)
             issues.extend(found)
             previous = layout

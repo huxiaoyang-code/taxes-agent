@@ -6,6 +6,8 @@ import { extname, join } from 'node:path';
 import { after, test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { readBankVisualTables } from '../server/bank-statement-visual.mjs';
+import { projectStatementTables } from '../server/bank-statement-source.mjs';
+import { statementAccountDigest } from '../server/bank-statement-account.mjs';
 
 const root = mkdtempSync(join(tmpdir(), 'bank-statement-visual-'));
 after(() => rmSync(root, { recursive: true, force: true }));
@@ -89,4 +91,102 @@ test('错误后缀、损坏的文档不产生流水', () => {
     { code: 'bank_statement_document_invalid' });
   assert.throws(() => readBankVisualTables(Buffer.from('synthetic'), '.jpg'),
     { code: 'bank_statement_document_invalid' });
+});
+
+function nativeAmounts(table, reference) {
+  assert.deepEqual(table.rows.filter(r => r.cells.includes(reference)).map(r => [r.cells, r.location.ocr]),
+    [[['2026-01-30','41.95','',reference], false]]);
+}
+
+test('页眉原图声明经同一业务投影拒绝美元，保留原生数字行', () => {
+  const result = read('margin-usd.pdf');
+  const table = result.tables[0];
+  nativeAmounts(table, 'P1');
+  assert.deepEqual(result.issues, []);
+  const [row] = table.metadata;
+  assert.deepEqual(row.cells, ['Currency: USD','Account No: 999988887777']);
+  assert.equal(row.location.page, 1);
+  assert.equal(row.location.line, 1);
+  assert.equal(row.location.ocr, true);
+  assert.equal(row.location.unit, 'pt');
+  assert.ok(row.location.bbox[1] >= 18 && row.location.bbox[3] <= 68);
+  const check = projectStatementTables(result,{period:'2026-01'});
+  assert.ok(check.errors.some(e => e.code === 'statement_currency_or_unit_unsupported'));
+  assert.equal(check.locations.length, 0);
+  assert.equal(check.accountNumbers[0].digest, statementAccountDigest('999988887777'));
+});
+
+test('清晰人民币和本方账号通过，页尾的异号保留至账库核对', () => {
+  for(const [file, expectedNo, end] of [
+    ['margin-cny.pdf','001145671234',false], ['margin-account.pdf','999988887777',true],
+  ]) {
+    const result = read(file);
+    assert.deepEqual(result.issues, []);
+    const table = result.tables[0];
+    nativeAmounts(table,'P1');
+    const check = projectStatementTables(result,{period:'2026-01'});
+    assert.deepEqual(check.errors, []);
+    assert.equal(check.accountNumbers[0].digest, statementAccountDigest(expectedNo));
+    const loc=check.accountNumbers[0].location;
+    assert.equal(loc.ocr,true);
+    assert.equal(loc.line,end ? 3 : 1);
+    assert.equal(loc.bbox[1] > 168,end);
+  }
+});
+
+test('原图里的计量单位按本页声明核对', () => {
+  for(const [file, supported] of [['margin-yuan.pdf',true], ['margin-fen.pdf',false]]) {
+    const result=read(file);
+    nativeAmounts(result.tables[0],'P1');
+    const projected=projectStatementTables(result,{period:'2026-01'});
+    if(supported) {
+      assert.deepEqual(result.issues, []);
+      assert.deepEqual(projected.errors, []);
+      assert.equal(projected.locations.length,1);
+    } else {
+      assert.ok(projected.errors.some(e=>e.code==='statement_currency_or_unit_unsupported' ||
+        e.code.startsWith('bank_statement_image_metadata_')));
+      assert.ok(projected.errors.every(e=>e.location?.ocr));
+    }
+  }
+});
+
+test('未能完整辨读的图有页边坐标，纯色装饰不阻塞文字表', () => {
+  for (const name of ['margin-unread.pdf','margin-fine-print.pdf']) {
+    const bad = read(name);
+    nativeAmounts(bad.tables[0],'P1');
+    assert.ok(bad.issues.some(e=>e.code.startsWith('bank_statement_image_metadata_') &&
+      e.location.page===1 && e.location.ocr===true && e.location.bbox[3]<=68));
+  }
+  const solid = read('margin-decoration.pdf');
+  nativeAmounts(solid.tables[0], 'P1');
+  assert.deepEqual(solid.issues, []);
+  assert.equal(solid.tables[0].metadata?.length??0,0);
+});
+
+test('右侧页边图与交易行同高时仍逐字核对，保留原生表体', () => {
+  const result = read('margin-side.pdf');
+  nativeAmounts(result.tables[0], 'P1');
+  assert.deepEqual(result.issues, []);
+  const [row] = result.tables[0].metadata;
+  assert.deepEqual(row.cells, ['Currency: USD', 'Account No: 999988887777']);
+  assert.ok(row.location.bbox[0] >= 650);
+  assert.ok(projectStatementTables(result, {period:'2026-01'}).errors.some(
+    issue => issue.code === 'statement_currency_or_unit_unsupported' && issue.location.ocr));
+});
+
+test('同一张 XObject 印在不同页或换到页尾，声明保留每次出现的位置', () => {
+  const result=read('margin-repeated.pdf');
+  assert.deepEqual(result.issues,[]);
+  assert.equal(result.tables.length,3);
+  result.tables.forEach((table,i)=>{
+    nativeAmounts(table,'P'+(i+1));
+    const [meta]=table.metadata;
+    assert.equal(meta.location.page,i+1);
+    assert.equal(meta.location.line,i===0?1:3);
+    assert.equal(meta.location.ocr,true);
+    assert.match(meta.cells.join(' '),i===2?/USD.*999988887777/:/CNY.*001145671234/);
+  });
+  assert.ok(projectStatementTables(result,{period:'2026-01'}).errors.some(e=>
+    e.code==='statement_currency_or_unit_unsupported'&&e.location.page===3));
 });

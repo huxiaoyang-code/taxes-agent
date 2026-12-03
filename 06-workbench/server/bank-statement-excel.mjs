@@ -21,17 +21,19 @@ const unitlessBuiltinFormats = new Set([0, 1, 2, 3, 4, 11, 12, 13, 37, 38, 39, 4
 const formatControls = /^(?:black|blue|cyan|green|magenta|red|white|yellow|color\s*[1-9]\d?|[黑蓝藍青绿綠紫红紅白黄黃]色?|颜(?:色)?\s*\d+|顏色\s*\d+|(?:dbnum|natnum)\d+|(?:<=|>=|<>|<|>|=)[+-]?\d+(?:\.\d+)?(?:e[+-]?\d+)?)$/iu;
 const yuanSymbol = /^(?:(?:CNY|RMB|CN)\s*¥|CNY|RMB|人民币(?:元|圆)?|人民幣(?:元|圓)?|[元圆圓¥])$/iu;
 
-function nonMoneyFormat(format) {
-  if (typeof format === 'number') return !unitlessBuiltinFormats.has(format);
+function moneyFormatUnit(format) {
+  if (typeof format === 'number') return unitlessBuiltinFormats.has(format) ? undefined : 'unsupported';
   const parts = [''];
-  let literals = '', japaneseLocale = false;
+  const labels = [''];
+  const mainlandYuanLocale = new Set();
+  let japaneseLocale = false;
   // 引号和反斜杠显示原文；下划线只留字宽；星号重复下一字符。第 4 段仅用于文本。
   const tokens = String(format ?? '').normalize('NFKC').match(/"[^"]*"|\\.|_.|\*.|\[[^\]]*\]|;|[^"\\_*[\];]+|./gsu) ?? [];
   for (const token of tokens) {
     if (token === ';') {
       if (parts.length === 3) break;
       parts.push('');
-      literals += ' ';
+      labels.push('');
       continue;
     }
     const section = parts.length - 1;
@@ -40,26 +42,32 @@ function nonMoneyFormat(format) {
       const control = token.slice(1, -1);
       if (formatControls.test(control)) continue;
       const currency = /^\$([^-]*)(?:-([a-z\d]+(?:-[a-z\d]+)*))?$/iu.exec(control);
-      if (!currency || (!currency[1] && !currency[2])) return true;
-      if (currency[1] && !yuanSymbol.test(currency[1].trim())) return true;
+      if (!currency || (!currency[1] && !currency[2])) return 'unsupported';
+      if (currency[1] && !yuanSymbol.test(currency[1].trim())) return 'unsupported';
       japaneseLocale ||= /^(?:0*411|ja(?:-|$))/iu.test(currency[2] ?? '');
-      literals += currency[1];
+      if (/^(?:0*804|zh-(?:Hans-)?CN)$/iu.test(currency[2] ?? '')) mainlandYuanLocale.add(section);
+      labels[section] += currency[1];
     } else if (token.startsWith('"') || token.startsWith('\\') || token.startsWith('*')) {
-      literals += token.startsWith('"') ? token.slice(1, -1) : token.slice(1);
+      labels[section] += token.startsWith('"') ? token.slice(1, -1) : token.slice(1);
     } else {
       const pattern = token.replace(/General|G\/通用格式|常[规規]/giu, '0');
       parts[section] += pattern;
-      literals += pattern.replace(/[Ee](?=[+-][0#?])|[0#?@.,/()+\s-]+/gu, ' ');
+      labels[section] += pattern.replace(/[Ee](?=[+-][0#?])|[0#?@.,/()+\s-]+/gu, ' ');
       continue;
     }
     parts[section] += ' ';
   }
-  if (japaneseLocale && literals.includes('¥') && !/CNY|RMB|人民币|人民幣|CN¥/iu.test(literals)) return true;
+  const literals = labels.join(' ');
+  if (japaneseLocale && literals.includes('¥') && !/CNY|RMB|人民币|人民幣|CN¥/iu.test(literals)) return 'unsupported';
   const otherUnits = literals.replace(/CNY|RMB|CN¥|人民币|人民幣|[元圆圓]整?|[¥零]/giu, '');
-  if (!/^[\s().,+/:\-−—–]*$/u.test(otherUnits)) return true;
+  if (!/^[\s().,+/:\-−—–]*$/u.test(otherUnits)) return 'unsupported';
   // 只有整数部分、夹在数字占位符之间的逗号用于分组。其余逗号可将金额缩放千倍。
-  return !parts.some(part => /[0#?@]/u.test(part)) ||
-    parts.some(part => /(?<![0#?]),|,(?![0#?])|\.[^;]*,/u.test(part));
+  if (!parts.some(part => /[0#?@]/u.test(part)) ||
+      parts.some(part => /(?<![0#?]),|,(?![0#?])|\.[^;]*,/u.test(part))) return 'unsupported';
+  // 仅以不含歧义的显示文字认定单位。空白地区格式或单个 ¥ 仍需核实。
+  const numericSections = parts.flatMap((part, i) => /[0#?]/u.test(part) ? [i] : []);
+  if (numericSections.length && numericSections.every(i => /CNY|RMB|人民币|人民幣|CN¥|[元圆圓]/iu.test(labels[i])
+      || mainlandYuanLocale.has(i) && labels[i].includes('¥'))) return 'CNY';
 }
 
 function excelDate(raw, date1904) {
@@ -100,7 +108,7 @@ function tableFor(sheet, issues) {
   for (const row of sheet.rows) {
     const location = { sheet: sheet.name, row: row.number };
     const cells = row.cells.map(value => value ?? '');
-    const nonMoneyColumns = [];
+    const nonMoneyColumns = [], yuanColumns = [];
     for (const [column, code] of row.invalidCells) {
       cells[column] = '';
       issues.push({ code, location: { ...location, column: column + 1 } });
@@ -111,10 +119,15 @@ function tableFor(sheet, issues) {
         const date = excelDate(cells[column], sheet.date1904);
         if (!date) issues.push({ code: 'statement_excel_date_invalid', location: { ...location, column: column + 1 } });
         cells[column] = date ?? '';
-      } else if (nonMoneyFormat(format)) nonMoneyColumns.push(column);
+      } else {
+        const unit = moneyFormatUnit(format);
+        if (unit === 'unsupported') nonMoneyColumns.push(column);
+        if (unit === 'CNY') yuanColumns.push(column);
+      }
     }
     if (cells.some(value => value !== '') || row.invalidCells.length) {
-      rows.push({ cells, numericColumns: row.numericColumns, ...(nonMoneyColumns.length ? { nonMoneyColumns } : {}), location });
+      rows.push({ cells, numericColumns: row.numericColumns, ...(nonMoneyColumns.length ? { nonMoneyColumns } : {}),
+        ...(yuanColumns.length ? {yuanColumns} : {}), location });
     }
   }
   const metadata = [];
