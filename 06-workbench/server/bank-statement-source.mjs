@@ -6,7 +6,8 @@ import { BANK_CSV_LIMITS, formatCents, normalizeBankRow, normalizeMapping, parse
 import { readBankExcelTables } from './bank-statement-excel.mjs';
 import { readBankVisualTables } from './bank-statement-visual.mjs';
 import { scopeStatementAccountFields, statementAccountDeclarations, statementAccountDigest, statementAccountRole } from './bank-statement-account.mjs';
-import { statementDeclarationText as unitText, statementScaleNote, statementUnitCells } from './bank-statement-units.mjs';
+import { isStatementUnitLabel, statementDeclarationText as unitText, statementScaleNote, statementTitleUnit,
+  statementUnitCells, statementUnitContextText } from './bank-statement-units.mjs';
 
 const excelTypes = new Set(['.xlsx', '.xls']);
 const visualTypes = new Set(['.pdf', '.png', '.jpg', '.jpeg']);
@@ -61,6 +62,7 @@ const labels = {
 };
 const standardHeading = value => String(value ?? '').normalize('NFKC').trim().toLowerCase().replace(/\s+/gu, '').replace(/[(](?:人民币元|人民币|元|cny)[)]$/u, '');
 const knownHeadings = new Map(Object.entries(labels).flatMap(([key, values]) => values.map(value => [standardHeading(value), key])));
+const monetaryFields = ['debit','credit','amount','signed','balance'];
 const directions = { inflow: ['收','收入','收款','入','入账','转入','存入','inflow','in','deposit'], outflow: ['付','支出','付款','出','出账','转出','支取','outflow','out','withdrawal'] };
 
 function layoutFor(cells, manual) {
@@ -123,12 +125,15 @@ const yuanUnit = /^(?:[元圆圓]|(?:人民[币幣]|CNY|RMB)(?:[元圆圓])?|(?:
 const foreignOrScaled = /^(?:(?:人民币|CNY|RMB)?[十百千万亿]+元|外币|美元|美金|欧元|港[元币]|日[元圆]|英镑|[$€£₩₹])$/iu;
 const foreignCurrencyCodes = new Set(Intl.supportedValuesOf('currency').filter(code => code !== 'CNY'));
 function isUnitHeading(value) {
+  if (isStatementUnitLabel(value)) return true;
   const parts = value.split(/[()[\]]/u).map(v => v.trim()).filter(Boolean);
   return parts.length > 0 && parts.every(part => {
     if (unitHeading.test(part) || knownHeadings.get(standardHeading(part)) === 'currency') return true;
     if (!statementUnitCells([part])[0]) return false;
     const refersToMoney = /金额|数额|数值|数据|报表|估值|标价|列示|清算|入账|余额|发生额|借方|贷方|收支|币别|货币|币种|\b(?:monetary|amount|banking|reporting|settlement|balance|figures?|values?)\b/iu.test(part);
-    return refersToMoney && /(?:单位|币种(?:代码)?|币别|货币(?:代码)?|\b(?:units?|currency(?:\s+code)?))$/iu.test(part);
+    // “本表收支均以分为单位”是带值的声明。句末有没有句号都不能把它当作等待下一格的列名。
+    return refersToMoney && /(?:单位|币种(?:代码)?|币别|货币(?:代码)?|\b(?:units?|currency(?:\s+code)?))$/iu.test(part)
+      && !statementScaleNote(part);
   });
 }
 const currencyNameKey = value => unitText(value).toLowerCase().replace(/[\s.·’'\-]/gu, '');
@@ -184,12 +189,18 @@ function unresolvedTitleNote(value, amountHeading = false) {
 
 function joinUnitParts(value) {
   // 保留币种后注明的实际单位，例如「人民币（万元）」不能在左括号处截成「人民币」。
-  return value.replace(/(人民币|CNY|RMB|元)\s*\(\s*([^()]+?)\s*\)/giu, '$1$2')
+  return value.replace(/(人民币[元圆]?|(?:CNY|RMB)[元圆]?|[元圆])\s*\(\s*([^()]+?)\s*\)/giu,
+    (_, base, note) => yuanUnit.test(note.trim()) ? base : base + note)
     .replace(/(人民币|CNY|RMB)\s+((?:百万元|千万元|万元|千元|亿元|元|角|分))/giu, '$1$2');
 }
 
 // 页眉、封面、相邻字段和逐行账户列使用同一角色判定，不能把交易对手号认作本方银行账号。
 const fieldLabel = value => unitText(value).replace(/[:=]$/u,'').trim();
+// 对手的币种、金额和账号可与本方并排或分区印刷。保留原列号，只让整单和本方字段参与账务映射。
+function statementFields(row) {
+  return row.fieldRoles ? row.cells.map((cell,i) =>
+    row.fieldRoles[i] === 'other' || row.fieldRoles[i] === 'unclear' ? '' : cell) : row.cells;
+}
 function metadataHeading(value) {
   const label = fieldLabel(value);
   return Boolean(statementAccountRole(label)) || isUnitHeading(label) || knownHeadings.has(standardHeading(label)) ||
@@ -225,25 +236,40 @@ function headerAccounts(row, isTableHeader, accounts, errors) {
 }
 
 // 没有声明时保留空值，直到本机操作者补核。列映射的默认 CNY 只用于预览数值。
-function declaredUnit(cells, header = false) {
-  const values = statementUnitCells(cells).map(value => joinUnitParts(unitText(value)));
+function declaredUnit(row, header = false) {
+  const fields = statementFields(row);
+  const values = statementUnitCells(fields).map(value => joinUnitParts(statementUnitContextText(value)));
+  if (row.fieldRoles?.some((role,index) => {
+    if (role !== 'unclear') return false;
+    const cell = fieldLabel(row.cells[index]);
+    return isUnitHeading(cell) || Boolean(statementScaleNote(cell) || statementTitleUnit(cell)) ||
+      /(?:单位|币种|币别|货币|\b(?:unit|currency|ccy)\b)\s*[:=]/iu.test(cell);
+  })) return 'unsupported';
   let unit;
   // 单位可能印在标题括号里，也可能单列在页眉。表头的「币种」列名不能把旁边的「余额」误作币种。
   for (const [i, value] of values.entries()) {
-    const measurement = statementScaleNote(value);
-    if (measurement === 'unsupported') return measurement;
-    if (measurement === 'CNY') unit = 'CNY';
     if (isUnitHeading(value.replace(/[:=]$/u, '').trim())) {
-      const next = !header && values.slice(i+1).find(Boolean);
+      // 跨合并空格取最近实值。若最近实值属于另一方，不能越过去再借其他格作证。
+      let nextIndex = i+1;
+      while (nextIndex < row.cells.length && !unitText(row.cells[nextIndex])) nextIndex++;
+      const next = !header && values[nextIndex];
       if (next && !metadataHeading(next)) {
         if (!yuanUnit.test(next)) return 'unsupported';
         unit = 'CNY';
       }
       continue;
     }
+    // 银行账号字段可附同义外文翻译；只有结单标题才从标题括注判断计量。
+    const accountRole = statementAccountRole(value);
+    const accountField = accountRole === 'own' || accountRole === 'other';
+    const titleUnit = accountField ? undefined : statementTitleUnit(value);
+    const measurement = statementScaleNote(value);
+    if (titleUnit === 'unsupported' || measurement === 'unsupported') return 'unsupported';
+    if (titleUnit === 'CNY' || measurement === 'CNY') unit = 'CNY';
     // 标题中的独立标记（例如「交易明细（万元）」）与单列声明具有相同效力。
     const parts = value.split(/[\s()[\]{}:,;、|/·—–-]+/u);
-    if (parts.some(knownOtherUnit) || unresolvedTitleNote(value) || (!header && minorUnit.test(value))) return 'unsupported';
+    const unknownTitle = !accountField && unresolvedTitleNote(value);
+    if (parts.some(knownOtherUnit) || unknownTitle || (!header && minorUnit.test(value))) return 'unsupported';
     const title = statementTitle.exec(value);
     if (title) {
       const suffix = value.slice(title.index + title[0].length).replace(/^[\s:/·—–-]+/u, '').trim();
@@ -264,12 +290,11 @@ function declaredUnit(cells, header = false) {
 }
 
 function incompatibleAmountHeading(cells, indices) {
-  const moneyFields = ['debit','credit','amount','signed','balance'];
-  const mapped = new Set(moneyFields.map(field => indices?.get(field)));
+  const mapped = new Set(monetaryFields.map(field => indices?.get(field)));
   return cells.some((cell,index) => {
     const label = unitText(cell);
     const base = label.split(/[(\[]/u,1)[0];
-    if (!mapped.has(index) && !moneyFields.includes(knownHeadings.get(standardHeading(base)))) return false;
+    if (!mapped.has(index) && !monetaryFields.includes(knownHeadings.get(standardHeading(base)))) return false;
     return unresolvedTitleNote(label, true) || /[百千万亿]元|外币|美元|美金|欧元|港[元币]|日[元圆]|英镑|\b(?:USD|EUR|HKD|JPY|GBP)\b|[$€£]|[(/\[]\s*[分角]\s*[)\]]?$/iu.test(label);
   });
 }
@@ -321,7 +346,7 @@ function isFooter(cells) {
 export function projectStatementTables({ tables, issues = [] }, { period, mapping, sheet, headerRow } = {}, verified = new Map()) {
   const locations = [], lines = [csvLine(canonicalHeaders)];
   const accounts = new Map();
-  let documentUnit, firstRowUnit, missingRowUnit = false;
+  let documentUnit, measurementLocation, firstRowUnit, missingRowUnit = false;
   let manual;
   if (mapping !== undefined) {
     const checked = normalizeMapping(mapping);
@@ -329,15 +354,20 @@ export function projectStatementTables({ tables, issues = [] }, { period, mappin
     manual = checked.mapping;
   }
   const annotated = tables.map(original => {
-    const t = scopeStatementAccountFields(original);
+    const t = scopeStatementAccountFields(original, cells => Boolean(layoutFor(cells, manual)));
     const headers = new Map();
     t.rows.forEach((row, i) => {
       if (headerRow !== undefined && row.location.row !== headerRow) return;
-      const layout = layoutFor(row.cells, manual);
+      const fields = statementFields(row);
+      const layout = layoutFor(fields, manual);
       if (layout) {
-        layout.unitColumns = row.cells.flatMap((cell, index) => isUnitHeading(unitText(cell).split(/[([]/u,1)[0].trim()) ? [index] : []);
+        if (row.fieldRoles?.some((role, index) => role === 'unclear' && (
+          monetaryFields.includes(knownHeadings.get(standardHeading(unitText(row.cells[index]).split(/[([]/u,1)[0]))) ||
+          monetaryFields.some(field => manual?.columns[field] === row.cells[index])
+        ))) layout.problem = 'statement_header_ambiguous';
+        layout.unitColumns = fields.flatMap((cell, index) => isUnitHeading(unitText(cell).split(/[([]/u,1)[0].trim()) ? [index] : []);
         layout.accountColumns = (row.accountLabels ?? row.cells).flatMap((cell, index) => statementAccountRole(cell) === 'own' ? [index] : []);
-        layout.directionColumns = row.cells.flatMap((cell, index) => knownHeadings.get(standardHeading(cell)) === 'direction' ? [index] : []);
+        layout.directionColumns = fields.flatMap((cell, index) => knownHeadings.get(standardHeading(cell)) === 'direction' ? [index] : []);
         headers.set(i, layout);
       }
     });
@@ -357,23 +387,35 @@ export function projectStatementTables({ tables, issues = [] }, { period, mappin
   const included = annotated.filter(t => activeNames.has(t.sheet) || !t.headers.size);
   const evidenceNames = new Set(included.map(t => t.sheet));
   const errors = issues.filter(issue => issue.location?.sheet === undefined || evidenceNames.has(issue.location.sheet));
+  // 原件同时注明“币种：人民币”和“金额单位：元”时，回执应优先指向实际计量格。
+  function recordUnit(location, cells) {
+    documentUnit ??= location;
+    if (measurementLocation) return;
+    const measured = statementUnitCells(cells).map(statementUnitContextText).some(value => {
+      const scaleField = /单位|口径|计量|\b(?:units?|denomination)\b/iu.test(value);
+      if (isUnitHeading(fieldLabel(value))) return scaleField;
+      return (scaleField || /金额|余额|数值|发生额|\b(?:amounts?|balances?|figures?|values?)\b/iu.test(value))
+        && statementScaleNote(value) === 'CNY';
+    });
+    if (measured) measurementLocation = location;
+  }
   function inspectMetadata(row, below) {
     headerAccounts(row, false, accounts, errors);
-    const unit = declaredUnit(row.cells);
-    if (unit === 'CNY') documentUnit ??= row.location;
+    const unit = declaredUnit(row);
+    if (unit === 'CNY') recordUnit(row.location, statementFields(row));
     let invalid = unit === 'unsupported';
     if (invalid) errors.push({code:'statement_currency_or_unit_unsupported', location:row.location});
     // 金额单位和账号既可能写在标签右侧，也可能在同一列的下一行。交易表头不充当标签值。
     const here = row.location, next = below?.location;
     const adjacent = next && ((here.row !== undefined && here.sheet === next.sheet && here.row+1 === next.row) ||
       (here.line !== undefined && here.page === next.page && here.line+1 === next.line));
-    if (adjacent) for (const [column, cell] of row.cells.entries()) {
+    if (adjacent) for (const [column, cell] of statementFields(row).entries()) {
       if (unitText(row.cells[column+1]) && !metadataHeading(row.cells[column+1])) continue;
       const label = fieldLabel(cell), value = below.cells[column];
       if (!unitText(value) || metadataHeading(value)) continue;
       if (statementAccountRole(row.accountLabels?.[column] ?? label) === 'own') observeAccount(value, below.numericColumns?.includes(column), next, accounts, errors);
-      if (isUnitHeading(label)) {
-        if (yuanUnit.test(joinUnitParts(unitText(value)))) documentUnit ??= next;
+      if (isUnitHeading(label) && below.fieldRoles?.[column] !== 'other' && below.fieldRoles?.[column] !== 'unclear') {
+        if (yuanUnit.test(joinUnitParts(unitText(value)))) recordUnit(next, [label]);
         else {
           invalid = true;
           errors.push({code:'statement_currency_or_unit_unsupported', location:next});
@@ -403,15 +445,34 @@ export function projectStatementTables({ tables, issues = [] }, { period, mappin
     }
     // 尾注可以限定前面的所有金额。先核对整张表的说明；有日期或数值列的交易行仍按原行核实。
     const notes = new Set();
+    let firstDetailColumn;
     for (const [i,row] of table.rows.entries()) {
-      const textCells = row.cells.map(unitText).filter(Boolean);
-      if (table.headers.has(i) || row.numericColumns?.length || textCells.some(cell => /^[+\-¥￥(]?\s*\d/u.test(cell))) continue;
+      if (table.headers.has(i)) {
+        const indices = table.headers.get(i).indices;
+        firstDetailColumn = indices?.size ? Math.min(...indices.values()) : 0;
+        continue;
+      }
+      const values = row.cells.map(unitText), textCells = values.filter(Boolean);
+      if (!textCells.length || row.numericColumns?.length || textCells.some(cell => /^[+\-¥￥(]?\s*\d/u.test(cell))) continue;
+      // 流水号或摘要栏残留的单格内容仍属交易，不能替整张表声明单位或被当作页脚跳过。
+      const left = values.findIndex(Boolean);
+      if (firstDetailColumn !== undefined && left > firstDetailColumn) continue;
+      const unitLabel = table.page === undefined && isUnitHeading(fieldLabel(textCells[0]));
       const dedicatedNote = table.page === undefined
         ? textCells.length === 1 || (textCells.length === 2 && /^(?:说明|备注|附注|注|notes?|remarks?)[:：]?$/iu.test(textCells[0]))
         : row.cells.length === 1 && textCells.length === 1 && !/\d/u.test(textCells[0]);
-      if (dedicatedNote && textCells.some(cell => statementScaleNote(cell))) {
+      if ((dedicatedNote && textCells.some(cell => statementScaleNote(cell))) || (unitLabel && textCells.length === 2)) {
         notes.add(i);
         if (inspectMetadata(row)) titleUnitInvalid = true;
+      } else if (unitLabel && textCells.length === 1 && firstDetailColumn !== undefined) {
+        const below = table.rows[i+1];
+        const value = unitText(below?.cells[left]);
+        if (value && !metadataHeading(value) && below.location.row === row.location.row+1 &&
+            below.cells.filter(cell => unitText(cell)).length === 1 && !/\d/u.test(value)) {
+          notes.add(i);
+          notes.add(i+1);
+          if (inspectMetadata(row,below)) titleUnitInvalid = true;
+        }
       }
     }
     if (!table.headers.size) {
@@ -424,11 +485,12 @@ export function projectStatementTables({ tables, issues = [] }, { period, mappin
         layout = table.headers.get(i);
         headerAccounts(row, true, accounts, errors);
         if (layout.problem) errors.push({ code:layout.problem, location:row.location });
-        const headerUnit = declaredUnit(row.cells, true);
+        const fields = statementFields(row);
+        const headerUnit = declaredUnit(row, true);
         layout.unitLocation = headerUnit === 'CNY' ? row.location : undefined;
-        layout.yuanHeaders = row.cells.map(label => titleAnnotations(unitText(label)).some(note => yuanUnit.test(note)));
+        layout.yuanHeaders = fields.map(label => titleAnnotations(unitText(label)).some(note => yuanUnit.test(note)));
         layout.headerLocation = row.location;
-        headerUnitInvalid = headerUnit === 'unsupported' || incompatibleAmountHeading(row.cells, layout.indices);
+        headerUnitInvalid = headerUnit === 'unsupported' || incompatibleAmountHeading(fields, layout.indices);
         if (headerUnitInvalid) errors.push({code:'statement_currency_or_unit_unsupported', location:row.location});
         continue;
       }
@@ -509,7 +571,7 @@ export function projectStatementTables({ tables, issues = [] }, { period, mappin
     }
   }
   if (!locations.length && !errors.length) errors.push({code:'statement_no_transactions'});
-  const unitLocation = documentUnit ?? (missingRowUnit ? undefined : firstRowUnit);
+  const unitLocation = measurementLocation ?? documentUnit ?? (missingRowUnit ? undefined : firstRowUnit);
   return { csvText:lines.join('\n'), mapping:canonicalMapping, locations, errors, accountNumbers:[...accounts.values()], unitLocation };
 }
 

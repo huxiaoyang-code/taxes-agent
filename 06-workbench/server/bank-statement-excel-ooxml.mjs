@@ -122,6 +122,7 @@ function cellPosition(reference) {
 
 function readWorksheet(bytes, formats, strings) {
   const rows = [], printFields = [];
+  const mergedByRow = new Map();
   const formulaLastRow = new Uint32Array(256);
   const printPath = 'worksheet/headerFooter/';
   let useEven = false, useFirst = false, printText = '';
@@ -135,6 +136,19 @@ function readWorksheet(bytes, formats, strings) {
         useEven = ['1', 'true'].includes(attributes.differentOddEven?.value);
         useFirst = ['1', 'true'].includes(attributes.differentFirst?.value);
       } else if (parent === 'worksheet/headerFooter') printText = '';
+      if (key === 'worksheet/mergeCells/mergeCell') {
+        const ends = (attributes.ref?.value ?? '').split(':');
+        requireXml(ends.length <= 2);
+        const first = cellPosition(ends[0]), last = cellPosition(ends.at(-1));
+        requireXml(first.row <= last.row && first.column <= last.column);
+        if (first.row <= 10000 && first.column < 256 && first.column < last.column) {
+          const ranges = mergedByRow.get(first.row) ?? {};
+          const end = Math.min(last.column,255);
+          requireXml(Object.entries(ranges).every(([left,right]) => end < Number(left) || right < first.column));
+          ranges[first.column] = end;
+          mergedByRow.set(first.row,ranges);
+        }
+      }
       if (parent === 'worksheet/sheetData') requireXml(key === dataPath);
       if (parent === dataPath) requireXml(key === cellPath);
       if (key === dataPath) {
@@ -214,6 +228,11 @@ function readWorksheet(bytes, formats, strings) {
       } else if (key === dataPath) rows.push(row);
     },
   });
+  // mergeCells 常在 sheetData 之后；只给主格附上原件印出的横向边界。
+  for (const row of rows) {
+    const ends = mergedByRow.get(row.number);
+    if (ends) row.mergedColumnEnds = ends;
+  }
   return { rows, printFields };
 }
 

@@ -6,6 +6,91 @@ import { strFromU8, strToU8, unzipSync, zipSync } from 'fflate';
 import { readBankExcelTables } from '../server/bank-statement-excel.mjs';
 import { extractBankStatement } from '../server/bank-statement-source.mjs';
 
+async function examineRoles(rows, options = {}) {
+  const workbook = new ExcelJS.Workbook();
+  workbook.addWorksheet('明细').addRows(rows);
+  const bytes = Buffer.from(await workbook.xlsx.writeBuffer());
+  return extractBankStatement({bytes,extension:'.xlsx'}, {period:'2026-01', ...options});
+}
+
+test('本方、对手和整张结单的单位各有来源，只有真缺项才交给操作者', async () => {
+  const account = ['本方账号：009931660287'];
+  const counterparty = [['对手方信息'],['户名','合成采购企业'],['币种','人民币元']];
+  const detail = [['交易明细'],['日期','收入','支出','流水号','余额'],['2026-01-23','32.16',null,'SCOPE-A','243.80']];
+  const missing = await examineRoles([account,...counterparty,...detail]);
+  assert.deepEqual(missing.errors, []);
+  assert.equal(missing.statement.locations.length, 1);
+  assert.equal(missing.statement.unitLocation, undefined);
+  const ours = await examineRoles([account,['金额单位：人民币元'],...counterparty.slice(0,2),['币种','美元'],...detail]);
+  assert.deepEqual(ours.errors, []);
+  assert.deepEqual(ours.statement.unitLocation, {sheet:'明细',row:2});
+  const exact = await examineRoles([account,['本方信息',null,'对手方信息'],['币种','人民币','币种','人民币'],
+    ['金额单位','人民币元','金额单位','分'],...detail]);
+  assert.deepEqual(exact.errors, []);
+  assert.deepEqual(exact.statement.unitLocation, {sheet:'明细',row:4});
+  const foreign = await examineRoles([['美元活期存款账户对账单'],account,...counterparty,...detail]);
+  assert.ok(foreign.errors.some(e => e.code === 'statement_currency_or_unit_unsupported' && e.location.row === 1));
+  assert.deepEqual(foreign.statement.locations, []);
+  const unclear = await examineRoles([account,['关联方信息'],['币种','人民币元'],...detail]);
+  assert.ok(unclear.errors.some(e => e.code === 'statement_currency_or_unit_unsupported'));
+  assert.deepEqual(unclear.statement.locations, []);
+});
+
+test('交易表只用所属列核对本方币种，原始列号及末笔位置保持一致', async () => {
+  const make = (ourCurrency, theirCurrency) => [
+    ['本方账号：009931660287'],[null,null,null,null,'本方','对手方'],
+    ['日期','收入','支出','流水号','币种','币种'],
+    ['2026-01-23','7.26',null,'SCOPE-B',ourCurrency,theirCurrency]
+  ];
+  const mapping = {columns:{date:'日期',debit:'收入',credit:'支出',refId:'流水号',currency:'币种'},amountMode:'debit_credit',currency:'CNY'};
+  for (const options of [{},{mapping}]) {
+    const good = await examineRoles(make('人民币元','美元'), options);
+    assert.deepEqual(good.errors, []);
+    assert.deepEqual(good.statement.unitLocation, {sheet:'明细',row:4});
+    assert.equal(good.statement.locations[0].row, 4);
+    const bad = await examineRoles(make('美元','人民币元'), options);
+    assert.ok(bad.errors.some(e => e.code === 'statement_currency_or_unit_unsupported' && e.location.row === 4));
+    assert.deepEqual(bad.statement.locations, []);
+  }
+});
+
+test('明确的末尾单位约束整表，交易摘要里单独剩下的字样不能签发流水', async () => {
+  const rows = [['本方卡号：009931660287'],['日期','收入','支出','流水号','摘要'],['2026-01-23','8.35',null,'SCOPE-C','销售']];
+  for (const footer of [[['本表计量单位','人民币元']],[['本表计量单位'],['人民币元']],
+    [['本表计量单位','CNY（人民币元）']]]) {
+    const result = await examineRoles([...rows,...footer]);
+    assert.deepEqual(result.errors, []);
+    assert.equal(result.statement.locations.length, 1);
+    assert.equal(result.statement.unitLocation.row, 3 + footer.length);
+  }
+  const minor = await examineRoles([...rows,['本表计量单位'],['分（人民币辅币）']]);
+  assert.deepEqual(minor.statement.locations, []);
+  assert.ok(minor.errors.some(e => e.code === 'statement_currency_or_unit_unsupported' && e.location.row === 5));
+  const orphan = await examineRoles([...rows,[null,null,null,null,'Amounts in yuan.']]);
+  assert.ok(orphan.errors.some(e => e.location.row === 4));
+  assert.equal(orphan.statement.unitLocation, undefined);
+});
+
+test('合并的本方和对手列各自使用印出的终点，对手余额不取代本方余额', async () => {
+  const book = new ExcelJS.Workbook(), page = book.addWorksheet('分组流水');
+  page.addRows([['本方账号：009931660287'],[null,null,null,null,'本方',null,'对手方'],
+    ['日期','收入','支出','流水号','币种','余额','币种','余额'],
+    ['2026-01-23','7.26',null,'MERGED','人民币元','92.38','美元','1234.56']]);
+  page.mergeCells('E2:F2');
+  page.mergeCells('G2:H2');
+  const bytes = Buffer.from(await book.xlsx.writeBuffer());
+  const parts = await readBankExcelTables(bytes,'.xlsx');
+  assert.deepEqual(parts.tables[0].rows[1].mergedColumnEnds, {4:5,6:7});
+  const good = await extractBankStatement({bytes,extension:'.xlsx'},{period:'2026-01'});
+  assert.deepEqual(good.errors, []);
+  assert.match(good.csvText, /"7\.26","MERGED","","92\.38","CNY"/u);
+  page.getCell('I3').value = '金额单位';
+  page.getCell('I4').value = '分';
+  const conflict = await extractBankStatement({bytes:Buffer.from(await book.xlsx.writeBuffer()),extension:'.xlsx'},{period:'2026-01'});
+  assert.deepEqual(conflict.statement.locations, []);
+  assert.ok(conflict.errors.some(e => e.code === 'statement_currency_or_unit_unsupported' && e.location.row === 4));
+});
+
 // 两个银行工作簿均为合成资料，含同一对收付款、一张无关表、一张公式表和一张隐藏表。
 const sheet = '银行流水';
 const longReference = '00000000000000000042';
@@ -38,6 +123,7 @@ function verifyStatement(data) {
   const [table] = data.tables;
   assert.equal(table.sheet, sheet);
   assert.deepEqual(table.rows.map(r => r.location.row), [1, 3, 6, 9]);
+  assert.deepEqual(table.rows[0].mergedColumnEnds, {0:3});
   assert.deepEqual(table.rows[2], {
     cells: ['2026-01-09', '93.27', '', longReference],
     numericColumns: [0, 1], location: { sheet, row: 6 },

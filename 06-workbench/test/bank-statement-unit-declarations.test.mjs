@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import ExcelJS from 'exceljs';
 import {extractBankStatement, projectStatementTables} from '../server/bank-statement-source.mjs';
+import {isStatementUnitLabel, statementTitleUnit, statementScaleNote} from '../server/bank-statement-units.mjs';
 
 const columns = ['日期','收入','支出','流水号','余额'];
 const record = ['2026-01-08','819','','UNIT-019','8584'];
@@ -94,4 +95,143 @@ test('缺日期或金额的交易行不能凭摘要中的计量说明被跳过',
     assert.equal(result.locations.length,1);
     assert.ok(result.errors.some(issue=>issue.location?.[visual ? 'line':'row']===3));
   }
+});
+
+test('标题各个位置明确属于本账户的计价物分别核实，陌生计量和矛盾声明整批待核', () => {
+  const placements = unit => [
+    unit + '活期存款账户对账单',
+    '结算银行定期' + unit + '存款账户对账单',
+    '活期账户对账单 - ' + unit,
+    '账户交易明细（' + unit + '）',
+  ];
+  for (const [unit,expected] of [['人民币元','CNY'],['瑞士法郎','unsupported'],['XYZ','unsupported'],['本行筹码','unsupported']]) {
+    for (const title of placements(unit)) {
+      assert.equal(statementTitleUnit(title),expected,title);
+      const check = project(title,{currency:''});
+      if (expected === 'CNY') {
+        assert.deepEqual(check.errors,[],title);
+        assert.equal(check.unitLocation.row,2,title);
+      } else {
+        assert.deepEqual(check.locations,[],title);
+        assert.equal(check.errors[0].code,'statement_currency_or_unit_unsupported',title);
+      }
+    }
+  }
+  for (const title of ['USD business checking account statement','Demand deposit account statement - ZXC',
+    '人民币元活期存款账户对账单（实际金额单位：分）', '美元活期账户对账单；币种：人民币']) {
+    assert.equal(project(title,{currency:''}).errors[0]?.code,'statement_currency_or_unit_unsupported',title);
+  }
+});
+
+test('企业和银行名称、对手资料、索引与交易阈值都不能为本方证明金额单位', () => {
+  for (const title of ['美元贸易有限公司活期存款账户对账单','Bank Statement – USD Trading Ltd.',
+    '开户行：欧元商业银行','户名：CNY Accounting Ltd.','USD Savings Bank — Account Statement',
+    '汇入活期账户交易明细','本次结单所属收款账户：009931660287','本次结单所属收款账户 (Statement holder’s receiving account)：009931660287',
+    '结单封面','银行交易明细（广州分行）','账户对账单（对方币种：USD）','对账单单笔超过10万元须人工复核']) {
+    assert.equal(statementTitleUnit(title),undefined,title);
+    const result = project(title,{currency:''});
+    assert.equal(result.unitLocation,undefined,title);
+    assert.deepEqual(result.errors,[],title);
+  }
+  for (const title of ['美元贸易有限公司人民币元活期存款账户对账单',
+    '人民币元活期存款账户对账单（对方币种：USD）','Bank Statement CNY – USD Trading Ltd.',
+    '户名：USD Overseas Ltd.；本方金额单位：人民币元']) {
+    const check = project(title,{currency:''});
+    assert.deepEqual(check.errors,[],title);
+    assert.equal(check.unitLocation?.row,2,title);
+  }
+  for (const title of ['CNY Trading Ltd. USD savings account statement','户名：人民币元商贸有限公司 本表计量单位：分',
+    '美元活期存款账户对账单（对方币种：人民币元）']) {
+    assert.equal(project(title,{currency:''}).errors[0]?.code,'statement_currency_or_unit_unsupported',title);
+  }
+});
+
+test('整表计量标签只接受当前作用域，合并格右侧或同列下方的实际值参与核验', () => {
+  for (const label of ['本表计量单位','本结单列报口径','本方账户结算币别','整表金额计量单位','本次发生额计价货币',
+    'Statement measurement unit','Reporting currency','定点精度']) assert.ok(isStatementUnitLabel(label),label);
+  for (const label of ['单位名称','用人单位','开户单位','客户名称','对方账户计价货币','手续费币种','Counterparty currency',
+    '未知单位','本次结单所属收款账户']) assert.equal(isStatementUnitLabel(label),false,label);
+  const parse = cells => projectStatementTables({tables:[{sheet:'明细',rows:cells.map((row,i) =>
+    ({cells:row,location:{sheet:'明细',row:i+1}}))}]},{period:'2026-01'});
+  for (const values of [
+    [['币种：人民币'],['本表计量单位','','分（人民币辅币）']],
+    [['币种：人民币'],['本结单列报口径'],['内部计价格']],
+    [['人民币元活期账户对账单'],['本次发生额计价货币','NZD']],
+    [['币种：人民币'],['定点精度',2]],
+  ]) {
+    const check=parse([...values,columns,record]);
+    assert.deepEqual(check.locations,[]);
+    assert.equal(check.errors[0]?.code,'statement_currency_or_unit_unsupported');
+  }
+});
+
+test('隐含小数位、编码比例和金额括注不能被人民币声明覆盖，显示精度不改变单位', () => {
+  for (const note of [
+    '数值说明：发生额和余额省略小数点，末两位为小数。','下列发生额及余额的最后两位为小数。',
+    '金额和余额须还原小数点。','本表金额的最右三位代表小数部分。','本表金额采用定点整数编码。',
+    '实际金额及余额 = 表列数值 / 100（元）。','金额取值说明：发生额（分）、余额（分）',
+    'Amounts are fixed-point integers.','Amounts use an implied decimal point.',
+    'The decimal separator is omitted.','The trailing two digits denote the fractional part.',
+    'CNY amounts are printed without a decimal separator.','No decimal point is shown.',
+    'The rightmost three positions encode the decimal part.','Monetary entries use the smallest currency unit (1/100 yuan).',
+  ]) {
+    assert.equal(statementScaleNote(note),'unsupported',note);
+    for (const end of [true,false]) {
+      const result=project(note,{end});
+      assert.deepEqual(result.locations,[],note);
+      assert.ok(result.errors.some(e=>e.code==='statement_currency_or_unit_unsupported'&&e.location.row===(end?5:3)),note);
+    }
+  }
+  for (const note of ['实际数已按两位小数显示。','余额保留小数点后两位。','金额采用两位小数格式。','金额不省略小数点。','All amounts are shown to two decimal places.',
+    'The decimal point is printed.','We do not omit the decimal point.','利率末两位为小数。']) assert.equal(statementScaleNote(note),undefined,note);
+  for (const note of ['本期金额以人民币元列示并保留两位小数。','本表数据以“人民币元”表示。','Amounts are in yuan, rounded to two decimal places.']) {
+    assert.equal(statementScaleNote(note),'CNY',note);
+    assert.deepEqual(project(note,{currency:''}).errors,[]);
+  }
+  for (const note of ['存款金额为美元并保留两位小数。','Amounts are in euros, displayed to two decimal places.',
+    '本期金额以人民币元列示，但实际发生额省略小数点。','小数点已省略；本表计量单位为人民币元']) {
+    assert.equal(statementScaleNote(note),'unsupported',note);
+  }
+});
+
+test('独立组合的发行人、计价位置和附注各自核验，正常阈值不能冲掉本方外币', () => {
+  for (const issuer of ['瑞士法郎商贸有限公司','CNY Import Ltd.']) {
+    for (const [currency,want] of [['人民币元','CNY'],['波兰兹罗提','unsupported'],['内部结算点','unsupported']]) {
+      const title = issuer + ' ' + currency + '定期存款账户对账单';
+      for (const note of ['','（对手方币种：USD）','；单笔超过5000元须附回单']) {
+        const check = project(title + note,{currency:''});
+        assert.equal(statementTitleUnit(title + note),want,title + note);
+        assert.equal(check.locations.length,want==='CNY'?1:0,title + note);
+      }
+    }
+  }
+  for (const title of ['美元活期存款账户对账单（金额单位：人民币元）',
+    '美元活期存款账户对账单 单笔超过10万元须附回单']) {
+    assert.equal(statementTitleUnit(title),'unsupported',title);
+  }
+});
+
+test('只接受可核实的实际显示精度，未明的小数或比例说明无需另有金额主语就能拦截', () => {
+  for (const note of ['本期金额未打印小数点。','The amount field has two decimal places implied.',
+    'The final two digits of each amount are the fractional part.','小数点的落位参见导出协议。',
+    '精度由上传字典确定。','Precision: see the data layout.','Fractional field follows the file definition.',
+    'Raw scale is implementation-defined.','本期金额未按两位小数显示。','小数点显示异常。',
+    'Decimal separator is shown only for totals.','Decimal places are not printed.',
+    '显示精度：未知，但其余数据保留两位小数。','日期和发生额均采用待定的定点精度。']) {
+    assert.equal(statementScaleNote(note),'unsupported',note);
+    for (const end of [false,true]) {
+      const check=project(note,{end});
+      assert.deepEqual(check.locations,[],note);
+      assert.ok(check.errors.some(e=>e.code==='statement_currency_or_unit_unsupported'&&e.location.row===(end?5:3)),note);
+    }
+  }
+  for (const note of ['显示精度：金额保留两位小数。','两位小数已实际显示。','Two decimal places are explicitly printed.',
+    'The decimal point is always included.','金额小数位超过两位须附单。','时间戳使用定点精度。',
+    '日期用小数点分隔年月日。','流水号采用固定精度编码。','Counterparty amounts have implicit decimal places.',
+    '交易对手余额小数位未打印。']) {
+    assert.equal(statementScaleNote(note),undefined,note);
+    assert.deepEqual(project(note).errors,[],note);
+  }
+  assert.equal(statementScaleNote('对手金额保留两位小数；本方数值精度不明。'),'unsupported');
+  assert.equal(statementScaleNote('交易对手发生额隐含小数点；本方金额单位：人民币元。'),'CNY');
 });

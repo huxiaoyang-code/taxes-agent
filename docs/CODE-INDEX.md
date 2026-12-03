@@ -117,7 +117,7 @@ MCP 运行源码进入工作台的唯一导入目标是[内部门面](../06-work
 
 - 本机银行原件预检和人工确认导入由 [银行 CLI](../06-workbench/scripts/bank-reconcile.mjs) 的 `import-preview/import --statement` 提供。[原件映射](../06-workbench/server/bank-statement-source.mjs)将 [Excel 单元格](../06-workbench/server/bank-statement-excel.mjs)及 [PDF、照片](../06-workbench/server/bank-statement-visual.mjs)对回原位置。[账库预检和提交](../06-workbench/server/bank-statement-book.mjs)复用原有流水、批次、审计和事务。[多格式 CLI 验收](../06-workbench/test/bank-statement-cli.test.mjs)核对真实文件、取消、确认和重复导入。
 - 本方账号、人民币元单位与已登记账户由[原件与实库核对](../06-workbench/server/bank-statement-comparison.mjs)校验。原件缺项时，[本机终端](../06-workbench/server/bank-statement-terminal.mjs)只询问须从完整资料补核的字段。
-- 结单里的[金额与余额计量说明](../06-workbench/server/bank-statement-units.mjs)和[本方账号](../06-workbench/server/bank-statement-account.mjs)分别核对来源字段，交回原单的行或页。[计量附注回归](../06-workbench/test/bank-statement-unit-declarations.test.mjs)
+- [声明归属](../06-workbench/server/bank-statement-account.mjs)识别本方、对手和整张结单。[金额与余额计量](../06-workbench/server/bank-statement-units.mjs)核对对应声明、标题和小数位约定，保留原单位置。[Excel 分组实测](../06-workbench/test/bank-statement-excel.test.mjs) · [计量附注回归](../06-workbench/test/bank-statement-unit-declarations.test.mjs)
 
 - 银行导入 / 对账：[bank-import.mjs](../06-workbench/server/bank-import.mjs) 的 `parseBankCsv`；[bank-reconciliation.mjs](../06-workbench/server/bank-reconciliation.mjs) 的 `previewBankImport`、`confirmMatch`；命令行入口（CLI）：[bank-reconcile.mjs](../06-workbench/scripts/bank-reconcile.mjs)。
 - 辅助核算：[auxiliary-accounting.mjs](../06-workbench/server/auxiliary-accounting.mjs) 的 `auxiliaryLedger`、`replaceAuxiliaryAllocations`；命令行入口（CLI）：[local-auxiliary.mjs](../06-workbench/scripts/local-auxiliary.mjs)。

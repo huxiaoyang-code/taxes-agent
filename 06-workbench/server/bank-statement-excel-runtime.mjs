@@ -91,6 +91,14 @@ def read_sheet(book, sheet):
     if sheet.nrows > 10000 or sheet.ncols > 256:
         raise LimitExceeded()
     formulas, print_fields = sheet_records(book, sheet)
+    merged_by_row = {}
+    for top, bottom, left, right in sheet.merged_cells:
+        if left + 1 < right and top < sheet.nrows and left < 256:
+            ranges = merged_by_row.setdefault(top, {})
+            end = min(right - 1, 255)
+            if any(end >= start and stop >= left for start, stop in ranges.items()):
+                raise ValueError()
+            ranges[left] = end
     rows = []
     for row_index in range(sheet.nrows):
         values, numeric, invalid, formats = [], [], [], {}
@@ -118,6 +126,8 @@ def read_sheet(book, sheet):
         if any(values) or invalid:
             rows.append({"number": row_index + 1, "cells": values, "numericColumns": numeric,
                          "formats": formats, "invalidCells": invalid})
+            if row_index in merged_by_row:
+                rows[-1]["mergedColumnEnds"] = merged_by_row[row_index]
     return {"name": sheet.name, "date1904": bool(book.datemode), "rows": rows, "printFields": print_fields}
 
 

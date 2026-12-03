@@ -126,7 +126,8 @@ function tableFor(sheet, issues) {
       }
     }
     if (cells.some(value => value !== '') || row.invalidCells.length) {
-      rows.push({ cells, numericColumns: row.numericColumns, ...(nonMoneyColumns.length ? { nonMoneyColumns } : {}),
+      rows.push({ cells, numericColumns: row.numericColumns, ...(row.mergedColumnEnds && {mergedColumnEnds:row.mergedColumnEnds}),
+        ...(nonMoneyColumns.length ? { nonMoneyColumns } : {}),
         ...(yuanColumns.length ? {yuanColumns} : {}), location });
     }
   }
