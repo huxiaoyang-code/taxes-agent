@@ -1,0 +1,90 @@
+"""生成同一份合成对账单的排版 PDF、本机照片与扫描件，用于正常入口核对。"""
+
+import os
+import sys
+from pathlib import Path
+from PIL import Image, ImageDraw, ImageFont
+from reportlab.pdfbase import pdfmetrics
+from reportlab.pdfbase.cidfonts import UnicodeCIDFont
+from reportlab.lib.utils import ImageReader
+from reportlab.pdfgen import canvas
+
+
+root = Path(sys.argv[1])
+root.mkdir(parents=True, exist_ok=True)
+headers = ["交易日期", "收入", "支出", "流水号"]
+records = [["2026-01-08", "93.27", "", "A1001"], ["2026-01-09", "", "57.31", "A1002"]]
+font_dir = Path(os.environ.get("SystemRoot", "/")) / "Fonts"
+chinese = next((p for p in [font_dir / "msyh.ttc", Path("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc")]
+                if p.exists()), None)
+if not chinese:
+    headers = ["Date", "Inflow", "Outflow", "Ref"]
+head_font = ImageFont.truetype(str(chinese) if chinese else "DejaVuSans.ttf", 48)
+digit_font = ImageFont.truetype(str(font_dir / "calibri.ttf") if (font_dir / "calibri.ttf").exists() else "DejaVuSans.ttf", 35)
+image = Image.new("RGB", (1380, 350), "white")
+pen = ImageDraw.Draw(image)
+for i, row in enumerate([headers, *records]):
+    for x, value in zip([48, 490, 780, 1050], row):
+        pen.text((x, 30 + i * 105), value.replace("-", "/"), fill="black", font=head_font if i == 0 else digit_font)
+image.save(root / "statement.png")
+image.save(root / "statement.jpg", quality=92)
+
+# 首轮中文 OCR 实际出现日期横线/汉字一、流水号 1/I 分歧的原始排版，保留作反例。
+ambiguous = Image.new("RGB", image.size, "white")
+pen = ImageDraw.Draw(ambiguous)
+old_font = ImageFont.truetype(str(font_dir / "arial.ttf") if (font_dir / "arial.ttf").exists() else "DejaVuSans.ttf", 48)
+for i, row in enumerate([headers, *records]):
+    for x, value in zip([48, 490, 780, 1050], row):
+        pen.text((x, 30 + i * 105), value, fill="black", font=head_font if i == 0 else old_font)
+ambiguous.save(root / "ambiguous-original.png")
+
+# 漏小数点探测原行用 35 像素等线、原横坐标、黑字白底。只在上方补银行表头，保持字形原样。
+deng = font_dir / "Deng.ttf"
+risk_font = ImageFont.truetype(str(deng) if deng.exists() else "DejaVuSans.ttf", 35)
+for filename, amount, face in [("decimal-risk.png", "93.27", risk_font), ("integer.png", "93", digit_font)]:
+    single = Image.new("RGB", (1400, 180), "white")
+    pen = ImageDraw.Draw(single)
+    for i, row in enumerate([headers, ["2026/01/08", amount, "", "A1001"]]):
+        for x, value in zip([30, 550, 805, 1040], row):
+            pen.text((x, 5 + i * 90), value, fill="black", font=head_font if i == 0 else face)
+    single.save(root / filename)
+
+pdfmetrics.registerFont(UnicodeCIDFont("STSong-Light"))
+page_size = (690, 200)
+
+
+def pdf_line(c, row, y, header=False, wrong_column=False):
+    c.setFont("STSong-Light" if header and chinese else "Helvetica", 22)
+    for col, (x, value) in enumerate(zip([24, 245, 390, 525], row)):
+        c.drawString(x + (95 if wrong_column and col == 1 else 0), y, value)
+
+
+def page(c, head=True, only=None):
+    if head:
+        pdf_line(c, headers, 159, header=True)
+    for i, row in enumerate(records if only is None else only):
+        pdf_line(c, row, 106 - i * 53)
+
+
+c = canvas.Canvas(str(root / "statement.pdf"), pagesize=page_size)
+page(c)
+c.save()
+c = canvas.Canvas(str(root / "statement-scan.pdf"), pagesize=(690, 175))
+c.drawImage(ImageReader(image), 0, 0, 690, 175)
+c.save()
+c = canvas.Canvas(str(root / "continued.pdf"), pagesize=page_size)
+page(c, only=records[:1])
+c.showPage()
+page(c, head=False, only=records[1:])
+c.save()
+c = canvas.Canvas(str(root / "unclear.pdf"), pagesize=page_size)
+pdf_line(c, headers, 159, header=True)
+pdf_line(c, records[0], 106, wrong_column=True)
+c.save()
+c = canvas.Canvas(str(root / "mixed.pdf"), pagesize=page_size)
+page(c)
+c.showPage()
+c.setFont("Helvetica", 10)
+c.drawString(15, 186, "Synthetic statement")
+c.drawImage(ImageReader(image), 0, 0, 690, 175)
+c.save()

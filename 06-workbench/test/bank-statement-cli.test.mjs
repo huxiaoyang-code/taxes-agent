@@ -1,0 +1,201 @@
+// 各格式从真实 CLI 读取。批准/取消通过合成终端输入，只使用临时账库。
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { spawnSync } from 'node:child_process';
+import { cpSync, mkdtempSync, rmSync } from 'node:fs';
+import { basename, dirname, join, resolve } from 'node:path';
+import { tmpdir } from 'node:os';
+import { fileURLToPath } from 'node:url';
+import { DatabaseSync } from 'node:sqlite';
+import ExcelJS from 'exceljs';
+import { projectStatementTables } from '../server/bank-statement-source.mjs';
+
+const workbench = fileURLToPath(new URL('../', import.meta.url));
+const cli = join(workbench, 'scripts', 'bank-reconcile.mjs');
+const helpers = join(workbench, 'test', 'helpers');
+const python = process.env.FINANCE_PYTHON_PATH || (process.platform === 'win32' ? 'python' : 'python3');
+const expected = [['2026-01-08','inflow',9327], ['2026-01-09','outflow',5731]];
+
+function run(program, args, options = {}) {
+  const result = spawnSync(program, args, {cwd:workbench, encoding:'utf8', windowsHide:true,
+    timeout:150000, maxBuffer:4*1024*1024, env:{...process.env, NODE_NO_WARNINGS:'1'}, ...options});
+  assert.ifError(result.error);
+  assert.equal(result.signal, null);
+  return result;
+}
+
+function json(args, status = 0, options = {}) {
+  const result = run(process.execPath, [cli,...args], options);
+  assert.equal(result.status, status, result.stdout + result.stderr);
+  return JSON.parse(result.stdout || result.stderr);
+}
+
+function snapshot(dbPath) {
+  const reader = new DatabaseSync(dbPath, {readOnly:true});
+  try {
+    const counts = {};
+    for (const table of ['bank_transactions','bank_batches','bank_batch_rows','bank_ambiguities','bank_audit_events','audit_operations','vouchers']) {
+      counts[table] = reader.prepare('SELECT COUNT(*) n FROM ' + table).get().n;
+    }
+    const rows = reader.prepare('SELECT txn_date, direction, amount_cents FROM bank_transactions ORDER BY txn_date').all();
+    return {counts, rows:rows.map(r => [r.txn_date,r.direction,r.amount_cents])};
+  } finally { reader.close(); }
+}
+
+const rowsOf = matrix => matrix.map((cells, i) => ({cells, location:{sheet:'流水', row:i+1}}));
+test('银行表头和行级待核保留原位置，未达明确方向的金额列不能单独导入', () => {
+  const parse = values => projectStatementTables({tables:[{sheet:'流水', rows:rowsOf(values)}]}, {period:'2026-01'});
+  assert.equal(parse([['日期','金额'],['2026-01-08','9.27']]).errors[0].code, 'statement_header_ambiguous');
+  const ambiguous = parse([['日期','收入','支出'],['2026-01-08','93.27','1.00'],['2026-01-09','','57.31']]);
+  assert.equal(ambiguous.errors[0].code,'row_amount_both_sides');
+  assert.equal(ambiguous.errors[0].location.row,2);
+  assert.equal(ambiguous.locations[0].row,3);
+  const denomination = parse([['金额单位：万元'],['日期','收入','支出'],['2026-01-08','93.27','']]);
+  assert.equal(denomination.errors[0].code,'statement_currency_or_unit_unsupported');
+  const used = parse([['日期','signed amount'],['2026/01/08','+93.27'],['2026-01-09','-57.31']]);
+  assert.deepEqual(used.errors, []);
+  assert.match(used.csvText, /outflow","57\.31/);
+  const layouts = {tables:[
+    {sheet:'常规', rows:rowsOf([['日期','收入','支出'],['2026-01-12','1.00','']])},
+    {sheet:'另一账户', rows:rowsOf([['记载日','增加','减少'],['2026-01-09','2.00','']])},
+  ]};
+  assert.throws(() => projectStatementTables(layouts,{period:'2026-01'}), {code:'statement_sheet_ambiguous'});
+});
+
+test('图片小数点缺失、分段或小数位不足都需要对照原件输入，保留原读数', () => {
+  for (const observed of ['9327', '93 27', '93.', '93.2']) {
+    const tables = [{page:1, rows:[
+      {cells:['日期', '收入', '支出'], location:{page:1, line:1, ocr:true}},
+      {cells:['2026-01-08', observed, ''], location:{page:1, line:2, ocr:true}},
+    ]}];
+    const options = {period:'2026-01'};
+    const before = projectStatementTables({tables}, options);
+    assert.deepEqual(before.errors.map(issue => [issue.code, issue.observed]), [['statement_ocr_amount_review', observed]]);
+    assert.deepEqual(before.locations, []);
+    const after = projectStatementTables({tables}, options, new Map([['1/2/debit', '93.27']]));
+    assert.deepEqual(after.errors, []);
+    assert.deepEqual(after.locations[0].verifiedAmounts, [{field:'debit', observed, confirmed:'93.27'}]);
+    assert.match(after.csvText, /"inflow","93\.27"/);
+  }
+});
+
+test('同一合成流水的 Excel、PDF 和照片经真实入口预览、确认和重试', {timeout:360000}, async t => {
+  const root = mkdtempSync(join(tmpdir(), 'bank-statement-cli-'));
+  const dbPath = join(root, 'workbench.db');
+  try {
+    const fixtures = run(python, [join(helpers,'bank-statement-visual-fixtures.py'), root]);
+    assert.equal(fixtures.status,0,fixtures.stderr);
+    const book = new ExcelJS.Workbook();
+    const sheet = book.addWorksheet('银行流水');
+    sheet.addRows([['交易日期','收入','支出','流水号'],['2026-01-08',93.27,null,'A1001'],['2026-01-09',null,57.31,'A1002']]);
+    await book.xlsx.writeFile(join(root,'statement.xlsx'));
+    const xls = run(python, ['-c', [
+      'import sys,xlwt', 'w=xlwt.Workbook()', "s=w.add_sheet('银行流水')",
+      "rows=[['交易日期','收入','支出','流水号'],['2026-01-08',93.27,'','A1001'],['2026-01-09','',57.31,'A1002']]",
+      'for i,row in enumerate(rows):', '    for j,value in enumerate(row): s.write(i,j,value)',
+      'w.save(sys.argv[1])',
+    ].join('\n'), join(root,'statement.xls')]);
+    assert.equal(xls.status,0,xls.stderr);
+    json(['init-db','--db',dbPath]);
+    process.env.WORKBENCH_DATA_DIR = root;
+    const {createAccountSet} = await import('../server/accounting.mjs');
+    const account = createAccountSet({enterprise:{enterpriseKey:'SYNTHETIC-STATEMENT-CLI'},name:'合成银行核对',start_period:'2026-01'});
+    const extra = createAccountSet({enterprise:{enterpriseKey:'SYNTHETIC-STATEMENT-DECIMALS'},name:'合成小数核对',start_period:'2026-01'});
+    const {db} = await import('../server/db.mjs');
+    db.close();
+    const args = ['--db',dbPath,'--account-set',String(account.id),'--bank-account','BANK01','--source','STMT'];
+    const otherArgs = ['--db',dbPath,'--account-set',String(extra.id),'--bank-account','BANK01','--source','STMT'];
+    json(['account-register',...args,'--gl-code','1002']);
+    json(['account-register',...otherArgs,'--gl-code','1002']);
+    const baseline = snapshot(dbPath);
+    const files = ['statement.xlsx','statement.pdf','statement.png','statement.xls','statement.jpg','statement-scan.pdf'];
+    const input = file => [...args,'--period','2026-01','--statement',join(root,file)];
+    const tty = (file, answer, status = 0) => {
+      const result = run(python, [join(helpers,'bank-statement-terminal.py'),answer,process.execPath,cli,'import',...input(file)]);
+      assert.equal(result.status,status,result.stdout + result.stderr);
+      assert.match(result.stdout,/93\.27/);
+    };
+    for (const file of files) {
+      const result = json(['import-preview',...input(file)]);
+      assert.deepEqual(result.rows.map(r => [r.date,r.direction,r.amountCents]),expected,file);
+      assert.deepEqual(result.rows.map(r=>r.status),['new','new'],file);
+      assert.equal(result.errors.length,0);
+      assert.equal(result.statementSha256.length,64);
+      assert.ok(result.rows.every(r => /\.xlsx?$/.test(file) ? r.location.sheet === '银行流水' && r.location.row >= 2 : r.location.page === 1 && r.location.line > 0),file);
+    }
+    assert.deepEqual(snapshot(dbPath),baseline);
+    const piped = json(['import',...input(files[0])],3,{input:'IMPORT\n'});
+    assert.equal(piped.error.code,'statement_confirmation_required');
+    tty(files[0],'NO',3);
+    assert.deepEqual(snapshot(dbPath),baseline);
+    for (const file of files.slice(0,3)) {
+      tty(file,'IMPORT');
+      assert.deepEqual(snapshot(dbPath).rows,expected,file);
+      const result = json(['import-preview',...input(file)]);
+      assert.deepEqual(result.rows.map(r=>r.status),['duplicate','duplicate'],file);
+    }
+    tty(files[0],'IMPORT');
+    const after = snapshot(dbPath);
+    assert.deepEqual(after.rows,expected);
+    assert.equal(after.counts.bank_batches,3);
+    assert.equal(after.counts.vouchers,baseline.counts.vouchers);
+    const stored = json(['batches',...args]).batches;
+    for(const batch of stored) {
+      assert.equal(batch.result.statement.sha256.length,64);
+      assert.equal(batch.result.statement.locations.length,2);
+    }
+    const imageSource = stored.find(b=>b.result.statement.format === 'png').result.statement;
+    assert.equal(imageSource.locations[0].page,1);
+    assert.ok(imageSource.locations[0].bbox);
+    const mixed = json(['import-preview',...input(files[0]),'--csv',join(root,'wrong.csv')],3);
+    assert.equal(mixed.error.code,'statement_arguments_invalid');
+    const integer = [...otherArgs,'--period','2026-01','--statement',join(root,'integer.png')];
+    const pending = json(['import-preview',...integer],3);
+    assert.equal(pending.ok,false);
+    assert.equal(pending.confirmDigest,null);
+    assert.deepEqual(pending.errors.map(issue => [issue.code,issue.observed]),[['statement_ocr_amount_review','93']]);
+    const beforeInteger = snapshot(dbPath);
+    const enter = (flags, amount) => run(python, [
+      join(helpers,'bank-statement-terminal.py'),
+      JSON.stringify([['两位小数金额',amount],['输入 IMPORT','IMPORT']]),
+      process.execPath,cli,'import',...flags,
+    ]);
+    const verified = enter(integer,'93.00');
+    assert.equal(verified.status,0,verified.stdout + verified.stderr);
+    const storedCheck = json(['batches',...otherArgs]).batches[0].result.statement.locations[0].verifiedAmounts;
+    assert.deepEqual(storedCheck,[{field:'debit',observed:'93',confirmed:'93.00'}]);
+    assert.equal(snapshot(dbPath).counts.bank_transactions,beforeInteger.counts.bank_transactions+1);
+    const riskArgs = input('decimal-risk.png');
+    const risk = run(process.execPath,[cli,'import-preview',...riskArgs]);
+    const riskReview = JSON.parse(risk.stdout);
+    if (riskReview.ok) {
+      assert.deepEqual(riskReview.rows.map(row=>row.amountCents),[9327]);
+    } else {
+      assert.equal(riskReview.confirmDigest,null);
+      assert.ok(riskReview.errors.length > 0);
+      if (riskReview.errors.every(issue => issue.code === 'statement_ocr_amount_review')) {
+        const corrected = enter(riskArgs,'93.27');
+        assert.equal(corrected.status,0,corrected.stdout + corrected.stderr);
+        assert.equal(snapshot(dbPath).counts.bank_transactions,beforeInteger.counts.bank_transactions+1);
+      }
+    }
+    // 使用发行自己的白名单冷拷贝。锁定的运行时依赖由已安装的测试环境补上。
+    const { inspectReleaseBundle, copyReleaseWhitelist } = await import('../scripts/windows-delivery-check.mjs');
+    const sourceBundle = inspectReleaseBundle(resolve(workbench,'..'));
+    const installed = copyReleaseWhitelist(sourceBundle,join(root,'release'));
+    cpSync(join(workbench,'node_modules'),join(installed.workbenchDir,'node_modules'),{recursive:true});
+    const coldCli = join(installed.workbenchDir,'scripts','bank-reconcile.mjs');
+    for (const file of ['statement.xls','statement-scan.pdf','statement.png']) {
+      const output = run(process.execPath,[coldCli,'import-preview',...input(file)],{cwd:installed.workbenchDir});
+      assert.equal(output.status,0,output.stdout + output.stderr);
+      assert.deepEqual(JSON.parse(output.stdout).rows.map(r=>[r.date,r.direction,r.amountCents]),expected);
+    }
+    t.diagnostic(JSON.stringify({formats:files, coldBundle:sourceBundle.bundleManifest.schemaVersion,
+      expectedTransactions:expected, integerReview:storedCheck, decimalRisk: {ok:riskReview.ok,errors:riskReview.errors}, before:baseline.counts,
+      after:after.counts, confirmedBatches:stored.map(b=>({format:b.result.statement.format, sourceLocations:b.result.statement.locations}))}));
+  } finally {
+    if (dirname(root) === resolve(tmpdir()) && basename(root).startsWith('bank-statement-cli-')) {
+      rmSync(root,{recursive:true,force:true,maxRetries:3});
+    }
+  }
+});

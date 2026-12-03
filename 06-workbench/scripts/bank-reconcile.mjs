@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { assertRestoreOpenPath } from '../server/local-restore-control.mjs';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { withRequestMetadata,operationErrorEvidence } from '../server/local-audit-coordinator.mjs';
 import { installBatchSchema } from '../server/local-batch-storage.mjs';
 import { installAuditSchema,assertAuditSchema } from '../server/local-audit-storage.mjs';
@@ -174,7 +174,7 @@ function readMapping(flags) {
 }
 
 // ------------------------------------------------------------------ 数据库
-function openExplicitDatabase(rawPath) {
+function openExplicitDatabase(rawPath, readOnly = false) {
   if (!rawPath) throw new CliError("missing_argument", "必须显式提供 --db <库文件>", { flag: "db" });
   const abs = resolve(String(rawPath));
   if (!existsSync(abs)) {
@@ -186,7 +186,7 @@ function openExplicitDatabase(rawPath) {
   let db;
   try {
     assertRestoreOpenPath(abs);
-    db = new DatabaseSync(abs);
+    db = new DatabaseSync(abs, { readOnly });
     db.exec("PRAGMA foreign_keys = ON");
     const tables = new Set(db.prepare(`SELECT name FROM sqlite_master WHERE type='table'`)
       .all().map((row) => String(row.name)));
@@ -274,13 +274,13 @@ const COMMANDS = {
     run: accounts,
   },
   "import-preview": {
-    summary: "预检 CSV + 字段映射（不写库）",
-    flags: ["--account-set", "--bank-account", "--source", "--period YYYY-MM", "--csv <file>", "--mapping <file>"],
+    summary: "预检银行原件并定位新增、重复或待核行。原 CSV 映射也可使用。",
+    flags: ["--account-set", "--bank-account", "--source", "--period YYYY-MM", "--statement <PDF/Excel/照片> [--sheet 表名] [--header-row 行号] [--mapping 映射] [--batch 批次] 或 --csv <file> --mapping <file>"],
     run: importPreview,
   },
   import: {
-    summary: "执行一批银行流水导入（单事务、幂等、持久去重）",
-    flags: ["--account-set", "--bank-account", "--source", "--period", "--batch <batchId>", "--csv", "--mapping"],
+    summary: "在本机核对原件预览后确认导入。原 CSV 批次用法照旧。",
+    flags: ["--account-set", "--bank-account", "--source", "--period", "--statement <PDF/Excel/照片> [--sheet 表名] [--header-row 行号] [--mapping 映射] [--batch 批次] 或 --csv <file> --mapping <file> --batch <batchId>"],
     run: importBatch,
   },
   batches: {
@@ -607,6 +607,58 @@ function withDb(ctx, fn) {
 
 /** 命令执行前统一确保 bank_*；已有库没有备份服务时在这里拿到 migration_backup_unavailable。 */
 let cliOperationId;
+async function withCliWrite(ctx, flags, run) {
+  const operationId = flagText(flags, 'operation-id', {fallback:randomUUID()});
+  cliOperationId = operationId;
+  if (flags.format === 'text') process.stdout.write(`OperationId: ${operationId}\n`);
+  await ensureBankReady(ctx, flags);
+  const chosenDatabase = flagText(flags, 'db');
+  await installAuditSchema(ctx.db, { dbPath:ctx.dbPath ?? chosenDatabase, outDir:join(dirname(chosenDatabase), 'audit-install-' + randomUUID()) });
+  return withRequestMetadata({operationId, actor:'cli'}, run);
+}
+
+async function runStatementCommand(name, flags, ctx) {
+  const { readStatementBytes, extractBankStatement, statementError } = await import('../server/bank-statement-source.mjs');
+  const { previewStatementBook, importStatementBook } = await import('../server/bank-statement-book.mjs');
+  const { confirmStatementAtTerminal, reviewOcrAmounts } = await import('../server/bank-statement-terminal.mjs');
+  if (!['import-preview','import'].includes(name) || Object.hasOwn(flags, 'csv')) {
+    throw statementError('statement_arguments_invalid', '--statement 仅用于预检和导入，请只选择一种原件来源。');
+  }
+  STORAGE.assertBankSchemaReady(ctx.db);
+  const scope = requireScope(flags);
+  const sourceId = flagText(flags, 'source', {required:true});
+  const period = flagText(flags, 'period', {required:true});
+  const {account, accountSet} = BANK.resolveBankScope(ctx.db, scope);
+  if (account.source_id !== sourceId) throw statementError('statement_source_mismatch', '所选来源与银行账户登记的来源不符。');
+  if (!IMPORT.isValidPeriod(period) || period < accountSet.start_period) throw statementError('period_invalid', '请选择本账套启用后的有效月份。');
+  const path = flagText(flags, 'statement', {required:true});
+  const source = readStatementBytes(path);
+  const readAmounts = name === 'import'
+    ? issues => reviewOcrAmounts(issues, {...scope, period, fileName:basename(path)}) : undefined;
+  const extracted = await extractBankStatement(source, {
+    period, sheet:flagText(flags, 'sheet') ?? undefined,
+    headerRow:flagInt(flags, 'header-row', {min:1, max:1048576}) ?? undefined,
+    mapping:flags.mapping === undefined ? undefined : readMapping(flags),
+  }, readAmounts);
+  const {errors, ...payload} = extracted;
+  const batchId = flagText(flags, 'batch') ?? 'file-' + createHash('sha256').update(source.sha256)
+    .update(JSON.stringify(payload.statement.locations)).digest('hex').slice(0,32);
+  const options = {...scope, sourceId, period, batchId, ...payload};
+  let review;
+  if (payload.statement.locations.length) {
+    review = previewStatementBook(ctx.db, options);
+  } else {
+    review = {ok:false, rows:[], errors:[], scope:{...scope, accountSetName:accountSet.name, currency:account.currency}};
+  }
+  review = {...review, period, batchId, sourceId, fileName:basename(path), statementSha256:source.sha256};
+  if (errors.length) review = {...review, ok:false, confirmDigest:null, errors:[...errors, ...review.errors]};
+  if (name === 'import-preview') return review;
+  if (!review.ok) throw statementError('statement_review_required', '原件含待核项目，请核对以下位置并重新预检。', review.errors);
+  await confirmStatementAtTerminal(review);
+  if (readStatementBytes(path).sha256 !== source.sha256) throw statementError('statement_file_changed', '确认时原件已改变，请重新预检。');
+  return withCliWrite(ctx, flags, () => importStatementBook(ctx.db, {...options, confirmDigest:review.confirmDigest}));
+}
+
 async function runCommand(name, flags) {
   if (name === "init-db") return initDb(flags);
   if (name === "help") return help();
@@ -616,11 +668,13 @@ async function runCommand(name, flags) {
       command: name, available: Object.keys(COMMANDS),
     });
   }
-  const ctx = openExplicitDatabase(flagText(flags, "db", { required: true }));
+  const statement = Object.hasOwn(flags, 'statement');
+  const ctx = openExplicitDatabase(flagText(flags, "db", { required: true }), statement && name === 'import-preview');
   activeContext = ctx;
   try {
+    if (statement) return await runStatementCommand(name, flags, ctx);
     const writable=new Set(['account-register','import','resolve-ambiguity','candidates','confirm','cancel','matches','transactions','reconcile','status']);
-    if(writable.has(name)) {const operationId=flagText(flags,'operation-id',{fallback:randomUUID()});cliOperationId=operationId;if(flags.format==='text')process.stdout.write(`OperationId: ${operationId}\n`);await ensureBankReady(ctx,flags);await installAuditSchema(ctx.db,{dbPath:ctx.dbPath??flagText(flags,'db'),outDir:join(dirname(flagText(flags,'db')),'audit-install-'+randomUUID())});return await withRequestMetadata({operationId,actor:'cli'},()=>spec.run(flags));}
+    if (writable.has(name)) return await withCliWrite(ctx, flags, () => spec.run(flags));
     STORAGE.assertBankSchemaReady(ctx.db);
     return await spec.run(flags);
   } finally {
@@ -716,11 +770,15 @@ async function main(argv) {
 try {
   const { command, data, format } = await main(process.argv.slice(2));
   if (format === "text") {
-    process.stdout.write(`${renderText(command, data)}\n`);
+    const output = command === 'import-preview' && data.statementSha256
+      ? (await import('../server/bank-statement-terminal.mjs')).renderStatementPreview(data)
+      : renderText(command, data);
+    process.stdout.write(output + '\n');
   } else {
     process.stdout.write(`${JSON.stringify({ ok: true, command, ...data, ...(cliOperationId?{operationId:cliOperationId}:{}) }, null, 2)}\n`);
   }
-  process.exitCode = 0;} catch (e) {
+  process.exitCode = data.ok === false && data.statementSha256 ? 3 : 0;
+} catch (e) {
   const rawCode = e instanceof CliError ? e.code : (e && typeof e.code === "string" ? e.code : "internal_error");
   // 只展示本组件已声明的结构化错误码（小写下划线）；其他（含 SQLite 原始错误）统一按内部错误处理，
   // 不打印 SQL / 堆栈。

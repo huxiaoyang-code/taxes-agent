@@ -1,7 +1,8 @@
 import { assertBankPublicAdmission } from './bank-storage.mjs';
 import { hasActiveAuditExecution,deferBankImportFailure,auditConnectionQuarantined } from './local-audit-storage.mjs';
-import { runDomainOperation,operationErrorEvidence,copyDomainRequest } from './local-audit-coordinator.mjs';
+import { runDomainOperation,operationErrorEvidence,copyDomainRequest,currentDomainOperationMetadata } from './local-audit-coordinator.mjs';
 import { auditCanonicalDigest } from './local-audit.mjs';
+import { compareStatementRows, requireStatementConfirmation, statementAmbiguityFields, verifyStatementResolution } from './bank-statement-comparison.mjs';
 // bank-reconciliation.mjs — LOCAL-04 银行流水落库、持久对账、人工匹配与余额调节领域逻辑。
 //
 // 关键边界：
@@ -359,7 +360,7 @@ function scopeSummary(scope) {
  *  - 无稳定 ID：只按行指纹作为疑似重复信号；与既有流水同特征的行保存为待人工判定的歧义记录，
  *    不进入已确认流水；同一文件内的相同记录按来源行证据各自保留。
  */
-function importBankBatchBody(db, options = {}) {
+function importBankBatchBody(db, options = {}, reviewed = null) {
   const {
     accountSetId, bankAccountId, sourceId, batchId, period, csvText, mapping,
   } = options;
@@ -377,6 +378,11 @@ function importBankBatchBody(db, options = {}) {
   }
 
   const preview = previewCsvImport({ csvText, mapping, period });
+  // 规范 CSV 只传递单元格。原件路径另按实际文件字节和已复核的逐行解释识别。
+  if (reviewed) {
+    preview.fileDigest = reviewed.statement.sha256;
+    preview.mappingFingerprint = reviewed.mappingFingerprint;
+  }
   const fileDigest = preview.fileDigest ?? sha256Hex(String(csvText ?? ""));
   const mappingFingerprint = preview.mappingFingerprint ?? sha256Hex("invalid-mapping");
   const normalizationVersion = preview.normalizationVersion ?? NORMALIZATION_VERSION;
@@ -446,7 +452,7 @@ function importBankBatchBody(db, options = {}) {
       if (earlier && earlier.batch_id !== batch) {
         return replayFileBatch(db, {
           scope: current, earlier, batchId: batch, period, mappingFingerprint, normalizationVersion,
-          preview, existingBatch, priorAttempts,
+          preview, existingBatch, priorAttempts, reviewed,
         });
       }
 
@@ -459,14 +465,16 @@ function importBankBatchBody(db, options = {}) {
         });
       }
       const priorMap = new Map();
-      const priorRows = db.prepare(`SELECT id, row_fingerprint FROM bank_transactions
+      if (!reviewed) {
+        const priorRows = db.prepare(`SELECT id, row_fingerprint FROM bank_transactions
                                      WHERE account_set_id=? AND bank_account_id=? AND source_id=?
                                      ORDER BY id`)
-        .all(setId, scope.account.bank_account_id, source);
-      for (const row of priorRows) {
-        const list = priorMap.get(row.row_fingerprint) ?? [];
-        list.push(Number(row.id));
-        priorMap.set(row.row_fingerprint, list);
+          .all(setId, scope.account.bank_account_id, source);
+        for (const row of priorRows) {
+          const list = priorMap.get(row.row_fingerprint) ?? [];
+          list.push(Number(row.id));
+          priorMap.set(row.row_fingerprint, list);
+        }
       }
 
       let importedRows = 0;
@@ -475,12 +483,16 @@ function importBankBatchBody(db, options = {}) {
       const created = [];
       for (const row of preview.rows) {
         const rowSha = sha256Hex(`${fileDigest}:${row.rowNumber}:${row.contentFingerprint}`);
-        if (row.refId) {
-          const existingTxn = findTransactionByRefId(db, {
+        const decision = reviewed?.view.rows[row.rowNumber - 1];
+        if (row.refId && decision?.status !== 'suspected') {
+          const existingTxn = decision?.status === 'duplicate'
+            ? getTransaction(db, {accountSetId: setId, bankAccountId: scope.account.bank_account_id, transactionId: decision.transactionId})
+            : findTransactionByRefId(db, {
             accountSetId: setId, bankAccountId: scope.account.bank_account_id, sourceId: source, bankRefId: row.refId,
           });
           if (existingTxn) {
-            if (existingTxn.content_fingerprint !== row.contentFingerprint) {
+            // 新原件已在同一事务核对稳定号；人工 same 的号来自歧义原行，旧流水字段保留原样。
+            if (decision?.status !== 'duplicate' && existingTxn.content_fingerprint !== row.contentFingerprint) {
               throw bankError("source_transaction_content_changed",
                 "同一银行稳定流水 ID 的规范内容发生变化，拒绝覆盖既有流水", {
                   rowNumber: row.rowNumber,
@@ -526,7 +538,9 @@ function importBankBatchBody(db, options = {}) {
         }
 
         // 无稳定 ID：只把「本批次之前就存在」的同特征流水视为疑似重复。
-        const prior = priorMap.get(row.rowFingerprint) ?? [];
+        const prior = decision
+          ? decision.candidateIds ?? []
+          : priorMap.get(row.rowFingerprint) ?? [];
         if (prior.length) {
           const ambiguity = insertAmbiguity(db, {
             accountSetId: setId, bankAccountId: scope.account.bank_account_id, sourceId: source,
@@ -540,7 +554,7 @@ function importBankBatchBody(db, options = {}) {
             accountSetId: setId, bankAccountId: scope.account.bank_account_id, batchId: batch,
             rowIndex: row.rowNumber, rowSha256: rowSha, rowFingerprint: row.rowFingerprint,
             status: "ambiguity_pending", ambiguityId: Number(ambiguity.id),
-            note: "no-stable-bank-ref-id:suspected-duplicate",
+            note: row.refId ? 'earlier-row-without-bank-ref:suspected-duplicate' : 'no-stable-bank-ref-id:suspected-duplicate',
           });
           ambiguousRows += 1;
           continue;
@@ -577,6 +591,7 @@ function importBankBatchBody(db, options = {}) {
           ambiguousRows,
           transactionIds: created,
           noNewTransactions: false,
+          ...(reviewed && {statement: {...reviewed.statement, initialStatus: status}}),
         },
       });
       appendAuditEvent(db, {
@@ -639,7 +654,7 @@ function importBankBatchBody(db, options = {}) {
 
 function replayFileBatch(db, {
   scope, earlier, batchId, period, mappingFingerprint, normalizationVersion, preview,
-  existingBatch = null, priorAttempts = 1,
+  existingBatch = null, priorAttempts = 1, reviewed = null,
 }) {
   const setId = scope.setId;
   const accountId = scope.account.bank_account_id;
@@ -703,6 +718,7 @@ function replayFileBatch(db, {
       noNewTransactions: true,
       reusedRows,
       ambiguousRows,
+      ...(reviewed && {statement: {...reviewed.statement, initialStatus: status}}),
     },
     replayOfBatch: earlier.batch_id,
   });
@@ -1433,6 +1449,7 @@ function resolveAmbiguityBody(db, options = {}) {
       });
     }
     const candidates = parseJson(ambiguity.candidate_transaction_ids, []).map(Number);
+    const originalFields = statementAmbiguityFields(db, ambiguity);
     let transactionId;
     if (decision === "same") {
       const explicit = options.transactionId === undefined || options.transactionId === null
@@ -1452,8 +1469,10 @@ function resolveAmbiguityBody(db, options = {}) {
           expectedSourceId: ambiguity.source_id, actualSourceId: txn.source_id,
         });
       }
+      verifyStatementResolution(db, ambiguity, originalFields, txn);
       transactionId = target;
     } else {
+      verifyStatementResolution(db, ambiguity, originalFields, null);
       const txn = insertTransaction(db, {
         accountSetId: scope.setId,
         bankAccountId: scope.account.bank_account_id,
@@ -1464,8 +1483,8 @@ function resolveAmbiguityBody(db, options = {}) {
         direction: ambiguity.direction,
         amountCents: Number(ambiguity.amount_cents),
         summary: ambiguity.summary,
-        bankRefId: null,
-        balanceAfterCents: null,
+        bankRefId: originalFields?.refId ?? null,
+        balanceAfterCents: originalFields?.balanceCents ?? null,
         contentFingerprint: ambiguity.content_fingerprint,
         rowFingerprint: ambiguity.row_fingerprint,
         batchId: ambiguity.batch_id,
@@ -2021,22 +2040,22 @@ export function readBankAudit(db, options = {}) {
 }
 
 // 固定公开准入包含看似查询的入口实际产生的刷新副作用。
-function auditedBankCall(db,action,entry,body,options) {
- try{return auditedBankCallBody(db,action,entry,body,options);}catch(error){
+function auditedBankCall(db,action,entry,body,options,rebuild) {
+ try{return auditedBankCallBody(db,action,entry,body,options,rebuild);}catch(error){
   const fact=operationErrorEvidence(error);
   if(fact?.applied==='unknown'&&auditConnectionQuarantined(db)) {error.code='bank_transaction_rollback_failed';error.message='事务回滚未确认，失败审计未写入；须核对本机现场';error.auditRecorded=false;error.auditFailure='事务回滚未确认，失败审计未写入';}
   else if(error?.code==='bank_transaction_conflict'){error.auditRecorded=false;error.auditFailure='调用方事务仍在进行，本次失败审计未写入';}
   throw error;
  }
 }
-function auditedBankCallBody(db,action,entry,body,options) {
+function auditedBankCallBody(db,action,entry,body,options,rebuild) {
  assertBankPublicAdmission(db);
  options=copyDomainRequest(options,{bankStatementCents:true});
  const setId=positiveInt(options.accountSetId,'account_set_id_invalid','账套 ID');
  assertBankSchemaReady(db);if(!db.prepare('SELECT 1 FROM account_sets WHERE id=?').get(setId))throw bankError('account_set_not_found','账套不存在');
  const request={...options,entry};for(const key of ['statementOpenCents','statementCloseCents'])if(typeof request[key]==='bigint')request[key]=request[key].toString();
  let changed=false;
- return runDomainOperation(db,{action,scope:{kind:'account_set',value:setId},request,classify:()=>changed?'succeeded':'no_change',refs:v=>{
+ return runDomainOperation(db,{action,scope:{kind:'account_set',value:setId},request,rebuild,classify:()=>changed?'succeeded':'no_change',refs:v=>{
   const refs=options.bankAccountId?[{type:'bank_account_key',keyDigest:auditCanonicalDigest([options.accountSetId,options.bankAccountId])}]:[];
   for(const [type,id] of [['bank_match',v?.match?.matchId],['bank_ambiguity',v?.ambiguity?.ambiguityId],['bank_reconcile_run',v?.reconcileRunId]])if(Number.isSafeInteger(id)&&id>0)refs.push({type,id});
   for(const id of new Set(v?.transactionIds??[]))refs.push({type:'bank_transaction',id});
@@ -2045,6 +2064,36 @@ function auditedBankCallBody(db,action,entry,body,options) {
 }
 export function registerBankAccount(db,options={}) {return auditedBankCall(db,'bank.account.register','registerBankAccount',registerBankAccountBody,options);}
 export function importBankBatch(db,options={}) {return auditedBankCall(db,'bank.import','importBankBatch',importBankBatchBody,options);}
+
+// 已持写锁的审计事务再次核对原件与每笔决定，受信本地入口不能传入预检断言代替这里的读账。
+export function importReviewedBankRows(db, options) {
+  function receipt(batch, operationId) {
+    const source = batch?.result?.statement;
+    if (!source) throw bankError('bank_statement_receipt_unavailable', '找不到原件导入回执');
+    const sameBatch = source.operationId !== operationId;
+    const replay = sameBatch || Boolean(batch.replayOfBatch);
+    return {
+      replay,
+      ...(replay && {replayKind: sameBatch ? 'same-batch' : 'same-file-new-batch'}),
+      batch: {
+        accountSetId: batch.accountSetId, bankAccountId: batch.bankAccountId, batchId: batch.batchId,
+        sourceId: batch.sourceId, period: batch.period, currency: batch.currency, status: source.initialStatus,
+        rowCount: batch.rowCount, importedRows: batch.importedRows, reusedRows: batch.reusedRows,
+        ambiguousRows: batch.ambiguousRows, contentSha256: batch.contentSha256,
+        mappingFingerprint: batch.mappingFingerprint, result: batch.result,
+      },
+      transactionIds: replay ? [] : batch.result.transactionIds ?? [],
+    };
+  }
+  return auditedBankCall(db, 'bank.import', 'importReviewedBankRows', (connection, checked) => {
+    const review = compareStatementRows(connection, checked, previewBankImport(connection, checked));
+    requireStatementConfirmation(review.view, checked.confirmDigest);
+    const {operationId} = currentDomainOperationMetadata(connection);
+    review.statement.operationId = operationId;
+    const result = importBankBatchBody(connection, checked, review);
+    return receipt(result.batch, operationId);
+  }, options, saved => receipt(batchView(db, getBatch(db, options)), saved.operationId));
+}
 export function refreshMatchStates(db,options={}) {options=copyDomainRequest(options,{bankStatementCents:true});if(options.persist===false)return refreshMatchStatesBody(db,options);return auditedBankCall(db,'bank.refresh','refreshMatchStates',refreshMatchStatesBody,options);}
 export function listTransactionsView(db,options={}) {return auditedBankCall(db,'bank.refresh','listTransactionsView',listTransactionsViewBody,options);}
 export function listCandidates(db,options={}) {return auditedBankCall(db,'bank.refresh','listCandidates',listCandidatesBody,options);}

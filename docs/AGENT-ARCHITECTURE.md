@@ -10,6 +10,22 @@
 
 显式选择内置后端并绑定账套后，宿主用已核实的 SQLite 连接维护科目、期初、资产、辅助核算、凭证和期末状态。写入沿用原业务的操作号、事务和审计，工作台下次查账即可读到结果。工作台签发的银行 `draftRef` 继续由签发进程验证和消费。银行 CLI 可独立导入本机资料，两端按流水编号核对已入库的结果。[宿主写入](../06-workbench/server/finance-builtin-writes.mjs) · [银行草稿](../06-workbench/server/bank-local-drafts.mjs)
 
+### 银行流水原件
+
+会计在本机选定已登记的银行账户和期间。Excel 通过工作表及行号定位，PDF 和照片通过页、行及坐标定位。程序先预览新增、已存在、疑似重复和无法辨认的项目。金额或方向无法确定时整批待核。导入时终端展示同一份预览，操作者输入 `IMPORT` 后由现有银行事务落库。批次保留原件的 SHA-256 和各行位置，工作台随后可查询同一账套的流水。[原件读取](../06-workbench/server/bank-statement-source.mjs) · [账库核对](../06-workbench/server/bank-statement-book.mjs)
+
+在 `06-workbench` 目录运行以下命令，将示例参数替换为所选账库、已登记来源和本机原件。将 `import-preview` 改为 `import` 即可在本机核对并提交。工作簿中有多张流水表时用 `--sheet` 指定表名。银行自定义表头可用 `--mapping` 指定日期、收入和支出或金额与方向的对应列。
+
+```powershell
+node scripts/bank-reconcile.mjs import-preview --db 'D:/账务/workbench.db' --account-set 1 --bank-account BANK01 --source STMT --period 2026-01 --statement 'D:/原件/一月流水.pdf' --format text
+```
+
+网银登录预留在资料获取端。未来取得的结单按同一输入约定提供原件字节和文件格式，读取器自行核对摘要。当前入口读取本地文件，原件及识别明细留在本机。
+
+原图数字的小数点可能被 OCR 漏读。图片或扫描件的非零发生额缺少两位小数时，终端请操作者对照原页重录金额。批次同时保存该位置的 OCR 读数与人工核实值。若模糊的是日期、流水号或收支列，请换用清晰原件后重新预检。
+
+`.xlsx` 使用工作台自带的 JavaScript 依赖。`.xls` 需要本机 Python 与 `xlrd`，PDF 和图片使用本机 Python、`pdfplumber`、`pypdfium2` 和 Pillow。照片及扫描页还需可用的本机 OCR 语言包。可用 `FINANCE_PYTHON_PATH` 指定已安装依赖的 Python。
+
 已显式创建的账库可以在工作台关闭时首次建账。正式追加期初前先绑定企业与账套；新宿主在进入增量导入事务前登记实际打开的账库文件。预检、正式提交、同一批次的重试沿用原导入流程，返回的账套号由真实入库结果确定。[建账与导入范围](../06-workbench/server/finance-builtin-imports.mjs) · [首次建账与冷启动重试](../06-workbench/test/workspace-database-lifecycle.test.mjs)
 
 内置宿主重启后，用原操作号和原资料重试增量导入时，服务从同一账库核对已提交的审计回执、导入批次和入账记录。还原的结果与原回执摘要一致时，返回首次写入的笔数。换操作号重试同一批资料时，返回此次新增 0 笔。证据不足时回执标明需要核对。[增量导入](../06-workbench/server/import-incremental.mjs) · [批次回执核验](../06-workbench/server/import-batch-receipt.mjs)

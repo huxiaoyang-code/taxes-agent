@@ -115,6 +115,8 @@ MCP 运行源码进入工作台的唯一导入目标是[内部门面](../06-work
 
 ## 银行对账与辅助核算
 
+- 本机银行原件预检和人工确认导入由 [银行 CLI](../06-workbench/scripts/bank-reconcile.mjs) 的 `import-preview/import --statement` 提供。[原件映射](../06-workbench/server/bank-statement-source.mjs)将 [Excel 单元格](../06-workbench/server/bank-statement-excel.mjs)及 [PDF、照片](../06-workbench/server/bank-statement-visual.mjs)对回原位置。[账库预检和提交](../06-workbench/server/bank-statement-book.mjs)复用原有流水、批次、审计和事务。[多格式 CLI 验收](../06-workbench/test/bank-statement-cli.test.mjs)核对真实文件、取消、确认和重复导入。
+
 - 银行导入 / 对账：[bank-import.mjs](../06-workbench/server/bank-import.mjs) 的 `parseBankCsv`；[bank-reconciliation.mjs](../06-workbench/server/bank-reconciliation.mjs) 的 `previewBankImport`、`confirmMatch`；命令行入口（CLI）：[bank-reconcile.mjs](../06-workbench/scripts/bank-reconcile.mjs)。
 - 辅助核算：[auxiliary-accounting.mjs](../06-workbench/server/auxiliary-accounting.mjs) 的 `auxiliaryLedger`、`replaceAuxiliaryAllocations`；命令行入口（CLI）：[local-auxiliary.mjs](../06-workbench/scripts/local-auxiliary.mjs)。
 - 测试：[bank-import](../06-workbench/test/bank-import.test.mjs)、[bank-reconciliation](../06-workbench/test/bank-reconciliation.test.mjs)、[bank-http](../06-workbench/test/bank-http.test.mjs)、[auxiliary-accounting](../06-workbench/test/auxiliary-accounting.test.mjs)、[auxiliary-model-boundary](../06-workbench/test/auxiliary-model-boundary.test.mjs)。

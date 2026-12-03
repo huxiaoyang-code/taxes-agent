@@ -1,0 +1,255 @@
+import {after, before, test} from 'node:test';
+import assert from 'node:assert/strict';
+import {createHash} from 'node:crypto';
+import {spawnSync} from 'node:child_process';
+import {mkdirSync, mkdtempSync, rmSync} from 'node:fs';
+import {join} from 'node:path';
+import {fileURLToPath} from 'node:url';
+import {backup, DatabaseSync} from 'node:sqlite';
+import {withRequestMetadata} from '../server/local-audit-coordinator.mjs';
+import {previewStatementBook, importStatementBook} from '../server/bank-statement-book.mjs';
+import {claimFreshDatabase, initializeFreshDatabaseCore, ensureBankSchema} from '../server/bank-storage.mjs';
+import {registerBankAccount, importBankBatch, listBatchesView, resolveAmbiguity} from '../server/bank-reconciliation.mjs';
+
+const parent = fileURLToPath(new URL('../../.agent-runs/', import.meta.url));
+mkdirSync(parent, {recursive: true});
+const directory = mkdtempSync(join(parent, 'bank-statement-book-'));
+const file = join(directory, 'workbench.db');
+process.env.WORKBENCH_DATA_DIR = directory;
+process.env.FINANCE_DATABASE_PATH = file;
+let db, setId, otherSet;
+const bankAccountId = 'SYN-BANK', sourceId = 'SYN-BANK-EXPORT', period = '2026-01';
+const mapping = {columns: {date: 'date', amount: 'amount', direction: 'flow', refId: 'reference'},
+  amountMode: 'amount_direction', directionLabels: {inflow: ['in'], outflow: ['out']}, currency: 'CNY'};
+const sha = text => createHash('sha256').update(text).digest('hex');
+const count = table => db.prepare(`SELECT count(*) AS n FROM ${table}`).get().n;
+const act = (operationId, fn) => withRequestMetadata({operationId, actor: 'cli'}, fn);
+
+before(async () => {
+  const seed = claimFreshDatabase({dbPath: file});
+  ({db} = await initializeFreshDatabaseCore(seed));
+  await ensureBankSchema(db, {dbPath: file, receipt: seed});
+  const {createAccountSet} = await import('../server/accounting.mjs');
+  const makeSet = key => createAccountSet({enterprise: {enterpriseKey: key}, name: key, start_period: period}).id;
+  setId = makeSet('SYN-STATEMENT-A');
+  otherSet = makeSet('SYN-STATEMENT-B');
+  for (const accountSetId of [setId, otherSet]) registerBankAccount(db, {accountSetId, bankAccountId, sourceId, glAccountCode: '1002'});
+});
+
+after(() => {
+  db?.close();
+  rmSync(directory, {recursive: true, force: true, maxRetries: 5, retryDelay: 50});
+});
+
+function item(batchId, lines, source = batchId) {
+  return {
+    accountSetId: setId, bankAccountId, sourceId, period, batchId, mapping,
+    csvText: ['date,amount,flow,reference', ...lines].join('\n'),
+    statement: {sha256: sha(source), format: 'pdf', locations: lines.map((_, i) => ({page: 1, line: i + 4, bbox: [10, i * 20, 300, i * 20 + 14], unit: 'pt', ocr: false}))},
+  };
+}
+
+test('只读预检绑定原件、物理账库、企业和批次；缺少确认或更换任一目标不能写入', async () => {
+  const request = item('binding', ['2026-01-04,93.27,in,SYN-001']);
+  const tables = ['bank_batches', 'bank_transactions', 'bank_audit_events', 'audit_operations'];
+  const before = tables.map(count);
+  const initial = previewStatementBook(db, request);
+  assert.equal(initial.ok, true);
+  assert.deepEqual([initial.rows[0].date, initial.rows[0].direction, initial.rows[0].amountCents, initial.rows[0].status], ['2026-01-04', 'inflow', 9327, 'new']);
+  assert.deepEqual(initial.rows[0].location, request.statement.locations[0]);
+  assert.throws(() => importStatementBook(db, request), {code: 'bank_statement_confirmation_required'});
+  const confirmed = {...request, confirmDigest: initial.confirmDigest};
+  for (const change of [{batchId: 'binding-other'}, {accountSetId: otherSet}, {period: '2026-02'},
+    {csvText: request.csvText.replace('93.27', '93.28')}, {statement: {...request.statement, sha256: sha('other')}},
+    {statement: {...request.statement, locations: [{page: 2, line: 4}]}}]) {
+    assert.throws(() => importStatementBook(db, {...confirmed, ...change}), {code: 'bank_statement_confirmation_changed'});
+  }
+  assert.throws(() => previewStatementBook(db, {...request, sourceId: 'OTHER'}), {code: 'bank_statement_source_mismatch'});
+  const clone = join(directory, 'copied.db');
+  await backup(db, clone);
+  const copy = new DatabaseSync(clone);
+  try {
+    assert.throws(() => importStatementBook(copy, confirmed), {code: 'bank_statement_confirmation_changed'});
+    for (const missing of ['import_enterprise_account_sets', 'audit_database_instances']) {
+      copy.exec('BEGIN');
+      try {
+        copy.exec(`ALTER TABLE ${missing} RENAME TO old_${missing}`);
+        assert.throws(() => previewStatementBook(copy, request), {code: 'bank_statement_target_unbound'});
+      } finally { copy.exec('ROLLBACK'); }
+    }
+  }
+  finally { copy.close(); }
+  assert.deepEqual(tables.map(count), before);
+});
+
+test('同原件换批次、同一操作重启重放只留一笔，原页和行可从批次读回', () => {
+  const request = item('posted', ['2026-01-07,57.31,out,SYN-002']);
+  Object.assign(request.statement.locations[0], {ocr: true, verifiedAmounts: [{field: 'amount', observed: '57 31', confirmed: '57.31'}]});
+  const confirmDigest = previewStatementBook(db, request).confirmDigest;
+  const result = act('statement-book-first', () => importStatementBook(db, {...request, confirmDigest}));
+  assert.equal(result.batch.importedRows, 1);
+  assert.equal(result.batch.contentSha256, request.statement.sha256);
+  assert.deepEqual(result.batch.result.statement.locations, request.statement.locations);
+  const after = count('bank_transactions');
+  const entry = new URL('../server/bank-statement-book.mjs', import.meta.url).href;
+  const coordinator = new URL('../server/local-audit-coordinator.mjs', import.meta.url).href;
+  const program = `import {readFileSync} from 'node:fs';import {DatabaseSync} from 'node:sqlite';
+    import {importStatementBook} from ${JSON.stringify(entry)}; import {withRequestMetadata} from ${JSON.stringify(coordinator)};
+    const db = new DatabaseSync(process.argv[1]);db.exec('PRAGMA foreign_keys=ON');
+    try { console.log(JSON.stringify(withRequestMetadata({operationId:'statement-book-first',actor:'cli'}, () => importStatementBook(db, JSON.parse(readFileSync(0,'utf8')))))); } finally {db.close();}`;
+  const cold = spawnSync(process.execPath, ['--input-type=module', '-e', program, file], {encoding: 'utf8', input: JSON.stringify({...request, confirmDigest})});
+  assert.equal(cold.status, 0, cold.stderr);
+  assert.deepEqual(JSON.parse(cold.stdout), result);
+  const next = {...request, batchId: 'replay-file'};
+  const preview = previewStatementBook(db, next);
+  assert.equal(preview.rows[0].status, 'duplicate');
+  const replay = importStatementBook(db, {...next, confirmDigest: preview.confirmDigest});
+  assert.equal(replay.replayKind, 'same-file-new-batch');
+  assert.equal(replay.batch.importedRows, 0);
+  assert.equal(count('bank_transactions'), after);
+  const history = listBatchesView(db, request).find(batch => batch.batchId === 'replay-file');
+  assert.deepEqual(history.result.statement.locations, request.statement.locations);
+});
+
+test('原件金额核验记录限制字段、长度和小数位，变更已核对金额须重新确认', () => {
+  const request = item('observed-amount', ['2026-01-07,93.27,in,SYN-OCR']);
+  const place = request.statement.locations[0];
+  place.ocr = true;
+  const entry = {field: 'amount', observed: '9327', confirmed: '93.27'};
+  place.verifiedAmounts = [entry];
+  const seen = previewStatementBook(db, request);
+  assert.deepEqual(seen.rows[0].location.verifiedAmounts, [entry]);
+  place.verifiedAmounts = [{...entry, observed: '93.'}];
+  assert.deepEqual(previewStatementBook(db, request).rows[0].location.verifiedAmounts, place.verifiedAmounts);
+  place.verifiedAmounts = [{...entry, observed: '93270'}];
+  assert.throws(() => importStatementBook(db, {...request, confirmDigest: seen.confirmDigest}), {code: 'bank_statement_confirmation_changed'});
+  for (const entries of [null, [entry, entry], Array(5).fill(entry), [{...entry, field: 'summary'}],
+    [{...entry, observed: '9x327'}], [{...entry, observed: '9'.repeat(33)}], [{...entry, confirmed: '93.2'}],
+    [{...entry, confirmed: '3'.repeat(30) + '.00'}]]) {
+    place.verifiedAmounts = entries;
+    assert.throws(() => previewStatementBook(db, request), {code: 'bank_statement_location_invalid'});
+  }
+});
+
+test('两笔无稳定号的同文件相似行保留给人确认；不同原件相同特征进入原有歧义队列', () => {
+  const lines = Array(2).fill('2026-01-08,6.54,in,');
+  const request = item('two-lines', lines);
+  const preview = previewStatementBook(db, request);
+  assert.deepEqual(preview.rows.map(row => [row.status, row.similarRowsInFile]), [['new', 2], ['new', 2]]);
+  const first = importStatementBook(db, {...request, confirmDigest: preview.confirmDigest});
+  assert.equal(first.batch.importedRows, 2);
+  const after = count('bank_transactions');
+  const next = item('suspected', lines.slice(0, 1), 'another physical original');
+  const suspected = previewStatementBook(db, next);
+  assert.equal(suspected.rows[0].status, 'suspected');
+  assert.equal(suspected.rows[0].candidateCount, 2);
+  const pending = importStatementBook(db, {...next, confirmDigest: suspected.confirmDigest});
+  assert.equal(pending.batch.ambiguousRows, 1);
+  assert.equal(count('bank_transactions'), after);
+  const changed = {...request, batchId: 'reinterpreted', csvText: request.csvText.replaceAll('6.54', '7.54')};
+  assert.equal(previewStatementBook(db, changed).errors[0].code, 'bank_statement_interpretation_changed');
+});
+
+test('同 PDF 不会因 OCR 行号完全漂移而重复入库，同 Excel 可分别导入互不相同的工作表', () => {
+  const paper = item('same-pdf', ['2026-01-12,26.82,in,']);
+  importStatementBook(db, {...paper, confirmDigest: previewStatementBook(db, paper).confirmDigest});
+  const moved = {...paper, batchId: 'moved-line', csvText: paper.csvText.replace('26.82','28.62'),
+    statement: {...paper.statement, locations: [{page: 7, line: 400}]}};
+  assert.equal(previewStatementBook(db, moved).errors[0].code, 'bank_statement_interpretation_changed');
+  const sheet = (batchId, name, amount) => {
+    const x = item(batchId, [`2026-01-13,${amount},out,`], 'one workbook');
+    x.statement = {sha256: x.statement.sha256, format: 'xlsx', locations: [{sheet: name, row: 3}]};
+    return x;
+  };
+  for (const request of [sheet('sheet-one', '账户明细一', '3.57'), sheet('sheet-two', '账户明细二', '6.81')]) {
+    const view = previewStatementBook(db, request);
+    assert.equal(view.rows[0].status, 'new');
+    assert.equal(importStatementBook(db, {...request, confirmDigest: view.confirmDigest}).batch.importedRows, 1);
+  }
+  const changed = sheet('new-row', '账户明细一', '9.45');
+  changed.statement.locations[0].row = 72;
+  assert.equal(previewStatementBook(db, changed).errors[0].code, 'bank_statement_interpretation_changed');
+});
+
+test('跨格式同日同向同额且有一侧缺流水号：人工 same 复用原流水，distinct 保留新流水号、余额，重复判定不占两笔', () => {
+  function source(batchId, date, reference, memo, balance) {
+    const q = item(batchId, []);
+    q.mapping = {...mapping, columns: {...mapping.columns, summary: 'memo', balance: 'balance'}};
+    q.csvText = `date,amount,flow,reference,memo,balance\n${date},27.36,in,${reference},${memo},${balance}`;
+    q.statement = {sha256: sha(batchId), format: reference ? 'xlsx' : 'png',
+      locations: [reference ? {sheet: '账户明细', row: 4} : {page: 1, line: 4}]};
+    return q;
+  }
+  function submit(q, expected) {
+    const view = previewStatementBook(db, q);
+    assert.equal(view.rows[0].status, expected);
+    assert.equal(view.ok, true);
+    return importStatementBook(db, {...q, confirmDigest: view.confirmDigest});
+  }
+  function decision(q, how, transactionId) {
+    const {id} = db.prepare('SELECT id FROM bank_ambiguities WHERE batch_id=?').get(q.batchId);
+    return resolveAmbiguity(db, {accountSetId: setId, bankAccountId, ambiguityId: id, decision: how, transactionId, reason: '合成原件复核'});
+  }
+  const original = source('photo-without-ref', '2026-01-14', '', '到 账', '103.74');
+  const first = submit(original, 'new').transactionIds[0];
+  const numbered = source('xlsx-later', '2026-01-14', 'SYN-LATER-101', '到账', '103.74');
+  const another = source('xlsx-another', '2026-01-14', 'SYN-LATER-101', '到账', '103.74');
+  assert.equal(submit(numbered, 'suspected').batch.importedRows, 0);
+  submit(another, 'suspected');
+  assert.equal(decision(numbered, 'same', first).resolved, true);
+  assert.throws(() => decision(another, 'distinct'), {code: 'bank_statement_reference_bound'});
+  assert.equal(decision(another, 'same', first).resolved, true);
+  const originalRow = db.prepare('SELECT bank_ref_id, summary FROM bank_transactions WHERE id=?').get(first);
+  assert.equal(originalRow.bank_ref_id, null);
+  assert.equal(originalRow.summary, '到 账');
+  assert.equal(submit(source('other-copy', '2026-01-14', 'SYN-LATER-101', '到账', '103.74'), 'duplicate').batch.reusedRows, 1);
+  assert.equal(submit(source('different-stable-id', '2026-01-14', 'SYN-LATER-102', '到账', '103.74'), 'new').batch.importedRows, 1);
+
+  const next = source('photo-to-distinguish', '2026-01-15', '', '清 算', '57.92');
+  submit(next, 'new');
+  const separate = source('xlsx-distinct', '2026-01-15', 'SYN-DIFFERENT', '清算', '85.28');
+  const secondPending = source('xlsx-distinct-copy', '2026-01-15', 'SYN-DIFFERENT', '清算', '85.28');
+  submit(separate, 'suspected');
+  submit(secondPending, 'suspected');
+  assert.equal(decision(separate, 'distinct').resolved, true);
+  const added = db.prepare('SELECT id, balance_after_cents, bank_ref_id FROM bank_transactions WHERE bank_ref_id=?').get('SYN-DIFFERENT');
+  assert.equal(added.balance_after_cents, 8528);
+  assert.throws(() => decision(secondPending, 'distinct'), {code: 'bank_statement_reference_bound'});
+  assert.equal(decision(secondPending, 'same', added.id).resolved, true);
+});
+
+test('预览后另一入口已写入，旧确认失效；稳定流水号的金额冲突、坏行不允许部分提交', () => {
+  const request = item('stale', ['2026-01-09,40.01,out,SYN-003']);
+  const first = previewStatementBook(db, request);
+  const {statement, ...legacy} = request;
+  importBankBatch(db, {...legacy, batchId: 'csv-first'});
+  assert.throws(() => importStatementBook(db, {...request, confirmDigest: first.confirmDigest}), {code: 'bank_statement_confirmation_changed'});
+  assert.equal(previewStatementBook(db, request).rows[0].status, 'duplicate');
+  const edit = item('conflict', ['2026-01-09,40.02,out,SYN-003']);
+  const conflict = previewStatementBook(db, edit);
+  assert.equal(conflict.rows[0].status, 'conflict');
+  assert.equal(conflict.errors[0].code, 'source_transaction_content_changed');
+  assert.equal(conflict.confirmDigest, null);
+  const bad = item('bad', ['2026-01-09,10,in,', '2026-01-09,?,in,']);
+  const invalid = previewStatementBook(db, bad);
+  assert.equal(invalid.ok, false);
+  assert.deepEqual(invalid.errors[0].location, bad.statement.locations[1]);
+  assert.equal(invalid.confirmDigest, null);
+});
+
+test('导入中途失败整批回滚，失败批次记录实际原件摘要，解除故障后按原预览重试', () => {
+  const request = item('rollback', ['2026-01-10,12.01,in,SYN-004', '2026-01-11,9.64,out,SYN-005']);
+  const confirmDigest = previewStatementBook(db, request).confirmDigest;
+  const savedCount = count('bank_transactions');
+  db.exec(`CREATE TEMP TRIGGER statement_test_failure BEFORE INSERT ON bank_transactions
+    WHEN NEW.bank_ref_id='SYN-005' BEGIN SELECT RAISE(ABORT,'synthetic'); END;`);
+  try { assert.throws(() => importStatementBook(db, {...request, confirmDigest})); }
+  finally { db.exec('DROP TRIGGER statement_test_failure'); }
+  assert.equal(count('bank_transactions'), savedCount);
+  const failed = listBatchesView(db, request).find(batch => batch.batchId === request.batchId);
+  assert.equal(failed.status, 'failed');
+  assert.equal(failed.contentSha256, request.statement.sha256);
+  const result = importStatementBook(db, {...request, confirmDigest});
+  assert.equal(result.batch.importedRows, 2);
+  assert.equal(count('bank_transactions'), savedCount + 2);
+});

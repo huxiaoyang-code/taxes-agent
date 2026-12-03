@@ -1,0 +1,292 @@
+// 把操作者选定的本机原件转换为银行组件已有的逐行输入。原文件的字节摘要和位置另外保留。
+import { createHash } from 'node:crypto';
+import { openSync, closeSync, fstatSync, readSync } from 'node:fs';
+import { extname } from 'node:path';
+import { BANK_CSV_LIMITS, formatCents, normalizeBankRow, normalizeMapping, parseDateByFormat } from './bank-import.mjs';
+import { readBankExcelTables } from './bank-statement-excel.mjs';
+import { readBankVisualTables } from './bank-statement-visual.mjs';
+
+const excelTypes = new Set(['.xlsx', '.xls']);
+const visualTypes = new Set(['.pdf', '.png', '.jpg', '.jpeg']);
+const maxOriginalBytes = 24 * 1024 * 1024;
+
+export function statementError(code, message, details) {
+  return Object.assign(new Error(message), { code, details });
+}
+
+export function readStatementBytes(path) {
+  const extension = extname(path).toLowerCase();
+  if (!excelTypes.has(extension) && !visualTypes.has(extension)) {
+    throw statementError('statement_format_unsupported', '请选择 PDF、Excel、PNG 或 JPEG 银行流水原件。');
+  }
+  let fd;
+  try {
+    fd = openSync(path, 'r');
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.size < 1 || stat.size > maxOriginalBytes) {
+      throw statementError('statement_file_size_invalid', '原件必须是非空普通文件，最大 24 MiB。');
+    }
+    const bytes = Buffer.alloc(stat.size);
+    let offset = 0;
+    while (offset < bytes.length) {
+      const count = readSync(fd, bytes, offset, bytes.length - offset, null);
+      if (!count) throw statementError('statement_file_changed', '读取期间原件改变，请重新预检。');
+      offset += count;
+    }
+    if (fstatSync(fd).size !== bytes.length) throw statementError('statement_file_changed', '读取期间原件改变，请重新预检。');
+    return { bytes, extension, sha256: createHash('sha256').update(bytes).digest('hex') };
+  } catch (error) {
+    if (['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM', 'EISDIR'].includes(error.code)) {
+      throw statementError('statement_file_unavailable', '原件不存在或无法打开，请核对所选文件。');
+    }
+    throw error;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
+const labels = {
+  date: ['交易日期','交易时间','记账日期','记账时间','入账日期','日期','交易日','date','transaction date','posting date'],
+  debit: ['收入','收入金额','收入发生额','存入','存入金额','收款金额','inflow','deposit','deposits','money in'],
+  credit: ['支出','支出金额','支出发生额','支取','支取金额','取出金额','付款金额','outflow','withdrawal','withdrawals','money out'],
+  amount: ['交易金额','发生金额','发生额','金额','amount','transaction amount'],
+  signed: ['交易金额(收入为正支出为负)','金额(收入为正支出为负)','signed amount'],
+  direction: ['收付','收付标志','收支','收支方向','收付方向','交易方向','方向','direction'],
+  summary: ['摘要','交易摘要','用途','备注','summary','description','narrative'],
+  refId: ['流水号','交易流水号','银行流水号','交易序号','交易参考号','reference','reference number','transaction id','ref','refid'],
+  balance: ['余额','账户余额','交易后余额','账户交易后余额','balance','running balance'],
+  currency: ['币种','币别','货币','交易币种','币种代码','货币代码','currency','currency code','ccy'],
+};
+const standardHeading = value => String(value ?? '').normalize('NFKC').trim().toLowerCase().replace(/\s+/gu, '').replace(/[(](?:人民币元|人民币|元|cny)[)]$/u, '');
+const knownHeadings = new Map(Object.entries(labels).flatMap(([key, values]) => values.map(value => [standardHeading(value), key])));
+const directions = { inflow: ['收','收入','收款','入','入账','转入','存入','inflow','in','deposit'], outflow: ['付','支出','付款','出','出账','转出','支取','outflow','out','withdrawal'] };
+
+function layoutFor(cells, manual) {
+  const indices = new Map();
+  if (manual) {
+    for (const [key, title] of Object.entries(manual.columns)) {
+      const found = cells.flatMap((v, i) => String(v ?? '').trim() === title ? [i] : []);
+      if (!found.length) return null;
+      if (found.length > 1) return { problem:'statement_header_ambiguous' };
+      indices.set(key, found[0]);
+    }
+    return { indices, mapping:manual };
+  }
+  let ambiguous = false;
+  for (const [i, cell] of cells.entries()) {
+    const key = knownHeadings.get(standardHeading(cell));
+    if (!key) continue;
+    if (indices.has(key)) ambiguous = true;
+    indices.set(key, i);
+  }
+  if (!indices.has('date') || !['amount','signed','debit','credit'].some(k => indices.has(k))) return null;
+  const split = indices.has('debit') && indices.has('credit');
+  const directed = indices.has('amount') && indices.has('direction');
+  const signed = indices.has('signed');
+  if (ambiguous || Number(split) + Number(directed) + Number(signed) !== 1 ||
+      (split && (indices.has('amount') || indices.has('signed'))) ||
+      (!split && (indices.has('debit') || indices.has('credit'))) ||
+      (signed && (indices.has('amount') || indices.has('direction')))) {
+    return { problem:'statement_header_ambiguous' };
+  }
+  if (signed) {
+    indices.set('amount', indices.get('signed'));
+    indices.delete('signed');
+    indices.set('direction', cells.length);
+  }
+  const columns = Object.fromEntries([...indices.keys()].map(key => [key, key]));
+  const mapping = normalizeMapping({
+    columns, currency:'CNY', amountMode: split ? 'debit_credit' : 'amount_direction',
+    directionLabels: directions, negativeAmount:signed ? 'reverse_direction' : 'reject',
+    thousandsSeparator:',', allowCurrencySymbol:true,
+  });
+  return { indices, mapping:mapping.mapping, signed };
+}
+
+function normalizedDate(value) {
+  const text = String(value ?? '').normalize('NFKC').trim();
+  const match = /^(\d{4})[-/.年](\d{1,2})[-/.月](\d{1,2})日?(?:[ T](?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d)?)?$/.exec(text);
+  if (match) return [match[1], match[2].padStart(2,'0'), match[3].padStart(2,'0')].join('-');
+  return parseDateByFormat(text, 'YYYYMMDD').date ?? text;
+}
+
+function looksLikeTransaction(cells) {
+  const dateAt = cells.findIndex(value => /^\d{4}-\d{2}-\d{2}$/.test(normalizedDate(value)));
+  return dateAt !== -1 && cells.some((value, i) => i !== dateAt &&
+    /^[-+]?(?:[\d,]+)(?:\.\d{1,2})?$/.test(String(value ?? '').trim()));
+}
+
+function incompatibleUnit(cells) {
+  const values = cells.map(value => String(value ?? '').normalize('NFKC').trim()).filter(Boolean);
+  const label = /^(?:金额单位|货币单位|金额币种|单位|币种|币别|currency|unit)\s*(?::|=)\s*(.+)$/i;
+  const plainLabel = /^(?:金额单位|货币单位|金额币种|单位|币种|币别|currency|unit)[:=]?$/i;
+  for (const [i, value] of values.entries()) {
+    const unit = label.exec(value)?.[1] ?? (plainLabel.test(value) ? values[i+1] : undefined);
+    if (unit && !/^(?:元|人民币|人民币元|CNY|RMB|yuan)$/i.test(unit)) return true;
+  }
+  return false;
+}
+
+const canonicalHeaders = ['date','direction','amount','refId','summary','balance','currency'];
+const canonicalMapping = {
+  columns:Object.fromEntries(canonicalHeaders.map(key => [key,key])), amountMode:'amount_direction',
+  directionLabels:{ inflow:['inflow'], outflow:['outflow'] }, currency:'CNY', dateFormat:'YYYY-MM-DD',
+};
+const csvLine = cells => cells.map(v => '"' + String(v ?? '').replaceAll('"','""') + '"').join(',');
+const canonicalLine = row => csvLine([row.date, row.direction, formatCents(row.amountCents), row.refId, row.summary,
+  row.balanceCents === null ? '' : formatCents(row.balanceCents), row.currency]);
+
+const amountKey = (location, field) => [location.page,location.line,field].join('/');
+function checkOcrAmounts(cells, indices, location, verified, errors) {
+  if (!location.ocr) return location;
+  const checked = [];
+  for (const field of ['debit','credit','amount','balance']) {
+    const index = indices.get(field);
+    if (index === undefined) continue;
+    const text = String(cells[index] ?? '').trim().replace(/^(?:CNY|RMB|CN¥|￥|¥)\s*/i,'');
+    // 9327 和被 OCR 分开的「93 27」都可能漏读了 93.27 的点，须回原图确认。
+    const integerOrTenths = /^[+-]?(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d?)?$/.test(text);
+    const splitDigits = /^[+-]?\d+(?: +\d+)+(?:\.\d*)?$/.test(text);
+    if (text.length > 32 || !(integerOrTenths || splitDigits)) continue;
+    const observed = text;
+    if (field !== 'balance' && !/[1-9]/.test(observed)) continue;
+    const value = verified.get(amountKey(location,field));
+    if (value === undefined) {
+      errors.push({code:'statement_ocr_amount_review', location, field, observed});
+    } else {
+      if (!/^[+-]?\d{1,12}\.\d{2}$/.test(value)) throw statementError('statement_amount_invalid','请按原件以元输入金额并保留两位小数。');
+      cells[index] = value;
+      checked.push({field, observed, confirmed:value});
+    }
+  }
+  return checked.length ? {...location, verifiedAmounts:checked} : location;
+}
+
+/** 仅跳过明确标为页码或合计的非交易行。其他无法解释的行进入预检错误。 */
+function isFooter(cells) {
+  const values = cells.map(v => String(v ?? '').trim()).filter(Boolean);
+  if (!values.length) return true;
+  if (values.length === 1 && /^(?:第\s*\d+\s*页(?:\s*[/共]\s*\d+\s*页?)?|page\s+\d+(?:\s*(?:of|\/)\s*\d+)?)$/i.test(values[0])) return true;
+  return /^(?:本页合计|本期合计|合计|小计|总计|total|subtotal)[:：]?$/i.test(values[0]) &&
+    values.slice(1).every(v => /^[-+¥￥,.\d ]+$/.test(v));
+}
+
+export function projectStatementTables({ tables, issues = [] }, { period, mapping, sheet, headerRow } = {}, verified = new Map()) {
+  const locations = [], lines = [csvLine(canonicalHeaders)];
+  let manual;
+  if (mapping !== undefined) {
+    const checked = normalizeMapping(mapping);
+    if (!checked.ok) throw statementError('statement_mapping_invalid', '请检查银行列映射。', checked.errors);
+    manual = checked.mapping;
+  }
+  const selected = sheet === undefined ? tables : tables.filter(t => t.sheet === sheet);
+  if (sheet !== undefined && !selected.length) throw statementError('statement_sheet_missing', '找不到指定的银行工作表。');
+  const annotated = selected.map(t => {
+    const headers = new Map();
+    t.rows.forEach((row, i) => {
+      if (headerRow !== undefined && row.location.row !== headerRow) return;
+      const layout = layoutFor(row.cells, manual);
+      if (layout) headers.set(i, layout);
+    });
+    return { ...t, headers };
+  });
+  const sheets = annotated.filter(t => t.sheet !== undefined && t.headers.size);
+  const possibleSheets = annotated.filter(t => t.sheet !== undefined &&
+    (t.headers.size || t.rows.some(row => looksLikeTransaction(row.cells)) ||
+      (issues.some(issue => issue.location?.sheet === t.sheet) &&
+       t.rows.some(row => row.cells.some(v => /^\d{4}-\d{2}-\d{2}$/.test(normalizedDate(v)))))));
+  if (possibleSheets.length > 1) throw statementError('statement_sheet_ambiguous', '多个工作表可能含有银行流水，请用 --sheet 选择。', { sheets:possibleSheets.map(t => t.sheet) });
+  const activeTables = sheets.length ? sheets : annotated;
+  const activeNames = new Set(activeTables.map(t => t.sheet));
+  const errors = issues.filter(issue => issue.location?.sheet === undefined || activeNames.has(issue.location.sheet));
+  for (const table of activeTables) {
+    let layout;
+    if (!table.headers.size) {
+      errors.push({ code:'statement_header_missing', location:table.sheet !== undefined ? {sheet:table.sheet} : {page:table.page} });
+      continue;
+    }
+    for (const [i, row] of table.rows.entries()) {
+      if (table.headers.has(i)) {
+        layout = table.headers.get(i);
+        if (layout.problem) errors.push({ code:layout.problem, location:row.location });
+        continue;
+      }
+      if (!layout) {
+        if (incompatibleUnit(row.cells)) errors.push({code:'statement_currency_or_unit_unsupported', location:row.location});
+        // 页眉可包含打印日期。若页眉区出现独立交易日期和金额，必须人工复核。
+        if (looksLikeTransaction(row.cells)) {
+          errors.push({code:'statement_row_before_header', location:row.location});
+        }
+        continue;
+      }
+      if (layout.problem || isFooter(row.cells)) continue;
+      const cells = [...row.cells];
+      const {indices} = layout;
+      const dateIndex = indices.get('date');
+      const rawDate = String(cells[dateIndex] ?? '');
+      if (row.numericColumns?.includes(dateIndex) && !/^\d{4}-\d{2}-\d{2}$/.test(rawDate) &&
+          !(manual?.dateFormat === 'YYYYMMDD' && /^\d{8}$/.test(rawDate))) {
+        errors.push({code:'statement_excel_date_format', field:'date', location:row.location});
+        continue;
+      }
+      const wrongUnit = ['debit','credit','amount','balance'].find(field =>
+        indices.has(field) && row.nonMoneyColumns?.includes(indices.get(field)));
+      if (wrongUnit) {
+        errors.push({code:'statement_excel_amount_format', field:wrongUnit, location:row.location});
+        continue;
+      }
+      if (layout.signed) cells[indices.get('direction')] = 'inflow';
+      if (!manual) cells[dateIndex] = normalizedDate(cells[dateIndex]);
+      if (indices.has('refId') && row.numericColumns?.includes(indices.get('refId'))) {
+        errors.push({code:'statement_numeric_reference', field:'refId', location:row.location});
+        continue;
+      }
+      if (indices.has('currency')) {
+        const n = indices.get('currency');
+        if (['人民币','人民币元','RMB','CNY'].includes(String(cells[n] ?? '').trim().toUpperCase())) cells[n] = 'CNY';
+      }
+      const priorErrors = errors.length;
+      const location = checkOcrAmounts(cells, indices, row.location, verified, errors);
+      const normalized = normalizeBankRow({ cells, headerIndex:indices, mapping:layout.mapping, period });
+      if (!normalized.ok) {
+        const pendingFields = new Set(errors.slice(priorErrors).map(error => error.field));
+        for (const {field, code} of normalized.errors) {
+          if (!pendingFields.has(field)) errors.push({field, code, location:row.location});
+        }
+        continue;
+      }
+      if (errors.length !== priorErrors) continue;
+      locations.push(location);
+      lines.push(canonicalLine(normalized.row));
+      if (locations.length > BANK_CSV_LIMITS.maxRows) throw statementError('statement_row_limit', '单次导入的流水行数过多。');
+    }
+  }
+  if (!locations.length && !errors.length) errors.push({code:'statement_no_transactions'});
+  return { csvText:lines.join('\n'), mapping:canonicalMapping, locations, errors };
+}
+
+export async function extractBankStatement(source, options = {}, readAmounts) {
+  if (!Buffer.isBuffer(source.bytes) || !source.bytes.length || source.bytes.length > maxOriginalBytes) {
+    throw statementError('statement_file_size_invalid', '请选择非空且不超过 24 MiB 的原件。');
+  }
+  const sha256 = createHash('sha256').update(source.bytes).digest('hex');
+  if (source.sha256 !== undefined && source.sha256 !== sha256) {
+    throw statementError('statement_file_changed', '原件字节与所选文件摘要不一致。');
+  }
+  const excel = excelTypes.has(source.extension);
+  if (!excel && (options.sheet !== undefined || options.headerRow !== undefined)) {
+    throw statementError('statement_excel_option', '--sheet 和 --header-row 仅适用于 Excel。');
+  }
+  const parsed = excel ? await readBankExcelTables(source.bytes, source.extension, options) :
+    await readBankVisualTables(source.bytes, source.extension, options);
+  let projection = projectStatementTables(parsed, options);
+  if (readAmounts && projection.errors.length && projection.errors.every(issue => issue.code === 'statement_ocr_amount_review')) {
+    const values = await readAmounts(projection.errors);
+    if (!Array.isArray(values) || values.length !== projection.errors.length) throw statementError('statement_cancelled','本次金额尚未人工核实。');
+    const verified = new Map(projection.errors.map((issue,i) => [amountKey(issue.location,issue.field),values[i]]));
+    projection = projectStatementTables(parsed, options, verified);
+  }
+  const {csvText, mapping, locations, errors} = projection;
+  const format = source.extension === '.jpeg' ? 'jpg' : source.extension.slice(1);
+  return { csvText, mapping, errors, statement:{sha256, format, locations} };
+}
