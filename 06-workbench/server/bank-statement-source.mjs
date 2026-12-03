@@ -241,7 +241,14 @@ function headerAccounts(row, isTableHeader, accounts, errors) {
       else if (field.role === 'unclear') errors.push({code:'statement_bank_account_unverified', location:row.location});
     }
     if (role === 'unclear') errors.push({code:'statement_bank_account_unverified', location:row.location});
-    if (!isTableHeader && role === 'own' && !metadataHeading(row.cells[i+1])) {
+    if (isTableHeader || role !== 'own') continue;
+    const merged = row.mergedAccountNeighbors?.[i];
+    if (merged) {
+      for (const field of merged) {
+        if (field.role === 'other' || field.role === 'unclear') errors.push({code:'statement_bank_account_unverified',location:field.location});
+        else observeAccount(field.value, field.numeric, field.location, accounts, errors);
+      }
+    } else if (!metadataHeading(row.cells[i+1])) {
       observeAccount(row.cells[i+1], row.numericColumns?.includes(i+1), row.location, accounts, errors);
     }
   }
@@ -370,7 +377,7 @@ export function projectStatementTables({ tables, issues = [] }, { period, mappin
     manual = checked.mapping;
   }
   const annotated = tables.map(original => {
-    const t = scopeStatementAccountFields(original, cells => Boolean(layoutFor(cells, manual)));
+    const t = scopeStatementAccountFields(original, cells => Boolean(layoutFor(cells, manual)), metadataHeading);
     const headers = new Map();
     t.rows.forEach((row, i) => {
       if (headerRow !== undefined && row.location.row !== headerRow) return;
@@ -387,7 +394,8 @@ export function projectStatementTables({ tables, issues = [] }, { period, mappin
           const label = fieldLabel(fields[index]);
           return requiresConversionValue(label) ? [[index,label]] : [];
         });
-        layout.accountColumns = (row.accountLabels ?? row.cells).flatMap((cell, index) => statementAccountRole(cell) === 'own' ? [index] : []);
+        layout.accountColumns = (row.accountLabels ?? row.cells).flatMap((cell, index) =>
+          statementAccountRole(cell) === 'own' ? [[index,row.mergedColumnEnds?.[index] ?? index]] : []);
         layout.directionColumns = fields.flatMap((cell, index) => knownHeadings.get(standardHeading(cell)) === 'direction' ? [index] : []);
         headers.set(i, layout);
       }
@@ -450,7 +458,9 @@ export function projectStatementTables({ tables, issues = [] }, { period, mappin
         }
         continue;
       }
-      if (statementAccountRole(row.accountLabels?.[column] ?? label) === 'own') observeAccount(value, below.numericColumns?.includes(column), next, accounts, errors);
+      if (!row.mergedAccountNeighbors?.[column] && statementAccountRole(row.accountLabels?.[column] ?? label) === 'own') {
+        observeAccount(value, below.numericColumns?.includes(column), next, accounts, errors);
+      }
       if (isUnitHeading(label)) {
         if (unitValueInYuan(label,joinUnitParts(unitText(value)))) recordUnit(next, [label]);
         else {
@@ -545,8 +555,10 @@ export function projectStatementTables({ tables, issues = [] }, { period, mappin
       }
       if (titleUnitInvalid || headerUnitInvalid || layout.problem || isFooter(row.cells)) continue;
       const cells = [...row.cells];
-      for (const index of layout.accountColumns) {
-        observeAccount(cells[index], row.numericColumns?.includes(index), row.location, accounts, errors);
+      for (const [first,last] of layout.accountColumns) {
+        for (let index = first; index <= last && index < cells.length; index++) {
+          observeAccount(cells[index], row.numericColumns?.includes(index), row.location, accounts, errors);
+        }
       }
       const units = layout.unitColumns.map(index => joinUnitParts(unitText(cells[index]))).filter(Boolean);
       if (units.some(unit => !statedInYuan(unit)) ||

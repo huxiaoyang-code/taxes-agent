@@ -207,6 +207,78 @@ test('反向排版保留编号的真实位置，相邻两个角色共用一个�
     [proof(own,1),proof(other,1)]);
 });
 
+test('本方账号按合并区的右沿或下沿取原值，保留掩码、冲突及原值所在行', () => {
+  for (const [lastColumn,lastRow,valueColumn,valueRow] of [
+    [1,1,2,1], [0,2,1,1], [0,2,0,3], [1,2,2,1], [1,2,0,3],
+    [1,2,2,2], [1,2,1,3],
+  ]) {
+    for (const printed of [own,other,'******0287','',9931660287]) {
+      const label = {cells:['本方账号'], location:at(1),
+        ...(lastColumn && {mergedColumnEnds:{0:lastColumn}}), ...(lastRow > 1 && {mergedRowEnds:{0:lastRow}})};
+      const rows = [label];
+      const source = valueRow === 1 ? label : {cells:[],location:at(valueRow)};
+      if (printed !== '') source.cells[valueColumn] = String(printed);
+      if (typeof printed === 'number') source.numericColumns = [valueColumn];
+      if (source !== label && source.cells.length) rows.push(source);
+      const next = Math.max(valueRow,lastRow)+1;
+      if (printed === other) rows.push({cells:['我方卡号',own],location:at(next)});
+      rows.push({cells:['金额单位','人民币元'],location:at(next+1)},
+        {cells:head,location:at(next+2)}, {cells:transaction,location:at(next+3)});
+      const doc = project(rows);
+      const problem = printed === '******0287' || typeof printed === 'number';
+      assert.deepEqual(doc.errors, problem ? [{code:'statement_bank_account_unverified',location:at(valueRow)}] : []);
+      const expected = printed === own ? [proof(own,valueRow)] : printed === other ? [proof(other,valueRow),proof(own,next)] : [];
+      assert.deepEqual(doc.accountNumbers, expected);
+    }
+  }
+});
+
+test('合并账号标签不跨空格或交易表头借号，对手账号只归对手', () => {
+  for (const cells of [['本方账号','','','',other],['本方账号','','对方账号',other],['对手账号','',other]]) {
+    const rows = rowsOf([cells,head,transaction]);
+    rows[0].mergedColumnEnds = {0:1};
+    assert.deepEqual(project(rows).accountNumbers, []);
+    assert.deepEqual(project(rows).errors, []);
+  }
+  const rows = rowsOf([['本方账号'],head,[...transaction,other]]);
+  rows[0].mergedColumnEnds = {0:1};
+  assert.deepEqual(project(rows).accountNumbers, []);
+  assert.deepEqual(project(rows).errors, []);
+});
+
+test('同一合并标签旁的多个原值均参加核对，独立声明在自己的字段取值', () => {
+  const rows = rowsOf([['本方账号','',own],['','',other],['金额单位','人民币元'],head,transaction]);
+  rows[0].mergedColumnEnds = {0:1};
+  rows[0].mergedRowEnds = {0:2};
+  assert.deepEqual(project(rows).accountNumbers,[proof(own,1),proof(other,2)]);
+  rows[1].cells[2] = '******0509';
+  assert.deepEqual(project(rows).errors,[{code:'statement_bank_account_unverified',location:at(2)}]);
+  rows[0].cells[2] = '对方账号';
+  rows[1].cells[2] = other;
+  assert.deepEqual(project(rows).accountNumbers,[]);
+  assert.deepEqual(project(rows).errors,[]);
+  rows[0].cells = ['人民币活期存款账户','',own];
+  rows[1].cells = [];
+  assert.deepEqual(project(rows).accountNumbers,[proof(own,1)]);
+});
+
+test('反向印刷的合并账号仍能找到值的主格，交易表头按本方账号列覆盖的范围核对', () => {
+  for (const value of [own,'******0287']) {
+    const left = rowsOf([[value,'','本方账号'],head,transaction]);
+    left[0].mergedColumnEnds = {0:1,2:3};
+    const above = [{cells:[value],location:at(1),mergedRowEnds:{0:2},mergedColumnEnds:{0:1}},
+      {cells:['','本方账号'],location:at(3),mergedRowEnds:{1:4}}, {cells:head,location:at(5)},
+      {cells:transaction,location:at(6)}];
+    const column = rowsOf([[...head,'本方账号'],[...transaction,'',value]]);
+    column[0].mergedColumnEnds = {4:5};
+    for (const [rows, valueRow] of [[left,1],[above,1],[column,2]]) {
+      const result = project(rows);
+      assert.deepEqual(result.accountNumbers,value === own ? [proof(own,valueRow)] : []);
+      assert.deepEqual(result.errors,value === own ? [] : [{code:'statement_bank_account_unverified',location:at(valueRow)}]);
+    }
+  }
+});
+
 test('遮挡、尾号、数值单元格和无法判定归属的字段必须回看原件', () => {
   for (const metadata of [[['本方卡号：005631****509']], [['账号尾号', '0509']], [['关联方账户', other]],
     [['本方通道卡识别码', other]], [['Account suffix number', '0509']], [['第三方资料'], ['卡号', other]],
