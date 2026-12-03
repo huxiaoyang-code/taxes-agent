@@ -8,6 +8,7 @@ export const PAIR_CODE_FILES = Object.freeze([
   'offline-materials.mjs', 'offline-material-adapters.mjs', 'offline-material-store.mjs', 'offline-invoice-xlsx.mjs',
   'invoice-read-plan.mjs', 'source-read-plan.mjs', 'source-read-table.mjs', 'delivery-workbook.mjs',
   'bank-material-read-plan.mjs', 'bank-statement-account.mjs', 'bank-statement-units.mjs',
+  'bank-statement-source.mjs', 'bank-statement-workbook-layout.mjs',
   'offline-contracts.mjs', 'offline-bookkeeping.mjs', 'offline-voucher-rules.mjs', 'offline-task-planner.mjs',
   'material-completeness.mjs', 'customer-data-request.mjs', 'tax-calculation.mjs', 'tax-rule-registry.mjs',
   'enterprise-identity.mjs', 'import-storage.mjs', 'bank-import.mjs', 'money.mjs', 'accounting-profiles.mjs',

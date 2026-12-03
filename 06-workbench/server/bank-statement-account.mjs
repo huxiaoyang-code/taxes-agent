@@ -11,6 +11,13 @@ export function statementAccountDigest(value) {
   return createHash('sha256').update(digits).digest('hex');
 }
 
+export function statementAccountMismatches(accounts, registeredDigest) {
+  return accounts.filter(entry => entry.digest !== registeredDigest).map(entry => ({
+    code:registeredDigest ? 'statement_bank_account_mismatch' : 'statement_bank_account_unverified',
+    location:entry.location,
+  }));
+}
+
 const traditional = {帳:'账',賬:'账',帐:'账',戶:'户',號:'号',碼:'码',銀:'银',開:'开',對:'对',轉:'转',匯:'汇',
   結:'结',單:'单',業:'业',個:'个',儲:'储',記:'记',貸:'贷',條:'条',顯:'显',隱:'隐',稱:'称',餘:'余',幣:'币',
   資:'资',關:'关',聯:'联',編:'编',別:'别',識:'识',與:'与',來:'来',實:'实',時:'时',為:'为',僅:'仅',後:'后',

@@ -165,3 +165,89 @@ test('文本 PDF 在同一原表的合并项目、两级表头和原页坐标重
   const mixed=pdfSource([page,{...page,name:'合成其他企业'}]);
   assert.throws(()=>inspectReturnSource(mixed,{readPlan:planFor(mixed,columns,2)}),{code:'source_read_plan_header_ambiguous'});
 });
+
+test('逐行单位、表尾金额声明和金额字面值均从同一份原表核实',()=>{
+  const columns={line:1,generalYtd:2,item:3,taxpayerName:4,generalCurrent:5,period:6};
+  const header='栏次,一般项目本年累计,项目,纳税人名称,一般项目本月数,税款所属期,金额计量单位';
+  const body=[header,...items.map(([line,item,amount])=>[line,140,item,name,amount,period,'元'].join(','))].join('\n');
+  function evaluate(raw,code) {
+    const source=original(raw), plan=planFor(source,columns,1);
+    if (code) assert.throws(()=>inspectReturnSource(source,{readPlan:plan}),{code});
+    else assert.equal(inspectReturnSource(source,{readPlan:plan}).planValidated,true);
+    for (const bundle of [[source],withPlan(source,plan)]) {
+      const result=review(bundle);
+      if (code) assert(codes(result).includes(code),JSON.stringify(result));
+      else assert.deepEqual(result.issues,[]);
+    }
+  }
+  evaluate(body);
+  evaluate(body+'\n金额单位：人民币元（列至角分）');
+  for (const unit of ['万元','分','USD','']) evaluate(body.replace(',元\n',','+unit+'\n'),'vat_form_amount_scope_unverified');
+  for (const headerName of ['金额单位（请填写）','附加栏']) {
+    evaluate(body.replace('金额计量单位',headerName).replace(',元\n',',万元\n'),'vat_form_amount_scope_unverified');
+  }
+  evaluate(body+'\n金额单位：万元','vat_form_amount_scope_unverified');
+  evaluate(body.replace(name+',20,',name+',20万元,'),'vat_form_amount_scope_unverified');
+  evaluate(body.replace('应纳税额合计','上期应纳税额合计'),'vat_form_field_unverified');
+  evaluate(body.replace('期末未缴税额','期末未缴税额调整差额'),'vat_form_field_unverified');
+});
+
+test('受托方和办理月可与纳税人及税款所属期并列，位置计划不能覆盖原件角色',()=>{
+  const roles='受托申报机构名称,申报月份,栏次,表内项目,一般项目本月数';
+  const header='纳税人名称（公章）：'+name+'\n税款所属时间：自2026年9月1日至2026年9月30日';
+  const body=[header,roles,...items.map(([line,item,amount])=>['合成代理机构','2026-10',line,item,amount].join(','))].join('\n');
+  const columns={line:3,item:4,generalCurrent:5};
+  const source=original(body), plan=planFor(source,columns,3);
+  assert.deepEqual(review([source]).issues,[]);
+  assert.deepEqual(review(withPlan(source,plan)).issues,[]);
+  for (const extra of [{period:2},{taxpayerName:1}]) {
+    const wrong={...plan,columns:{...columns,...extra}};
+    assert.throws(()=>inspectReturnSource(source,{readPlan:wrong}),{code:'source_read_plan_field_conflict'});
+    assert(codes(review(withPlan(source,wrong))).includes('source_read_plan_field_conflict'));
+  }
+  for (const [from,to,code] of [[name,'合成另一纳税人','vat_form_scope_unverified'],
+    ['9月1日至2026年9月30日','8月1日至2026年8月31日','vat_form_period_mismatch'],
+    ['9月30日','9月18日','vat_form_scope_unverified']]) {
+    const bad=original(body.replace(from,to));
+    for (const bundle of [[bad],withPlan(bad,planFor(bad,columns,3))]) assert(codes(review(bundle)).includes(code));
+  }
+  const transposed=original(body.replace(header,'纳税人名称（公章）,税款所属时间,金额单位\n'+name+',2026年9月,元'));
+  const joined=original(body.replace(header,'纳税人名称（公章）：'+name+'税款所属时间：2026年9月'));
+  for (const [sample,n] of [[transposed,3],[joined,2]]) {
+    assert.deepEqual(review([sample]).issues,[]);
+    assert.deepEqual(review(withPlan(sample,planFor(sample,columns,n))).issues,[]);
+  }
+  const unclear=original(body.split('\n').slice(2).join('\n').replace('受托申报机构名称,申报月份','甲列,乙列'));
+  const proposed=planFor(unclear,{...columns,taxpayerName:1,period:2},1);
+  assert.throws(()=>inspectReturnSource(unclear,{readPlan:proposed}),{code:'source_read_plan_field_unproved'});
+  const corroborated=original(body.replace('受托申报机构名称,申报月份','原件甲列,原件乙列')
+    .replaceAll('合成代理机构,2026-10',name+','+period));
+  assert.deepEqual(review(withPlan(corroborated,planFor(corroborated,{...columns,taxpayerName:1,period:2},3))).issues,[]);
+});
+
+test('表内项目分组及表尾抬头共同支持重排的 CSV，本月与累计不可互换',()=>{
+  const body=['项目,行次,一般项目,,即征即退项目,,计价单位',',,本年累计,当月申报数,本月数,本年累计,',
+    ...items.map(([line,item,amount])=>[item,line,170,amount,0,80,'元'].join(',')),
+    '税款所属时间,2026-09-01至2026-09-30','纳税人名称（公章）,'+name].join('\n');
+  const source=original(body), columns={item:1,line:2,generalYtd:3,generalCurrent:4,refundCurrent:5,refundYtd:6};
+  assert.deepEqual(review([source]).issues,[]);
+  assert.deepEqual(review(withPlan(source,planFor(source,columns,2))).issues,[]);
+  const swap=planFor(source,{...columns,generalYtd:4,generalCurrent:3},2);
+  assert.throws(()=>inspectReturnSource(source,{readPlan:swap}),{code:'source_read_plan_field_conflict'});
+});
+
+test('文本 PDF 核验表格以外的页首、页脚和侧边金额单位，保留原页位置',()=>{
+  const rows=items.map(([line,item,amount],i)=>['税款',item,line,'0',String(80+i),String(170+i),amount]);
+  const columns={item:1,line:3,refundCurrent:4,refundYtd:5,generalYtd:6,generalCurrent:7};
+  for (const [x,y,angle,unit] of [[550,570,0,'万元'],[25,40,0,'万元'],[799,110,90,'万元'],[770,208,-90,'万元'],[25,40,0,'元']]) {
+    const source=pdfSource([{name,id:taxpayerId,rows,margin:[[x,y,angle,'单位：'+unit]]}]);
+    const plan=planFor(source,columns,2);
+    if (unit==='元') assert.equal(inspectReturnSource(source,{readPlan:plan}).planValidated,true);
+    else assert.throws(()=>inspectReturnSource(source,{readPlan:plan}),{code:'vat_form_amount_scope_unverified'});
+    for (const sources of [[source],withPlan(source,plan)]) {
+      const result=review(sources);
+      if (unit==='元') assert.deepEqual(result.issues,[]);
+      else assert.match(result.issues.find(i=>i.code==='vat_form_amount_scope_unverified')?.location ?? '',/第1页/);
+    }
+  }
+});

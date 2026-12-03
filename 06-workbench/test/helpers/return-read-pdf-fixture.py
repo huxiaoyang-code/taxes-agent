@@ -22,6 +22,12 @@ for page in fixture:
         pdf.drawString(24, 523, page["nameContinuation"])
     pdf.drawString(24, 508, "税款所属时间：自 2026 年 9 月 1 日 至 2026 年 9 月 30 日")
     pdf.drawString(24, 490, "纳税人识别号（统一社会信用代码）：" + page["id"])
+    for x, y, angle, text in page.get("margin", []):
+        pdf.saveState()
+        pdf.translate(x, y)
+        pdf.rotate(angle)
+        pdf.drawString(0, 0, text)
+        pdf.restoreState()
     rows = [[page.get("itemHeader", "项目"), "", page.get("lineHeader", "栏次"), "即征即退项目", "", "一般项目", ""],
             ["", "", "", "本月数", "本年累计", "本年累计", "本月数"], *page["rows"]]
     original = Table(rows, colWidths=[52, 170, 42, 75, 75, 75, 75], rowHeights=23)

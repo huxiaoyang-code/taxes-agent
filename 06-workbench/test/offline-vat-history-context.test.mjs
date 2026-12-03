@@ -6,6 +6,7 @@ import { pathToFileURL, fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import { createHistoryFixture, unpostHistoryFixture } from './helpers/offline-vat-history-fixture.mjs';
+import { assertVatCodeBinding } from './helpers/offline-vat-code-binding.mjs';
 import { hash } from '../server/offline-material-adapters.mjs';
 import { REVIEW_CODE_FILES } from '../server/accountant-review-store.mjs';
 import { initMaterialStore, receiveMaterials, inspectMaterialStore } from '../server/offline-material-store.mjs';
@@ -52,7 +53,8 @@ try {
     assert.deepEqual([15, 16, 22].map(row => cell(d.computation, row).value), ['12350.01', '8233.34', '4116.67']);
     assert.equal(cell(d.computation, 1).minor, '41166700');
     assert.equal(d.computation.scope.enterpriseKey, f.key); assert.equal(d.computation.scope.accountSetId, String(f.id));
-    assert.equal(d.computation.sales.length, 2); assert.equal(d.code, null); assert.equal(d.codeBinding.files.length, 31); assert.equal(new Set(d.codeBinding.files.map(x => x.name)).size, 31);
+    assert.equal(d.computation.sales.length, 2); assert.equal(d.code, null);
+    assertVatCodeBinding(d.codeBinding,'history');
     assert.ok(d.inputFiles.length >= 8 && d.inputFiles.every(x => /^[a-f0-9]{64}$/.test(x.hash)));
     for (const sale of d.computation.sales) {
       assert.equal(query(f, 'SELECT status FROM vouchers WHERE id=?', sale.voucherId)[0].status, 'posted');

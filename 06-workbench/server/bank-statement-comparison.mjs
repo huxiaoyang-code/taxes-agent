@@ -2,7 +2,7 @@ import { auditCanonicalDigest, auditResultDigest } from './local-audit.mjs';
 import { readAuditDatabasePath } from './local-audit-storage.mjs';
 import { isRestoreUuid, plainRestorePath, restorePathKey } from './local-restore-control.mjs';
 import { BANK_CSV_LIMITS } from './bank-import.mjs';
-import { statementAccountDigest } from './bank-statement-account.mjs';
+import { statementAccountDigest, statementAccountMismatches } from './bank-statement-account.mjs';
 import { statementBatchRows } from './bank-statement-replay.mjs';
 import { bankError, findBatchByFile, findTransactionByRefId, getBatch, getTransaction } from './bank-storage.mjs';
 
@@ -113,10 +113,7 @@ function checkStatementOrigin(origin, supplied, registeredAccountNo) {
   const provided = supplied ?? {};
   const hasAccount = Object.hasOwn(provided, 'bankAccountDigest');
   const hasUnit = Object.hasOwn(provided, 'yuanUnit');
-  for (const entry of accounts) {
-    if (entry.digest !== registered) errors.push({code: registered ? 'statement_bank_account_mismatch' : 'statement_bank_account_unverified',
-      location: entry.location});
-  }
+  errors.push(...statementAccountMismatches(accounts,registered));
   if (accounts.length && hasAccount) errors.push({code: 'statement_operator_check_override', field: 'bankAccount'});
   if (!accounts.length) {
     if (!registered) errors.push({code: 'statement_bank_account_unverified'});

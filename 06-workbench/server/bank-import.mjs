@@ -292,8 +292,13 @@ export function readCsvRecords(text, options = {}) {
 }
 
 export function parseBankCsv(text, options = {}) {
-  const parsed = tokenizeCsv(text,options,false);
-  const {records,limits,errors} = parsed;
+  return parseBankCsvRecords(tokenizeCsv(text,options,false), options);
+}
+
+// 完整原件已切分为物理记录时，直接按相同的表头、限额和逐行规则核对。
+export function parseBankCsvRecords(parsed, options = {}) {
+  const {records,limits} = parsed;
+  const errors = [...parsed.errors];
   let {errorsTruncated} = parsed;
   if (!records.length) return {ok:false,headers:[],rows:[],skippedBlankRows:0,errorsTruncated,errors};
   const addError = (code, message, extra = {}) => {

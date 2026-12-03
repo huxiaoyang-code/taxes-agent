@@ -2,9 +2,10 @@
 import {readFileSync, writeFileSync} from 'node:fs';
 import {basename, extname, resolve} from 'node:path';
 import {readCsvRecords} from './bank-import.mjs';
+import {parseCsv} from './csv-rows.mjs';
 import {canonicalEnterpriseKey} from './enterprise-identity.mjs';
 import {readLocalPlan, readLocalSource} from './source-read-file.mjs';
-import {describeReadLayout, readPlanColumns, readPlanError, readPlanRow, sourceReadDigest, validateReadPlan} from './source-read-plan.mjs';
+import {describeReadLayout, hasUnsupportedMoneyUnit, readPlanColumns, readPlanError, readPlanRow, sourceReadDigest, validateReadPlan} from './source-read-plan.mjs';
 
 const slots = ['meta', 'accounts', 'openings', 'vouchers'];
 const layouts = {
@@ -31,7 +32,7 @@ const fieldLabels = {
   enterpriseKey:['企业标识','企业身份','企业编号','统一社会信用代码','纳税人识别号','税号'],
   accountSetId:['账套编号','账套编码','账套ID'], bankAccount:['银行账号','银行账户','账户号码','bankaccountid'],
   counterparty:['客户编号','客户编码','供应商编号','供应商编码','往来编号','对方科目','对应科目','对方科目编码'],
-  currency:['币种','货币','记账本位币','货币代码'], unit:['金额单位','计量单位','单位'],
+  currency:['币种','货币','记账本位币','货币代码'], unit:['金额单位','货币单位','计价单位','计量单位','单位'],
 };
 const normalize = value => String(value ?? '').normalize('NFKC').trim().toLowerCase().replace(/[\s_]/gu,'');
 const meanings = new Map(Object.entries(fieldLabels).flatMap(([field, labels]) =>
@@ -78,7 +79,7 @@ async function originalTables(source) {
   }
   if (extension !== '.xlsx') fail('source_read_plan_format_unsupported');
   const {readInvoiceXlsxTables} = await import('./offline-invoice-xlsx.mjs');
-  return readInvoiceXlsxTables(bytes,{typed:true});
+  return readInvoiceXlsxTables(bytes,{typed:true,evidence:true});
 }
 
 // 只有原单元格确实设置日历日期显示时才换算序号。科目编码和金额不能忽略会改变显示含义的格式。
@@ -108,7 +109,7 @@ function originalCell(row, col, field, table) {
 
 function confirmDeclaration(field, value, target) {
   if (field === 'unit' || field === 'currency') {
-    if (!/^(?:元|人民币(?:元)?|RMB|CNY)$/iu.test(String(value).trim())) fail('source_read_plan_unit_unsupported');
+    if (!hasValue(value) || hasUnsupportedMoneyUnit(value,field)) fail('source_read_plan_unit_unsupported');
     return;
   }
   if (!target) return;
@@ -121,26 +122,66 @@ function confirmDeclaration(field, value, target) {
   }
 }
 const declarationField = field => ['enterpriseKey','accountSetId','unit','currency'].includes(field);
-const wrongMoneyUnit = /(?:万(?:元|圆)|千元|百元|美[元金]|港[元币]|日[元圆]|欧元|英镑|外币|原币|人民币[分角]|单位[:：]?[分角]|[（(][分角][)）]|[%％]|\b(?:USD|HKD|EUR|JPY|GBP|cents?|percent)\b)/iu;
-function checkPreamble(rows, target, kind) {
+function month(value) {
+  const match = /^(\d{4})[-/.年](0?[1-9]|1[0-2])月?$/u.exec(String(value ?? '').trim());
+  return match && match[1]+'-'+match[2].padStart(2,'0');
+}
+function headingDeclaration(values) {
+  let label, value;
+  if (values.length === 2) [label,value] = values;
+  else if (values.length === 1) {
+    const match = /^([^:：=]+)\s*[:：=]\s*(.+)$/u.exec(values[0]);
+    if (match) [,label,value] = match;
+  }
+  if (!label) return;
+  const field = classify(label);
+  if (declarationField(field) || field === 'bookName' || field === 'period') return {field,label,value};
+}
+function checkHeading(values, context) {
+  if (context.hasAmounts && values.some(value => hasUnsupportedMoneyUnit(value))) fail('source_read_plan_unit_unsupported');
+  const declaration = headingDeclaration(values);
+  if (!declaration) return false;
+  const {field,label,value} = declaration;
+  if (field === 'period' && context.hasAmounts) {
+    const declared = month(value);
+    if (!declared || context.period && declared !== context.period) fail('source_read_plan_period_conflict');
+    context.period = declared;
+  } else if (field === 'bookName') {
+    const expected = normalize(label) === '账套名称' ? context.target?.bookName : context.target?.enterpriseName;
+    if (expected && String(value).trim() !== expected) fail('source_read_plan_owner_conflict');
+  } else confirmDeclaration(field,value,context.target);
+  return true;
+}
+function checkPreamble(rows, context) {
   for (const row of rows) {
     const values = row.cells.filter(hasValue);
     if (!values.length) continue;
-    const owner = classify(values[0]);
-    if (values.length === 2 && declarationField(owner)) { confirmDeclaration(owner,values[1],target); continue; }
-    if (values.length === 1) {
-      const declaration = /^([^:：=]+)\s*[:：=]\s*(.*)$/u.exec(values[0]);
-      if (declaration && declarationField(classify(declaration[1]))) {
-        confirmDeclaration(classify(declaration[1]),declaration[2],target);
-        continue;
-      }
-    }
-    if ((kind === 'legacy-openings' || kind === 'legacy-vouchers') && values.some(value => wrongMoneyUnit.test(value)))
-      fail('source_read_plan_unit_unsupported');
+    if (checkHeading(values,context)) continue;
     // 表头前只容许单格标题或明确的本方抬头。多列业务行不能借选后面的表头跳过。
-    if (values.length === 2 && owner === 'bookName') continue;
     if (values.length !== 1 || classify(values[0]) || !/\p{L}/u.test(values[0]))
       fail('source_read_plan_skipped_data');
+  }
+}
+
+function documentHeadings(tables,selected,context) {
+  for (const table of tables) {
+    if (table.hidden) continue;
+    if (table.issue && !table.rows.length && context.hasAmounts) fail(table.issue);
+    const rows = table === selected ? [] : table.rows;
+    // 单独的封面只含标题和声明。其他数据工作表的本页月份或计量单位仅适用于其自身。
+    const cover = rows.every(row => {
+      const values = row.cells.filter(hasValue);
+      return values.length <= 1 || headingDeclaration(values);
+    });
+    for (const row of [...(table.metadata ?? []),...rows]) {
+      const values = row.cells.filter(hasValue);
+      if (!cover && !values.some(value => /(?:本工作簿|本册|全册|各工作表|所有工作表)/u.test(value))) continue;
+      if (row.formulas?.length && values.some(value => {
+        const field = classify(String(value).split(/[:：=]/u,1)[0]);
+        return declarationField(field) || field === 'bookName' || field === 'period';
+      })) fail('xlsx_formula_unsupported');
+      checkHeading(values,context);
+    }
   }
 }
 
@@ -148,6 +189,7 @@ function plannedRows(tables, plan, target) {
   const {kind} = plan, fields = layouts[kind];
   const table = tables[plan.table-1];
   if (table?.issue) fail(table.issue);
+  if (table?.mergedRanges?.some(([,lastRow]) => lastRow >= plan.headerRow)) fail('xlsx_structure_unsupported');
   const header = readPlanRow(tables,plan);
   const wideMeta = kind === 'legacy-meta' && !('key' in plan.columns || 'value' in plan.columns);
   const columns = wideMeta ? Object.keys(metaLabels) : fields;
@@ -156,9 +198,11 @@ function plannedRows(tables, plan, target) {
   if (columns.includes('debit') && !['debit','credit'].some(field => classify(labels[field],kind) === field))
     fail('source_read_plan_field_unproved');
   const positions = columns.map(field => plan.columns[field] === undefined ? -1 : plan.columns[field]-1);
-  if ([labels.debit,labels.credit].some(label => label && wrongMoneyUnit.test(label))) fail('source_read_plan_unit_unsupported');
+  if ([labels.debit,labels.credit].some(label => hasUnsupportedMoneyUnit(label,'money'))) fail('source_read_plan_unit_unsupported');
   const declarations = header.cells.flatMap((label,i) => declarationField(classify(label)) ? [[i,classify(label)]] : []);
-  checkPreamble(table.rows.filter(row => row.location.row < plan.headerRow),target,kind);
+  const context = {target,hasAmounts:fields.includes('debit')};
+  documentHeadings(tables,table,context);
+  checkPreamble(table.rows.filter(row => row.location.row < plan.headerRow),context);
   const records = [];
   const metaRows = new Map();
   const data = table.rows.filter(row => row.location.row > plan.headerRow && row.cells.some(hasValue));
@@ -178,7 +222,14 @@ function plannedRows(tables, plan, target) {
     const values = positions.map((i,index) => i === -1 ? '' : originalCell(row,i,
       columns[index] === 'value' ? metaField : columns[index],table));
     if (!values.some(hasValue)) fail('source_read_plan_unmapped_row');
-    if (kind !== 'legacy-meta') { records.push(values); continue; }
+    if (kind !== 'legacy-meta') {
+      if (context.period && kind === 'legacy-vouchers' && month(values[columns.indexOf('period')]) !== context.period)
+        fail('source_read_plan_period_conflict');
+      if (context.period && kind === 'legacy-openings' && target?.openingPeriod && context.period !== target.openingPeriod)
+        fail('source_read_plan_period_conflict');
+      records.push(values);
+      continue;
+    }
     if (wideMeta) {
       if (metaRows.size) fail('source_read_plan_meta_ambiguous');
       columns.forEach((field,i) => { if (positions[i] >= 0) metaRows.set(field,values[i]); });
@@ -229,12 +280,33 @@ export async function pinLegacyReadPlan(sourcePath,planPath,{kind,root=process.e
 }
 
 const csvLine = values => values.map(v => '"' + String(v ?? '').replaceAll('"','""') + '"').join(',');
+
+// 按原列名或位置导入的 CSV 也须尊重额外印明的身份和单位，返回给既有导入器的正文仍是原字节解码值。
+function checkLegacyCsv(text,slot,target) {
+  const rows = parseCsv(text);
+  if (!rows.length) return;
+  const context = {target,hasAmounts:['openings','vouchers'].includes(slot)};
+  if (slot === 'meta') {
+    for (const row of rows) checkHeading(row,context);
+    return;
+  }
+  const labels = rows[0];
+  const declared = labels.flatMap((label,i) => declarationField(classify(label)) ? [[i,classify(label)]] : []);
+  if (context.hasAmounts && labels.some(label => ['credit','debit'].includes(classify(label)) && hasUnsupportedMoneyUnit(label,'money')))
+    fail('source_read_plan_unit_unsupported');
+  for (const row of rows.slice(1)) {
+    for (const [i,field] of declared) confirmDeclaration(field,row[i],target);
+  }
+}
 export async function readLegacyPathTexts(args,{scope,root=process.env.FINANCE_SOURCE_ROOT}={}) {
   const texts = {...args.texts}, options = fileOptions(root);
   const target = {
     enterpriseKey:scope?.enterpriseKey ?? canonicalEnterpriseKey(args.source?.enterpriseKey ?? args.source?.enterprise_key ??
       args.enterprise?.enterpriseKey ?? args.enterprise?.enterprise_key),
     accountSetId:scope?.accountSetId ?? Number(args.accountSetId ?? args.account_set_id),
+    bookName:String(args.meta?.name ?? '').trim(),
+    enterpriseName:String(args.source?.enterpriseName ?? args.enterprise?.enterpriseName ?? '').trim(),
+    openingPeriod:month(args.meta?.start_period),
   };
   for (const slot of slots) {
     const path = args.paths[slot];
@@ -245,6 +317,7 @@ export async function readLegacyPathTexts(args,{scope,root=process.env.FINANCE_S
       if (basename(path).toLowerCase().includes('.read-plan.') || extname(path).toLowerCase() === '.xlsx') fail('source_read_plan_pin_required');
       // 原有 CSV 字符串路径保持原编码及位置语义。
       texts[slot] = new TextDecoder(args.encoding || 'utf-8').decode(readFileSync(path));
+      checkLegacyCsv(texts[slot],slot,target);
       continue;
     }
     if (args.payload !== undefined || args.files !== undefined || Object.hasOwn(args.texts ?? {},slot))

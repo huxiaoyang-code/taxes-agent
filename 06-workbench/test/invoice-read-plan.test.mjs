@@ -241,3 +241,82 @@ test('接收库重启后从原始字节和同一坐标重建回执，原件变�
   assert.deepEqual(json(checked.out).receipts, receipt.receipts);
   assert.deepEqual(json(checked.out).reports, receipt.reports);
 });
+
+function namedReport(input, labels, sheet, headerRow) {
+  const mapping = {...settings, format: 'invoice-summary-' + input.extension.slice(1) + '-v1',
+    columns: Object.fromEntries(Object.entries(columns).map(([key,col]) => [key, labels[col-1]])),
+    ...(sheet && {sheet, headerRow})};
+  return preflightMaterials({scope, sources:[{scope, sourceId:'sales', kind:'invoice_' + input.extension.slice(1), mapping,
+    text:input.bytes.toString(input.extension === '.xlsx' ? 'base64' : 'utf8'), fileSha256:input.sha256}]});
+}
+
+test('离线发票按原标签和按坐标核对金额列、逐行币种及相反经济含义', () => {
+  const unitCode='source_read_plan_unit_unsupported';
+  for(const [field,label,value,code] of [
+    ['net','不含税金额（万元）',blue[7],unitCode],['tax','税额（分）',blue[2],unitCode],
+    ['tax','税率（%）',blue[2],'source_read_plan_field_conflict'],['date','付款日期',blue[3],'source_read_plan_field_conflict'],
+    ['buyerKey','供应商统一社会信用代码',blue[0],'source_read_plan_field_conflict'],
+    ['gross','价税合计（人民币元）',blue[5],null],
+    [null,'币种','USD',unitCode],[null,'金额单位','分',unitCode],[null,'币种','人民币',null],
+    [null,'单位','升',null],[null,'数量单位','件',null],[null,'所属期','2026-09','date_outside_scope'],
+  ]) {
+    const labels=[...headers], row=[...blue], pos=field ? columns[field]-1 : labels.length;
+    labels[pos]=label;row[pos]=value;
+    const input=source(csv([row],labels));
+    for(const result of [report(input,planFor(input)),namedReport(input,labels)]) {
+      if (code) {
+        assert.equal(result.errors[0]?.code,code,label);
+        assert.deepEqual(result.records,[]);
+        assert.equal(result.authorizesExecution,false);
+      } else {
+        assert.equal(result.ok,true,label);assert.equal(result.records[0].data.gross,'1781.29');
+      }
+    }
+  }
+});
+
+test('其他可见工作表、合并封面及打印页眉的声明覆盖坐标选择，保留正确元口径和无关公式',async()=>{
+  const unitCode='source_read_plan_unit_unsupported';
+  for(const [label,build,code] of [
+    ['合并单位',(cover)=>{cover.mergeCells('A1:F1');cover.getCell('A1').value='销售清单（全表金额单位：万元）';},unitCode],
+    ['合并元',(cover)=>{cover.mergeCells('A1:F1');cover.getCell('A1').value='销售清单（金额单位：人民币元）';},null],
+    ['主体',(cover)=>{cover.mergeCells('B1:F1');cover.getCell('A1').value='本方税号';cover.getCell('B1').value='PRIVATE-OTHER';},'enterprise_mismatch'],
+    ['范围',(cover)=>{cover.addRow(['统计期间','2026-09']);},'date_outside_scope'],
+    ['原件外的公式',(cover)=>{cover.addRow(['金额单位','万元']);cover.addRow([{formula:'4+5',result:9}]);},unitCode],
+    ['缓存的货币',(cover)=>{cover.addRow(['币种',{formula:'"CNY"',result:'CNY'}]);},'xlsx_formula_unsupported'],
+    ['逐行外币',(cover)=>{cover.addRows([['发票号码','不含税金额','币别'],['0004','2.00','EUR']]);},unitCode],
+    ['其他票面公式',(cover)=>{cover.addRows([['发票号码','不含税金额','币别'],['0004',{formula:'1+1',result:2},'CNY']]);},'xlsx_formula_unsupported'],
+    ['打印页眉',(cover)=>{cover.headerFooter.oddHeader='&C全册金额单位：万元';},unitCode],
+    ['未启用的偶数页',(cover)=>{cover.headerFooter.evenHeader='&C全册金额单位：万元';},null],
+    ['货物单位',(cover)=>{cover.addRows([['商品数量单位','升'],['制表人','合成制表人']]);},null],
+  ]){
+    const book=new ExcelJS.Workbook(), cover=book.addWorksheet('Sheet1'), sheet=book.addWorksheet('发票清单');
+    build(cover);sheet.addRows([headers,blue]);const input=source(Buffer.from(await book.xlsx.writeBuffer()),'.xlsx');
+    for (const r of [report(input,planFor(input,1,2)),namedReport(input,headers,sheet.name,1)]) {
+      if(code){assert.equal(r.errors[0]?.code,code,label);assert.deepEqual(r.records,[]);}
+      else{assert.equal(r.ok,true,label);assert.equal(r.records[0].data.net,'1729.41');}
+    }
+  }
+});
+
+test('独立票表的本页声明只管本组票，同张票的附件与全册声明继续约束所选发票',async()=>{
+  for (const [scenario,owner,code,caption,accepted] of [
+    ['另一销方','OTHER-ISSUER','0240','本页金额单位：万元',true],
+    ['同号异码',scope.enterpriseKey,'0922','本页金额单位：万元',true],
+    ['同票',scope.enterpriseKey,'0240','本页金额单位：万元',false],
+    ['附表未印代码',scope.enterpriseKey,'','本页金额单位：万元',false],
+    ['另一销方印明全册','OTHER-ISSUER','0240','本工作簿金额单位：万元',false],
+  ]) {
+    const book = new ExcelJS.Workbook(), sale = book.addWorksheet('本页一'), attachment = book.addWorksheet('本页二');
+    sale.addRows([headers,blue]);
+    const other = [...blue];
+    other[columns.sellerKey-1] = owner; other[columns.code-1] = code;
+    attachment.addRows([[caption],headers,other]);
+    const input = source(Buffer.from(await book.xlsx.writeBuffer()),'.xlsx');
+    for (const result of [report(input,planFor(input)),namedReport(input,headers,sale.name,1)]) {
+      assert.equal(result.ok,accepted,scenario);
+      if (accepted) assert.deepEqual(result.records.map(r=>r.data.gross),['1781.29']);
+      else assert.equal(result.errors[0].code,'source_read_plan_unit_unsupported');
+    }
+  }
+});

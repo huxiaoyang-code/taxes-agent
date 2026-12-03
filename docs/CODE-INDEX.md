@@ -2,6 +2,8 @@
 
 原件字段的[本机读取命令](../06-workbench/server/source-read.mjs)和[坐标计划校验](../06-workbench/server/source-read-plan.mjs)供银行、发票、旧账和增值税申报表共用。格式与实际业务入口见[原件读取调用链](AGENT-ARCHITECTURE.md#从原件定位业务字段)。
 
+金额尺度在本机按原件声明复核。共用测试同时覆盖万元、分、外币、商品单位和元的小数精度。各领域再核对对应的主体、期间和金额列。[金额单位对照测试](../06-workbench/test/source-money-unit.test.mjs)
+
 | 读取对象 | 本机取值与业务验证 | 可复验的测试 |
 | --- | --- | --- |
 | 银行结单 | [结单读取](../06-workbench/server/bank-statement-source.mjs)、[账号归属](../06-workbench/server/bank-statement-account.mjs)、[离线账前资料](../06-workbench/server/bank-material-read-plan.mjs) | [字段与错位](../06-workbench/test/bank-statement-read-plan.test.mjs)、[终端导入和账库读回](../06-workbench/test/bank-statement-cli.test.mjs) |

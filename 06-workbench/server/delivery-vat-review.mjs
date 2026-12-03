@@ -10,6 +10,11 @@ function field(headers, aliases) {
   const columns = headers.flatMap((v,i) => aliases.includes(norm(v)) ? [i] : []);
   return columns.length === 1 ? columns[0] : -1;
 }
+function sourcePosition(name,position) {
+  if (!position) return name;
+  const row=position.row ?? position.line;
+  return name+' / '+(position.page?'第'+position.page+'页':'')+(row?'第'+row+'行':'')+(position.column?'第'+position.column+'列':'');
+}
 function returnPlans(sources,add) {
   const plans=new Map(), originals=new Set(sources.filter(s=>/\.(?:csv|pdf)$/iu.test(s.name)).map(s=>s.name));
   for (const file of sources) {
@@ -65,7 +70,7 @@ function tables(file) {
 export function reviewDeliveryVat({files,sources,vatLedger,period,enterpriseName,enterpriseKey,taxpayerId}) {
   const issues=[], forms=[], coverage={originals:0,originalLines:0,workpapers:0,ledgerRows:0};
   const add=(code,location,owner='bookkeeper',detail={})=>issues.push({code,owner,location,...detail});
-  const plans=returnPlans(sources,add), subjects=[enterpriseName,enterpriseKey].filter(Boolean).map(norm);
+  const plans=returnPlans(sources,add), registeredName=norm(enterpriseName), historical=[];
   const deadline=Date.now()+45000;
   for (const source of sources) {
     const csv=/\.csv$/i.test(source.name);
@@ -81,7 +86,7 @@ export function reviewDeliveryVat({files,sources,vatLedger,period,enterpriseName
       rows=readReturnOriginal({...source,extension:extname(source.name)},{readPlan,timeLeft:deadline-Date.now()});
     } catch (err) {
       const code=attached?.error ?? err.code ?? 'vat_original_reader_unavailable';
-      add(code,source.name,code==='vat_original_reader_unavailable'?'product':'accountant');continue;
+      add(code,sourcePosition(source.name,err.location),code==='vat_original_reader_unavailable'?'product':'accountant');continue;
     }
     if (!rows) {
       if (isNamedReturn(source.name)) add('vat_form_header_unverified',source.name,'accountant');
@@ -91,21 +96,24 @@ export function reviewDeliveryVat({files,sources,vatLedger,period,enterpriseName
     const current=rows.filter(row=>row.period===period);
     if (rows.length && !current.length) {
       if (readPlan) add('vat_form_period_mismatch',source.name,'accountant');
+      else historical.push(source.name);
       continue;
     }
-    const eligible=current.filter(row=>subjects.includes(row.taxpayerName));
+    const eligible=current.filter(row=>registeredName && row.taxpayerName===registeredName);
     const ids=new Set(eligible.filter(row=>row.taxIdPrinted).map(row=>row.taxpayerId));
     if (!eligible.length || ids.size>1 || (taxpayerId && [...ids].some(id=>id!==norm(taxpayerId)))) {
       add('vat_form_scope_unverified',source.name,'accountant');continue;
     }
     const {values,findings}=returnValues(eligible);
     for (const {code,number,location} of findings)
-      add(code,source.name+' / '+number+'栏'+(location?' / '+(location.page?'第'+location.page+'页':'')+
-        '第'+location.row+'行第'+location.column+'列':''),'accountant');
+      add(code,sourcePosition(source.name+' / '+number+'栏',location),'accountant');
     if (Object.keys(values).length===lines.length) forms.push({name:source.name,values});
   }
   coverage.originals=forms.length;
-  if (!forms.length) add('vat_original_required','本期增值税申报原表','accountant');
+  if (!forms.length) {
+    for (const name of historical) add('vat_form_period_mismatch',name,'accountant');
+    add('vat_original_required','本期增值税申报原表','accountant');
+  }
   if (forms.some(f=>JSON.stringify(f.values)!==JSON.stringify(forms[0].values))) add('vat_original_versions_conflict','本期申报原表','accountant');
   const amounts=forms[0]?.values??{};
   coverage.originalLines=Object.keys(amounts).length;

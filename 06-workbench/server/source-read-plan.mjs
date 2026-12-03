@@ -11,6 +11,33 @@ export function readPlanError(code = 'source_read_plan_invalid') {
   return Object.assign(new Error(code), {code});
 }
 
+// 这里只判断原件是否明示了不兼容的货币或尺度。空白不证明单位是元，正向证据由业务读取器核验。
+const incompatibleDenomination = /(?:[十百千万亿仟佰拾萬億]+(?:人民[币幣])?[元圆圓]|(?:人民币|人民幣)[角分]|[美港澳加新欧日韩台坡星][元圆圓币幣金镑鎊]|英[镑鎊]|外[币幣]|原[币幣]|日円|(?:USD|EUR|HKD|JPY|GBP|AUD|CAD|CHF|SGD|KRW|TWD)(?![a-z])|[$€£₩]|(?:cents?|percent)(?![a-z]))/iu;
+const statedScale = /(?:^|[([【:=为以按用或、/\d]|人民币)(?:角分|角|分|百|千|万|亿)(?=$|[)\]】/、,。;或为填列计示记折整])/u;
+const yuanValue = /^(?:元|圆|圓|人民币|人民幣|人民币元|人民币圆|人民幣元|CNY|RMB|¥|(?:人民币|人民幣|CNY|RMB)\(元\)|元\((?:人民币|人民幣|CNY|RMB)\))$/iu;
+const yuanPrecision = /\((?:列至|计至|精确到|保留到)(?:角分|分)\)$/u;
+const monetaryNoun = /(?:金额|金額|单价|單價|税额|稅額|税款|余额|幣別|币别|币种|幣種|货币|貨幣|本位币|本位幣|计价单位|計價單位|(?:^|[,(【])(?:单位|單位)[:=])/u;
+
+export function hasUnsupportedMoneyUnit(value, context = 'text') {
+  const text = String(value ?? '').normalize('NFKC').trim();
+  if (!text) return false;
+  const compact = text.replace(/[^\S\n]+/gu,'').replace(yuanPrecision,'');
+  if (context === 'unit' || context === 'currency') return !yuanValue.test(compact);
+  const incompatible = part => incompatibleDenomination.test(part) || statedScale.test(part);
+  if (context === 'money') return incompatible(compact) || /[%‰]/u.test(compact);
+  // 正文可能还写了货物数量单位或交易附言。只取金额声明所在短句和独立的“单位”标注。
+  return compact.split(/[;,。\n]/u).some(sentence => {
+    const declaration = monetaryNoun.exec(sentence);
+    if (!declaration) return false;
+    const tail = sentence.slice(declaration.index);
+    if (!/(?:单位|單位|币种|幣種|币别|幣別|货币|貨幣|本位币|本位幣|[以按用(（]|填[列报報]|[表列]示)/u.test(tail)) return false;
+    if (incompatible(tail)) return true;
+    // 明示金融字段使用陌生币种时也须停下。商品的“单位：箱”并非货币声明。
+    const named = /(?:金额单位|金額單位|币种|幣種|货币单位|貨幣單位|本位币|本位幣)(?:均?为|均?為|[:=])([^()[\]【】、/]+)/u.exec(tail);
+    return Boolean(named && !yuanValue.test(named[1]) && !/^(?:人民币|人民幣|CNY|RMB|元|圆|圓)(?:填列|列示|计价|記載|计算|整)/iu.test(named[1]));
+  });
+}
+
 export function validateReadPlan(plan, {kind, sha256}) {
   if (!only(plan, ['kind','sourceSha256','table','headerRow','columns','pairs']) || plan.kind !== kind)
     throw readPlanError();

@@ -41,6 +41,31 @@ function site(t,close) {
 }
 const hasCode = code => error => error?.code === code;
 
+test('旧账原件封面的单位和期间约束明细，企业编号由实际导入范围再核验',async t => {
+  const s = site(t), book = new ExcelJS.Workbook();
+  const cover = book.addWorksheet('Sheet1');
+  cover.mergeCells('A1:C1');
+  cover.getCell('A1').value = '本工作簿金额单位：万元';
+  cover.addRows([['企业编号',enterprise.enterpriseKey],['会计期间','2026-03']]);
+  const data = book.addWorksheet('记账凭证');
+  data.addRows([['期间','科目编码','借方','贷方'],['2026-03','1002',12.87,0],['2026-03','3001',0,12.87]]);
+  const save = async () => s.file('合成旧账.xlsx',Buffer.from(await book.xlsx.writeBuffer()));
+  const kind = 'legacy-vouchers',columns = {period:1,code:2,debit:3,credit:4};
+  const pin = async () => s.pin(await save(),kind,columns,{table:2});
+  await assert.rejects(pin,hasCode('source_read_plan_unit_unsupported'));
+  cover.getCell('A1').value = '本工作簿金额单位：元';
+  cover.getCell('B3').value = '2026-02';
+  await assert.rejects(pin,hasCode('source_read_plan_period_conflict'));
+  cover.getCell('B3').value = '2026-03';
+  const {planPath} = await pin();
+  const read = key => readLegacyPathTexts({paths:{vouchers:planPath}},{root:s.originals,scope:{enterpriseKey:key,accountSetId:1}});
+  await assert.rejects(read('SYNTHETIC-OTHER'),hasCode('source_read_plan_owner_conflict'));
+  assert.deepEqual(parseCsv((await read(enterprise.enterpriseKey)).vouchers).slice(1).map(row => row.slice(-2)),
+    [['12.87','0'],['0','12.87']]);
+  data.mergeCells('C2:D2');
+  await assert.rejects(pin,hasCode('xlsx_structure_unsupported'));
+});
+
 test('CSV 位置与原行一致，陌生列可重排，固定计划重读原件并拒绝矛盾的字段和跨账套身份',async t => {
   const s = site(t);
   const raw = '私人合成标题\r\n\r\n会计条目,借方本位金额,贷方本位金额,企业编号,附注\r\n1002,82.47,0,SYNTHETIC-LEGACY-PLAN,"私有\r\n附言"\r\n3001,0,82.47,SYNTHETIC-LEGACY-PLAN,私有附言\r\n';
@@ -175,6 +200,13 @@ test('旧账及增量的正常 stdio 在预检、正式和重试时核验同一�
     const args = {source:{...enterprise,system:'合成来源'},batchId:'opening',mode:'append',accountSetId:1,
       meta,confirmNewBinding:true,paths:{openings:planPath}};
     const name = 'book_import_incremental';
+    const raw = s.file('原列期初.csv','科目编码,借方,贷方,金额单位,企业编号\n100299,137.59,0,万元,'+enterprise.enterpriseKey+'\n3001,0,137.59,万元,'+enterprise.enterpriseKey+'\n');
+    for (const dryRun of [true,false]) {
+      const denied = await client.call(name,{...args,dryRun,batchId:'wrong-unit',paths:{openings:raw}});
+      assert.match(denied.text,/source_read_plan_unit_unsupported/u);
+      assert.equal(n('opening_balances'),0);
+      assert.equal(n('import_batches'),0);
+    }
     const preview = await client.call(name,args);
     assert.equal(preview.structured?.projection?.status,'preview',preview.text);
     assert.equal(n('opening_balances'),0);
@@ -215,5 +247,10 @@ test('旧账及增量的正常 stdio 在预检、正式和重试时核验同一�
     assert.deepEqual(db.prepare('SELECT code,debit,credit FROM voucher_entries ORDER BY line_no').all().map(Object.values),
       [['100299',12.87,0],['3001',0,12.87]]);
     assert.equal(db.prepare('SELECT status FROM vouchers').get().status,'posted');
+    const retry = await client.call(name,{...voucherArgs,dryRun:false,operationId:approvedOperationId});
+    assert.equal(retry.isError,false,retry.text);
+    assert.equal(n('vouchers'),1);
+    assert.equal(n('voucher_entries'),2);
+    assert.equal(n('import_batches'),2);
   } finally { await client.close(); }
 });

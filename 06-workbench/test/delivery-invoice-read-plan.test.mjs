@@ -124,3 +124,37 @@ test('位置计划不能产生不抵扣结论；购进含税成本仍需已过�
     assert.equal(result.coverage.invoicePurchaseCostEvidence.length,0);
   }
 });
+
+test('具名和位置交付均核整册封面、票面原单位及其他票表，不以数量单位或出库成本代替',async()=>{
+  const stock=await workbook(), mapping=ix(exactMap.map((r,i)=>Object.assign([...r],{1:'PRIVATE-I01',2:i===0?12:7})));
+  const unitCode='source_read_plan_unit_unsupported';
+  for(const [scenario,alter,code] of [
+    ['万元封面',(cover)=>{cover.mergeCells('A1:D1');cover.getCell('A1').value='全册金额及单价单位：万元';},unitCode],
+    ['相反期间',(cover)=>cover.addRow(['所属期间','2026-08']),'date_outside_scope'],
+    ['相反主体',(cover)=>cover.addRow(['销方识别号','ANOTHER-SELL']),'enterprise_mismatch'],
+    ['补充票表',(cover)=>cover.addRows([['发票号码','金额','金额单位'],['0003',88,'万元']]),unitCode],
+    ['公式原格',(cover)=>cover.addRows([['发票号码','金额','金额单位'],['0003',{formula:'40+48',result:88},'元']]),'xlsx_formula_unsupported'],
+    ['打印页眉',(cover)=>{cover.headerFooter.oddFooter='&C金额单位：分';},unitCode],
+    ['单价单位',(cover,sheet)=>{sheet.getCell('I1').value='单价(万元/件)';},unitCode],
+    ['逐行外币',(cover,sheet)=>{sheet.getCell('P1').value='交易币种';sheet.getCell('P2').value='CNY';sheet.getCell('P3').value='USD';},unitCode],
+    ['单元格显示的万元',(cover,sheet)=>{sheet.getCell('E2').numFmt='0.00"万元"';},unitCode],
+    ['元和原件货物单位',(cover,sheet)=>{cover.addRows([['金额单位','人民币元'],['导出日期','2026-10-02']]);
+      sheet.getCell('I1').value='单价（元/件）';sheet.getCell('E2').numFmt='[$¥-804]0.00';},null],
+  ]){
+    const wb=new ExcelJS.Workbook(), cover=wb.addWorksheet('Sheet1'), sheet=wb.addWorksheet('票面明细');
+    const labels=[...planHeaders];labels[0]='票内行号';labels[3]='计量单位';
+    sheet.addRows([labels,...plannedSaleRows]);alter(cover,sheet);
+    const file={name:'原件/2026-09销项发票.xlsx',bytes:Buffer.from(await wb.xlsx.writeBuffer())};
+    const plan={kind:'invoice-lines',sourceSha256:sha(file.bytes),table:2,headerRow:1,columns:{...planColumns}};
+    for(const planned of [true,false]){
+      const r=reviewInventory({files:[stock,mapping],sources:[{...opening,name:'2026-09期初库存.csv'},file,...(planned?[sidecar(file,plan)]:[])],
+        inventoryMinor:{closing:17000,purchaseBuyer:{name:'合成销方',taxpayerId:'PRIVATE-SELL'}},period:'2026-09'});
+      if(code){
+        assert.ok(r.issues.some(i=>i.code===code),scenario+': '+JSON.stringify(r.issues));
+        assert.equal(r.coverage.invoiceOriginalLines,0,scenario);assert.equal(r.coverage.invoiceLinksChecked,0,scenario);
+      }else{
+        assert.deepEqual(r.issues,[],scenario);assert.equal(r.coverage.invoiceOriginalLines,2);assert.equal(r.coverage.invoiceLinksChecked,2);
+      }
+    }
+  }
+});

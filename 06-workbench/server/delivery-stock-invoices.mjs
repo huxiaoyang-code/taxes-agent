@@ -1,7 +1,7 @@
 // 独立读取原票和交付索引，票面销售额只与索引核对，库存销售金额是结转成本。
 import {expenseEvidence,reviewExpenseMappings} from './delivery-stock-expense-proof.mjs';
 import {extname} from 'node:path';
-import {readDeliveryInvoicePlan} from './invoice-read-plan.mjs';
+import {hasInvoiceTable,readDeliveryInvoicePlan,readNamedDeliveryInvoices} from './invoice-read-plan.mjs';
 import {sourceReadDigest} from './source-read-plan.mjs';
 const txt=value=>String(value??'').trim();
 const norm=value=>txt(value).normalize('NFKC').toUpperCase().replace(/\s+/gu,'');
@@ -139,18 +139,24 @@ function invoiceReadPlans(sources, issue) {
   }
   return plans;
 }
-function plannedInvoiceSide(getValue, bound, stated) {
-  if (!bound) return '';
+function originalInvoiceSide(getValue, bound, stated, required) {
+  if (!bound) return required ? '' : stated;
   const seller=[getValue(['销方名称','销售方名称','销售方纳税人名称']),getValue(['销方识别号','销售方纳税人识别号'])];
   const buyer=[getValue(['购方名称','购买方名称']),getValue(['购方识别号','购买方纳税人识别号'])];
   const ownerMatch=party=>{
     const pairs=[[party[0],bound.name],[party[1],bound.taxpayerId]].filter(([printed,expected])=>printed && expected);
     const matches=pairs.filter(([printed,expected])=>txt(printed).normalize('NFKC')===txt(expected).normalize('NFKC')).length;
+    if (!pairs.length) return 'unknown';
     if (!matches) return 'other';
     return matches===pairs.length?'own':'conflict';
   };
   const sellerMatch=ownerMatch(seller), buyerMatch=ownerMatch(buyer);
-  if (!seller.some(Boolean) || !buyer.some(Boolean) || sellerMatch===buyerMatch || [sellerMatch,buyerMatch].includes('conflict')) return '';
+  if ([sellerMatch,buyerMatch].includes('conflict') || sellerMatch==='own' && buyerMatch==='own') return '';
+  if (required && (!seller.some(Boolean) || !buyer.some(Boolean) || sellerMatch!=='own' && buyerMatch!=='own')) return '';
+  if (sellerMatch!=='own' && buyerMatch!=='own') {
+    const own = stated === 'sale' ? sellerMatch : stated === 'purchase' ? buyerMatch : '';
+    return own==='other' ? '' : stated;
+  }
   const side=sellerMatch==='own'?'sale':'purchase';
   return stated && side!==stated?'':side;
 }
@@ -177,9 +183,24 @@ function collectSources({sources,listSheets,decimal,issue,period,periodChecks,pu
     if(!isProof && /原字段日期|余额表|凭证|分类编码/u.test(name)) continue;
     const hinted=invoiceDirection(name);
     let sheets;
-    try { sheets=attached ? readDeliveryInvoicePlan({...file,extension:extname(name).toLowerCase()},attached.plan) : listSheets(file); }
+    const scope={ownerName:purchaseBuyer?.name,ownerId:purchaseBuyer?.taxpayerId,
+      period:period && {from:period,to:period},role:hinted==='sale'?'sales':hinted};
+    try {
+      if (attached) sheets=readDeliveryInvoicePlan({...file,extension:extname(name).toLowerCase()},attached.plan,scope);
+      else {
+        sheets=listSheets(file);
+        if (!isProof && !/用途确认|底稿|索引|申报表/u.test(name) &&
+            (sheets.some(hasInvoiceTable) || /发票|原票|票头|[进销]项票/u.test(name))) {
+          if (!sheets.length) throw Object.assign(Error(),{code:'inventory_invoice_unreadable'});
+          sheets=readNamedDeliveryInvoices(sheets,scope);
+        }
+      }
+    }
     catch (error) {
-      issue(error.code ?? 'source_read_plan_invalid','accountant',{file:file.name},'原票位置计划核验失败，请核对原件、表头和列');
+      const pos={file:file.name,...error.position};
+      const note=error.code==='source_read_plan_unit_unsupported'?'原发票金额或单价的计量与人民币元口径冲突，请核原件所标单位、币种及其适用范围':
+        '请核对原票的表头、原始单元格、主体、期间及位置';
+      issue(error.code ?? 'source_read_plan_invalid','accountant',pos,note);
       continue;
     }
     if(!sheets.length && hinted && /发票|销项|进项/u.test(name)) summary.add(hinted);
@@ -212,26 +233,27 @@ function collectSources({sources,listSheets,decimal,issue,period,periodChecks,pu
         }
         continue;
       }
-      if(isProof || /底稿|测试依据|复核|映射|索引/u.test(doc) || /发票基础信息|票头/u.test(name) || plannedHeader) {
-        if(!isProof && (plannedHeader || /发票基础信息|票头/u.test(name) && hinted)){
+      const lineForm=headerRow(sheet,has=>has(numbered) && has(qtyNames) && has(unitNames) && (has(specNames) || has(skuNames) || has(['货物或应税劳务名称','商品名称','品名'])) && !has(targetLines));
+      const summaryForm=!lineForm && headerRow(sheet,has=>has(numbered) && has(amountNames) && has(['税额']) && has(['价税合计']));
+      if(isProof || /底稿|测试依据|复核|映射|索引/u.test(doc) || plannedHeader || !lineForm && (/发票基础信息|票头/u.test(doc) || summaryForm)) {
+        if(!isProof && (plannedHeader || /发票基础信息|票头/u.test(doc) || summaryForm)){
           if (hinted) summary.add(hinted);
-          const header=(plannedHeader || hinted==='purchase') && headerRow(sheet,has=>has(numbered) && has(amountNames) && has(['税额']) && has(['价税合计']));
+          const header=summaryForm;
           if(header)for(const row of sheet.rows.slice(header.index+1)){
             const g=names=>get(row.cells,header.h,names),number=g(numbered);
-            if (plannedHeader && !row.cells.some(v=>txt(v))) continue;
+            if (!row.cells.some(v=>txt(v))) continue;
             const data={amount:readNum(decimal,g(amountNames),true),tax:readNum(decimal,g(['税额']),true),
               gross:readNum(decimal,g(['价税合计']),true),seller:g(['销方名称','销售方名称']),buyer:g(['购方名称','购买方名称']),
               buyerId:g(['购方识别号','购买方纳税人识别号']),sellerId:g(['销方识别号','销售方纳税人识别号']),status:g(['发票状态','状态']),
               date:invoiceDate(row,header.h,sheet)};
-            let side=hinted;
-            if (plannedHeader) {
-              side=plannedInvoiceSide(g,purchaseBuyer,hinted);
-              const pos=at(file,sheet,row);
-              if (!side || !number) {issue('inventory_invoice_identity_unverified','accountant',pos,'票头的买卖双方、账套身份或票号无法对应');continue;}
-              summary.add(side);
-              if (data.amount===null || data.tax===null || data.gross!==data.amount+data.tax) {
-                issue('inventory_invoice_total_unverified','accountant',pos,'票头原件的金额、税额与价税合计不符');continue;
-              }
+            const side=originalInvoiceSide(g,purchaseBuyer,invoiceDirection(g(['类型','方向','购销类型'])) || hinted || invoiceDirection(sheet.name),plannedHeader);
+            const pos=at(file,sheet,row);
+            if (!side || !number) {issue('inventory_invoice_identity_unverified','accountant',pos,'票头的买卖双方、账套身份或票号无法对应');continue;}
+            summary.add(side);
+            if (data.amount===null || data.tax===null || data.gross!==data.amount+data.tax) {
+              issue('inventory_invoice_total_unverified','accountant',pos,'票头原件的金额、税额与价税合计不符');continue;
+            }
+            if (plannedHeader || header.h.some((label,i)=>periodCols.includes(label) && txt(row.cells[i])) || explicitPeriods(doc).length) {
               if (['conflict','unverified'].includes(checkStockPeriod({period,file,sheet,row,headers:header.h,headerNumber:sheet.rows[header.index].number,periodChecks,issue,kind:'发票票头'})))continue;
             }
             if(number && side==='purchase')indexed(purchaseHeaders,number,data);
@@ -239,7 +261,7 @@ function collectSources({sources,listSheets,decimal,issue,period,periodChecks,pu
         }
         continue;
       }
-      const form=headerRow(sheet,has=>has(numbered) && has(qtyNames) && has(unitNames) && (has(specNames) || has(skuNames) || has(['货物或应税劳务名称','商品名称','品名'])) && !has(targetLines));
+      const form=lineForm;
       if(!form) {
         if(hinted && /汇总表|票行|发票明细/u.test(doc)) summary.add(hinted);
         continue;
@@ -249,17 +271,16 @@ function collectSources({sources,listSheets,decimal,issue,period,periodChecks,pu
         if(!row.cells.some(v=>txt(v)))continue;
         const g=names=>get(row.cells,form.h,names), number=g(numbered);
         const stated=invoiceDirection(g(['类型','方向','购销类型','业务方向'])) || invoiceDirection(doc);
-        const side=plan ? plannedInvoiceSide(g,purchaseBuyer,stated) : stated;
-        if(!plan && !side && !hinted && !/发票|原票/u.test(doc))continue;
+        const side=originalInvoiceSide(g,purchaseBuyer,stated,!!plan);
         const pos=at(file,sheet,row);
         if(['conflict','unverified'].includes(checkStockPeriod({period,file,sheet,row,headers:form.h,headerNumber:sheet.rows[form.index].number,periodChecks,issue,kind:'购销原票'})))continue;
-        if(!number || !side){issue('inventory_invoice_identity_unverified','accountant',pos,plan?'请核对票号、原票买卖双方与实际账套的名称或税号':'原票明细缺票号或购销方向');continue;}
-        const ordinal=(counters.get(side+number)??0)+1;counters.set(side+number,ordinal);
+        if(!number || !side){issue('inventory_invoice_identity_unverified','accountant',pos,'请核对票号、原票买卖双方与实际账套的名称或税号');if (plan || !stated || !number) continue;}
+        const ordinalKey=(side || stated)+number,ordinal=(counters.get(ordinalKey)??0)+1;counters.set(ordinalKey,ordinal);
         const line=g(lineNames)||(plan?.columns.line?'':String(ordinal));
         if(!positiveLine(line)){issue('inventory_invoice_line_invalid','accountant',pos,'不能唯一定位票内行');continue;}
-        const key=ticket(side,number,line);
+        const key=ticket(side || stated,number,line);
         const product=g(['货物或应税劳务名称','商品名称','品名','货物名称']),qty=g(qtyNames),net=g(amountNames);
-        const item={key,side,number,line,product,unit:g(unitNames),spec:g(specNames),sku:g(skuNames),qty:readNum(decimal,qty,true),amount:readNum(decimal,net,true),status:g(['发票状态','状态']),at:pos};
+        const item={key,side:side || stated,number,line,product,unit:g(unitNames),spec:g(specNames),sku:g(skuNames),qty:readNum(decimal,qty,true),amount:readNum(decimal,net,true),status:g(['发票状态','状态']),at:pos,...(!side && {conflict:true})};
         const redLabels=['被红冲蓝字数电发票号码','被红冲蓝字发票号码','对应正数发票号码'];
         const references=redLabels.filter(label=>g([label])).map(label=>label+':'+g([label]));
         Object.assign(item,{quantityBlank:qty==='',positive:g(['是否正数发票']),order:g(['订单号','订单编号','备注']),
@@ -269,13 +290,15 @@ function collectSources({sources,listSheets,decimal,issue,period,periodChecks,pu
           seller:g(['销方名称','销售方名称','销售方纳税人名称']),sellerId:g(['销方识别号','销售方纳税人识别号']),
           date:invoiceDate(row,form.h,sheet),time:/[T\s]((?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d)/u.exec(g(['开票日期']))?.[1]??'',
           invoiceType:g(['发票票种','票种'])});
-        if (plan) {
-          const price=plan.columns.unitPrice;
+        {
+          const price=form.h.indexOf('单价')+1;
           if (price && qty && (item.qty===null || item.amount===null || !invoicePriceMatches?.(row,price-1,item.qty,item.amount))) {
             issue('inventory_invoice_price_amount_unverified','accountant',{...pos,column:price},'原票数量乘单价与不含税金额无法核对，请核对原列、显示精度和金额');continue;
           }
-          if (plan.columns.tax && plan.columns.gross && (item.amount===null || item.tax===null || item.gross!==item.amount+item.tax)) {
-            issue('inventory_invoice_total_unverified','accountant',pos,'原票金额与税额不能核对至价税合计');continue;
+          if (form.h.includes('税额') && form.h.includes('价税合计') && (item.amount===null || item.tax===null || item.gross!==item.amount+item.tax)) {
+            issue('inventory_invoice_total_unverified','accountant',pos,'原票金额与税额不能核对至价税合计');
+            if (plan) continue;
+            item.conflict=true;
           }
         }
         if((qty && item.qty===null) || (net && item.amount===null))issue('inventory_invoice_source_value_invalid','accountant',pos,'原票数量或金额无法解析');
@@ -390,7 +413,7 @@ function reviewTable({file,sheet,form},ctx) {
     const side=invoiceDirection(g(['方向','类型','购销类型'])) || invoiceDirection(file.name+'/'+sheet.name);
     const key=ticket(side,g(numbered),g(lineNames)), source=originals.get(key);
     if(!source){issue('inventory_invoice_map_source_missing','accountant',pos,'索引中的票号、购销方向及票内行未对应原件');continue;}
-    coverage.invoiceLinksChecked++;
+    if (!source.conflict) coverage.invoiceLinksChecked++;
     const method=g(kindNames),sheetName=g(sheetNames),rowNumber=g(targetLines);
     const excluded=!maybeTarget(sheetName) && !maybeTarget(rowNumber);
     const spec=g(specNames),unit=g(unitNames),rawQty=g(['分配数量','映射数量',...qtyNames]),qty=readNum(decimal,rawQty,true);
@@ -414,6 +437,11 @@ function reviewTable({file,sheet,form},ctx) {
     if(discounts.has(key))continue;
     if(source.side==='purchase' && source.quantityBlank && source.amount<0n && !expenseByLine.get(key)?.red){
       issue('inventory_invoice_adjustment_unverified','accountant',pos,'负金额无数量行缺少同票唯一货物、订单及价税勾稽依据');continue;
+    }
+    if (source.conflict) {
+      if (side==='purchase' && item.purchaseAmount!==0n)
+        issue('inventory_purchase_amount_unreconciled','accountant',{...item.at,field:'购入金额'},'原票主体或价税存在冲突，无法核实该库存行的购入成本');
+      continue;
     }
     const skuConflict=!!(source.sku && item.id && source.sku!==item.id);
     if(skuConflict)issue('inventory_invoice_sku_conflict','accountant',pos,'票面商品编码与目标库存商品编码不同，请核对编码体系及对应原件',source.sku,item.id);
@@ -584,7 +612,7 @@ export function reviewStockInvoiceLinks({files,sources,items,listSheets,decimal,
   Object.assign(coverage,{invoiceOriginalLines:0,invoiceMappingTables:0,invoiceLinksChecked:0,invoiceDiscountEvidence:[],invoicePurchaseCostEvidence:[],invoiceExpenseEvidence:[]});
   const {originals,proof,deductionClaims,purchaseHeaders}=collectSources({sources,listSheets,decimal,issue,period,periodChecks,purchaseBuyer,invoicePriceMatches});
   const tables=mappingTables(files,listSheets);
-  coverage.invoiceOriginalLines=originals.size;
+  coverage.invoiceOriginalLines=[...originals.values()].filter(source=>!source.conflict).length;
   coverage.invoiceMappingTables=tables.length;
   if(originals.size && !tables.length) issue('inventory_invoice_mapping_missing','accountant',{field:'票行与库存行'},'有购销票行原件，缺少按票号、票内行定位的库存映射或排除表');
   const ctx={originals,proof,items,coverage,decimal,display,issue,sources,listSheets,period,periodChecks,

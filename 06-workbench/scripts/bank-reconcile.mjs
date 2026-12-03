@@ -444,21 +444,20 @@ function accountView(account) {
   };
 }
 
-function importPreview(flags) {
+function importPreview(flags, csvInput) {
   const ctx = openDatabase();
   return withDb(ctx, (db) => {
     const result = BANK.previewBankImport(db, {
       ...requireScope(flags),
       sourceId: flagText(flags, "source", { required: true }),
       period: flagText(flags, "period", { required: true }),
-      csvText: readTextFile(flagText(flags, "csv", { required: true }), { flag: "csv" }),
-      mapping: readMapping(flags),
+      ...csvInput,
     });
     return result;
   });
 }
 
-function importBatch(flags) {
+function importBatch(flags, csvInput) {
   const ctx = openDatabase();
   return withDb(ctx, (db) => {
     const result = BANK.importBankBatch(db, {
@@ -466,8 +465,7 @@ function importBatch(flags) {
       sourceId: flagText(flags, "source", { required: true }),
       period: flagText(flags, "period", { required: true }),
       batchId: flagText(flags, "batch", { required: true }),
-      csvText: readTextFile(flagText(flags, "csv", { required: true }), { flag: "csv" }),
-      mapping: readMapping(flags),
+      ...csvInput,
     });
     return result;
   });
@@ -701,10 +699,22 @@ async function runCommand(name, flags) {
   activeContext = ctx;
   try {
     if (statement) return await runStatementCommand(name, flags, ctx);
+    let csvInput;
+    if (name === 'import-preview' || name === 'import') {
+      const { verifyMappedBankCsv } = await import('../server/bank-statement-source.mjs');
+      csvInput = {csvText:readTextFile(flagText(flags,'csv',{required:true}),{flag:'csv'}),mapping:readMapping(flags)};
+      const printed = verifyMappedBankCsv(csvInput.csvText,csvInput.mapping);
+      if (printed.length) {
+        const {statementAccountDigest,statementAccountMismatches} = await import('../server/bank-statement-account.mjs');
+        const {account} = BANK.resolveBankScope(ctx.db,requireScope(flags));
+        const [issue] = statementAccountMismatches(printed,statementAccountDigest(account.bank_account_no));
+        if (issue) throw new CliError(issue.code,'原件的本方号码与银行账户登记不符。',issue.location);
+      }
+    }
     const writable=new Set(['account-register','import','resolve-ambiguity','candidates','confirm','cancel','matches','transactions','reconcile','status']);
-    if (writable.has(name)) return await withCliWrite(ctx, flags, () => spec.run(flags));
+    if (writable.has(name)) return await withCliWrite(ctx, flags, () => spec.run(flags, csvInput));
     STORAGE.assertBankSchemaReady(ctx.db);
-    return await spec.run(flags);
+    return await spec.run(flags, csvInput);
   } finally {
     activeContext = null;
     try { ctx.db.close(); } catch { /* 忽略关闭错误 */ }
