@@ -80,6 +80,20 @@ test('传输返回不冒充业务成功，嵌套规则和原生元数据被保�
   assert.equal(partial.end.businessOutcome,'partial');assert.equal(partial.end.ruleVersion,'native/1');assert.equal(partial.end.codeDigest,'native-code');assert.equal(partial.end.scope.accountSetId,3);assert.equal(partial.end.catalogDigest,'catalog');
   assert.equal(partial.end.nativeOperationId,'native-id-from-header');assert.equal(partial.end.metadata.configuredTarget.databasePath,'synthetic.db');
 });
+test('原生回执与异常的 applied=unknown 都保留写入未知',async()=>{
+  const auditDir=await temp();
+  const native={ok:false,applied:'unknown',nextAction:'query_original_operation'};
+  let callId;
+  await withFinanceCall({auditDir,tool:'synthetic_write'},async()=>{callId=currentFinanceCall().callId;return native;});
+  const returned=await readFinanceCall({auditDir,callId});
+  assert.deepEqual([returned.status,returned.end.businessOutcome,returned.end.writeOutcome],['unknown','unknown','unknown']);
+  assert.deepEqual(returned.output,native);
+
+  const error=Object.assign(Error('synthetic_write_receipt'),{applied:'unknown',nextAction:'query_original_operation'});
+  await assert.rejects(withFinanceCall({auditDir,tool:'synthetic_write'},async()=>{callId=currentFinanceCall().callId;throw error;}),e=>e===error);
+  const failed=await readFinanceCall({auditDir,callId});
+  assert.deepEqual([failed.status,failed.end.businessOutcome,failed.end.writeOutcome],['unknown','unknown','unknown']);
+});
 test('年度manifestPaths数组自动进入本机来源观察',async()=>{
   const auditDir=await temp(),manifest=join(auditDir,'synthetic-month.json');await writeFile(manifest,'{"synthetic":true}');
   await withFinanceCall({auditDir,tool:'synthetic_annual',args:{manifestPaths:[manifest]}},async()=>({status:'partial'}));

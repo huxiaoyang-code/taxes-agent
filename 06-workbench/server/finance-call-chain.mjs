@@ -170,7 +170,7 @@ export async function withFinanceCall(options, fn) {
       state:/^[a-f0-9]{64}$/.test(source.sha256??source.digest??'')?'observed':'unverified',sha256:source.sha256??source.digest??null,
       ...(source.bytes!==undefined?{bytes:source.bytes}:{}),observedAt:source.observedAt,observationStage:'native_loaded'}));
     const baselines=[...sources,...loadedSources],after=await sourceState(baselines);
-    const writeUnknown=[error?.failure?.writeOutcome,error?.writeOutcome,value?.writeOutcome].includes('unknown');
+    const writeUnknown=[error?.failure?.writeOutcome,error?.writeOutcome,value?.writeOutcome,error?.applied,value?.applied].includes('unknown');
     const status = writeUnknown ? 'unknown' : error ? 'failed' : ['failed','unknown','rejected'].includes(value?.status) ? value.status : value?.isError===true||value?.ok===false||value?.success===false ? 'failed' : 'returned';
     const businessOutcome=writeUnknown?'unknown':error?'failed':value?.ok===false||value?.success===false||value?.isError===true?'failed':value?.status??'not_asserted';
     const metadata=reference.metadata,ruleVersion=metadata.ruleVersion??value?.ruleVersion??value?.rules?.ruleVersion??value?.actualImpact?.domain?.ruleVersion??null;
