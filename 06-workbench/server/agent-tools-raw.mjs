@@ -484,9 +484,7 @@ const HANDLERS = dict({
   },
 
   legacy_book_import: (args) => {
-    const payload = args.payload
-      || (args.texts ? A.parseImportTexts(args.texts, args.meta || {}) : null)
-      || (args.files ? A.parseImportTexts(decodeFiles(args.files, args.encoding), args.meta || {}) : null);
+    const payload = A.resolveLegacyImportPayload(args);
     if (!payload) throw new ToolError("payload_or_texts_or_files_required", "需要 payload / texts / files / paths 之一");
     // 与 MCP/HTTP 语料一致：默认预检，只有显式 dryRun=false 才落库。
     return A.importAccountSet(payload, { dryRun: args.dryRun !== false, enterprise: args.enterprise, profileId: args.profileId });
@@ -494,9 +492,7 @@ const HANDLERS = dict({
 
   // ---- 增量导入（LOCAL-01）：稳定来源 / 企业身份 + 批次幂等 + 来源凭证去重 / 冲突 ----
   book_import_incremental: (args) => {
-    const payload = args.payload
-      || (args.texts ? A.parseImportTexts(args.texts, args.meta || {}) : null)
-      || (args.files ? A.parseImportTexts(decodeFiles(args.files, args.encoding), args.meta || {}) : null);
+    const payload = A.resolveLegacyImportPayload(args);
     const result = importIncremental({
       payload,
       // 与既有导入一致：默认只预检，只有显式 dryRun=false 才落库。
@@ -679,14 +675,7 @@ const SUBAGENTS = [
   { runtimeName: "legacy-book-import", displayName: "导入旧账" },
 ];
 
-/** 把 base64 文件按指定编码解码成文本（供 CLI/Agent 直传文件用）。 */
-export function decodeFiles(files = {}, encoding = "utf-8") {
-  const out = {};
-  for (const [k, v] of Object.entries(files)) {
-    if (typeof v === "string" && v) out[k] = new TextDecoder(encoding).decode(Buffer.from(v, "base64"));
-  }
-  return out;
-}
+export { decodeLegacyImportFiles as decodeFiles } from './legacy-import-csv.mjs';
 
 export const AGENT_TOOL_NAMES = [
   ...Object.keys(HANDLERS),

@@ -215,7 +215,8 @@ export function publishReviewedDelivery({workspace,version,files,evidenceSources
     if(legacyLedger){
       requiredDirectory(target);
       const legacyManifestHash=digest(manifestFor(legacyLedger));
-      if(hashFile(join(target,'manifest.json'))===legacyManifestHash){
+      const targetManifest=join(target,'manifest.json');
+      if(lstatSync(targetManifest,{throwIfNoEntry:false})?.isFile()&&hashFile(targetManifest)===legacyManifestHash){
         // 同一版旧包按原清单和原账簿摘要复验，保留既有签出。
         expected.set(ledger.path,legacyLedger.sha256);
         expected.set('manifest.json',legacyManifestHash);

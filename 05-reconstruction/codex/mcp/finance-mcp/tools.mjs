@@ -158,7 +158,7 @@ const BACKEND_TOOLS = [
       enterprise: ENTERPRISE, profileId: PROFILE_ID,
       payload: { type: "object", description: "{account_set, accounts, opening_balances, vouchers}" },
       texts: { type: "object", description: "CSV 文本：{meta, accounts, openings, vouchers}" },
-      paths: { type: "object", description: "本机 CSV 路径：{meta, accounts, openings, vouchers}" },
+      paths: { type: "object", description: "本机 .csv 文件：{meta, accounts, openings, vouchers}。校验文件名及实际内容" },
       files: { type: "object", description: "CSV base64：{meta, accounts, openings, vouchers}" },
       encoding: { type: "string", description: "files 解码编码，如 utf-8 / gbk" },
       meta: { type: "object", description: "覆盖账套信息：{name, taxpayer_type, accounting_standard, start_period}" },
@@ -170,7 +170,7 @@ const BACKEND_TOOLS = [
       auxiliaryAppendix: AUX_APPENDIX,
       dryRun: { type: "boolean", description: "缺省 true=仅预检（不写任何表）；显式 false=正式导入" },
       enterprise: ENTERPRISE, profileId: PROFILE_ID,
-      paths: { type: "object", description: "本机四CSV路径，保留企业身份envelope" },
+      paths: { type: "object", description: "本机 .csv 文件：{meta, accounts, openings, vouchers}。校验文件名及实际内容" },
       batchId: { type: "string", description: "调用方稳定批次 ID；同批重试不重复记账，内容变化拒绝" },
       source: obj({
         system: { type: "string", description: "来源系统标识，例如旧账来源名" },

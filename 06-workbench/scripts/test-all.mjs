@@ -155,6 +155,7 @@ const steps = [
   // 短业务基线：受限来源/税负合同与独立冷启动程序链；真实模型阳性另用验收脚本。
   ...['business-baseline','business-baseline-adapters','business-baseline-feedback','business-baseline-e2e'].map(name=>({name,file:join(WORKBENCH,'test',name+'.test.mjs'),cwd:WORKBENCH})),
   {name:'host-claude-argv',file:join(WORKBENCH,'test','host-claude-argv.test.mjs'),cwd:WORKBENCH},
+  {name:'finance-call-trace',file:join(WORKBENCH,'test','finance-call-trace.test.mjs'),cwd:WORKBENCH,nodeArgs:['--test']},
 ];
 const results = [];
 for (const step of steps) {

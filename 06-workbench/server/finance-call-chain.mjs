@@ -140,11 +140,14 @@ export async function withFinanceCall(options, fn) {
   const descriptors = sourceDescriptors(options), sources = await sourceState(descriptors), startedAt = new Date().toISOString(), start = performance.now();
   const input = await save(join(directory,'input.json'), snapshot(policyInput ?? options.args ?? {}));
   const initialScope=policyInput?{}:scopeOf(options);
+  const transportTrace=options.transportTrace;
   const begin = {version:'finance-call-record/1', callId, tool:options.tool, startedAt, scope:initialScope, scopeState:Object.keys(initialScope??{}).length?'provided':'unknown', input, sources,
     configuredTarget:policyInput?null:snapshot({databasePath:process.env.FINANCE_DATABASE_PATH??null,apiBase:process.env.FINANCE_API_BASE??null,verification:'configured_only_not_runtime_proof'}),
     recorderCodeDigest:await recorderVersion(), parentCallId:currentFinanceCall()?.callId ?? null,
+    ...(transportTrace && {transport:{sessionId:transportTrace.sessionId, requestId:transportTrace.requestId}}),
     evidenceMeaning:'本机文件与调用记录可核验；不证明原件真实、业务判断正确或已获人审。'};
   const beginRef = await save(join(directory,'begin.json'), begin);
+  transportTrace?.linked(callId);
   const reference = Object.freeze({callId, auditDir:root, recordPath:directory, metadata:{}});
   let value, error, completed = false;
   try { value = await runInFinanceCall(reference, annotateCallRecord, async()=>{
@@ -171,6 +174,7 @@ export async function withFinanceCall(options, fn) {
     const businessOutcome=error?'failed':value?.ok===false||value?.success===false||value?.isError===true?'failed':value?.status??'not_asserted';
     const metadata=reference.metadata,ruleVersion=metadata.ruleVersion??value?.ruleVersion??value?.rules?.ruleVersion??value?.actualImpact?.domain?.ruleVersion??null;
     const codeDigest=metadata.codeDigest??value?.codeDigest??value?.actualImpact?.domain?.codeDigest??null;
+    const nativeOperationId=metadata.nativeOperationId??value?.operationId??value?.receipt?.operationId??null;
     await save(join(directory,'end.json'), {version:'finance-call-record/1', callId, beginSha256:beginRef.sha256,
       finishedAt:new Date().toISOString(), durationMs:Math.round((performance.now()-start)*1000)/1000,
       status,businessOutcome,executionCompleted:completed,output,loadedSources,sourcesAfter:after,metadata,
@@ -178,8 +182,9 @@ export async function withFinanceCall(options, fn) {
       scope:metadata.scope??initialScope,scopeState:Object.hasOwn(metadata,'scope')&&Object.keys(metadata.scope??{}).length?'observed':Object.keys(initialScope??{}).length?'provided':'unknown',
       ruleVersion:snapshot(ruleVersion),ruleVersionState:ruleVersion===null?'unknown':'observed',codeDigest:snapshot(codeDigest),codeVersionState:codeDigest===null?'unknown':'observed',
       catalogDigest:metadata.catalogDigest??value?.rules?.catalogDigest??null,
-      nativeOperationId:metadata.nativeOperationId??value?.operationId??value?.receipt?.operationId??null,
+      nativeOperationId,
       nativeOperationMeaning:'操作身份只用于关联原生审计；存在ID不证明业务已经执行或成功。'});
+    transportTrace?.finished({callId,nativeOperationId,status});
   } catch (recordError) {
     const failure = Object.assign(Error('finance_call_recording_failed'), {code:'finance_call_recording_failed', callId, recordPath:directory,
       executionCompleted:completed, retryable:false, writeOutcome:'unknown', cause:recordError, originalError:error});

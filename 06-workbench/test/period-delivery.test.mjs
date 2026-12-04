@@ -293,6 +293,10 @@ test('正常 Direct 制单人提交 15B、复核人按同版签出；原表错�
       const posted=signedBooks.prepare("SELECT e.credit FROM vouchers v JOIN voucher_entries e ON v.id=e.voucher_id "+
         "WHERE v.account_set_id=? AND v.period=? AND v.status='posted' AND e.code='222101' ORDER BY v.number").all(set.id,period);
       assert.deepEqual(posted.map(row=>row.credit),[5,13.64]);
+      assert.equal(existsSync(signedBookPath+'-wal'),false);
+      assert.equal(existsSync(signedBookPath+'-shm'),false);
+      const verified=await review(verifier,{version:checked.version});
+      assert.equal(verified.package,checked.package);
     } finally {signedBooks.close();}
     assert.equal(hash(readFileSync(signedBookPath)),archivedHash);
     assert.equal(existsSync(signedBookPath+'-wal'),false);
