@@ -9,7 +9,8 @@ const identityFixture = () => ({ enterpriseKey: 'SYNTHETIC-import-incremental-te
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { spawn } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -66,7 +67,7 @@ async function withBackend(run) {
       env: { FINANCE_API_BASE: base }, cwd: here,
     }).start();
     await client.initialize('import-incremental-synthetic-test');
-    await run(client, base);
+    await run(client, base, directory);
   } finally {
     if (client) await client.close();
     if (child && child.exitCode === null && child.signalCode === null) child.kill();
@@ -391,5 +392,48 @@ test('MCP 旧 legacy_book_import 入口行为不变（默认预检）', async ()
     assert.equal(formalRaw.created.name, 'MCP 旧接口公司');
     // 旧入口不产生增量导入的身份 / 批次记录，因此批次查询明确报「不存在」。
     await fails(client, 'book_import_batch', { batchId: 'legacy-none' }, 'batch_not_found');
+  });
+});
+
+test('旧账预检及正式导入拒绝位置计划原名、Windows 扩展名别名和改名文件', async () => {
+  await withBackend(async (client, base, directory) => {
+    const openings = join(directory, 'openings.csv');
+    writeFileSync(openings, '科目编码,借方,贷方\n1002,20,0\n3001,0,20\n');
+    const plan = JSON.stringify({kind:'legacy-meta',sourceSha256:'a'.repeat(64),table:1,headerRow:1,columns:{key:1,value:2}});
+    const original = join(directory, 'meta.csv.read-plan.'+'b'.repeat(64)+'.json');
+    const renamed = join(directory, 'renamed.csv');
+    writeFileSync(original, plan);
+    writeFileSync(renamed, plan);
+    const paths = [original, renamed];
+    if (process.platform === 'win32') paths.push(original.slice(0, -4) + 'JSON');
+    const enterprise = identityFixture();
+    const legacy = {enterprise, meta:meta()};
+    const incremental = {batchId:'MCP-PLAN', source:{...SOURCE, ...enterprise}, meta:meta()};
+    const db = new DatabaseSync(join(directory, 'workbench.db'), {readOnly:true});
+    try {
+      const counts = () => ['account_sets','opening_balances','import_batches']
+        .map(table => db.prepare('SELECT count(*) AS n FROM '+table).get().n);
+      assert.deepEqual(counts(), [0,0,0]);
+      for (const dryRun of [true, false]) {
+        for (const path of paths) {
+          for (const [name, args] of [['legacy_book_import', legacy], ['book_import_incremental', incremental]]) {
+            await fails(client, name, {...args, dryRun, paths:{meta:path, openings}}, 'source_read_plan_import_unavailable');
+            assert.deepEqual(counts(), [0,0,0]);
+          }
+        }
+      }
+      await fails(client, 'legacy_book_import', {...legacy, dryRun:false, encoding:'utf-16le',
+        paths:{meta:renamed}}, 'source_read_plan_import_unavailable');
+      assert.deepEqual(counts(), [0,0,0]);
+      await ok(client, 'legacy_book_import', {...legacy, dryRun:false, paths:{openings}});
+      assert.deepEqual(counts(), [1,2,0]);
+      const appendSource = {...SOURCE, ...identityFixture()};
+      const {accountSetId} = await ok(client, 'account_set_create', {...meta(), enterprise:appendSource});
+      await ok(client, 'book_import_incremental', {...incremental, source:appendSource, accountSetId,
+        mode:'append', confirmNewBinding:true, dryRun:false, paths:{openings}});
+      assert.deepEqual(counts(), [2,4,1]);
+    } finally {
+      db.close();
+    }
   });
 });

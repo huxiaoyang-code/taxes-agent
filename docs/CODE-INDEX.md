@@ -9,6 +9,8 @@
 | 银行结单 | [结单读取](../06-workbench/server/bank-statement-source.mjs)、[账号归属](../06-workbench/server/bank-statement-account.mjs)、[离线账前资料](../06-workbench/server/bank-material-read-plan.mjs) | [字段与错位](../06-workbench/test/bank-statement-read-plan.test.mjs)、[终端导入和账库读回](../06-workbench/test/bank-statement-cli.test.mjs) |
 | 发票票头与明细 | [发票字段](../06-workbench/server/invoice-read-plan.mjs)、[离线资料](../06-workbench/server/offline-material-adapters.mjs)、[交付复核](../06-workbench/server/delivery-stock-invoices.mjs) | [原件、金额与归属](../06-workbench/test/invoice-read-plan.test.mjs)、[逐行复核](../06-workbench/test/delivery-invoice-read-plan.test.mjs) |
 | 一般纳税人增值税申报表 | [原表坐标、合并范围、表名与纳税人和所属期核对](../06-workbench/server/return-read-plan.mjs)、[每笔金额的单位依据与整数分换算](../06-workbench/server/return-money-units.mjs)、[逐栏账面差额与缺证待核](../06-workbench/server/delivery-vat-review.mjs) | [平行表头、声明归属与单位冲突](../06-workbench/test/return-read-plan.test.mjs)、[制单、复核与归档](../06-workbench/test/period-delivery.test.mjs) |
+| 旧账 CSV | [MCP 本机路径读取与计划拒绝](../05-reconstruction/codex/mcp/finance-mcp/server.mjs) | [预检、正式导入与 SQLite 终态](../05-reconstruction/codex/mcp/finance-mcp/import-incremental-test.mjs) |
+| 交付账簿 | [签出暂存、清单登记与验包](../06-workbench/server/delivery-release.mjs) | [普通只读开库、旧包复用和损坏阻断](../06-workbench/test/delivery-release.test.mjs) |
 
 在生成工作区时选择内置后端后，宿主查询目录经内部门面调用[本机目录执行](../06-workbench/server/finance-builtin-query-catalog.mjs)。[四宿主启动说明](../05-reconstruction/codex/hosts/START-HERE.md) · [目录路由回归](../06-workbench/test/finance-mcp-builtin-catalog.test.mjs)
 

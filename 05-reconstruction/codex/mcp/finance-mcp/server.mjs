@@ -192,14 +192,29 @@ function listSkills(view) {
 }
 
 // ------------------------------------------------------------------ 工具实现
+function isLegacyReadPlan(text) {
+  if (!text.trimStart().startsWith('{')) return false;
+  let plan;
+  try { plan = JSON.parse(text); } catch { return false; }
+  return typeof plan?.kind === 'string' && /^legacy-(?:meta|accounts|openings|vouchers)$/u.test(plan.kind)
+    && Object.hasOwn(plan, 'sourceSha256');
+}
+
 /** 读取 legacy_book_import 的本机 CSV 路径（与 Codex 同机时免 base64）。 */
 function readPathTexts(args) {
   const texts = { ...(args.texts || {}) };
   const encoding = args.encoding || "utf-8";
+  const planUnavailable = () => new ToolCallError('source_read_plan_import_unavailable', '当前旧账导入需要原格式 CSV，请选择账务 CSV 文件。');
   for (const key of ["meta", "accounts", "openings", "vouchers"]) {
     const p = args.paths[key];
     if (!p) continue;
-    texts[key] = new TextDecoder(encoding).decode(readFileSync(String(p)));
+    const path = String(p);
+    // Windows 会解析不同后缀拼写。改名或文件别名也不能让计划内容进入 CSV 导入器。
+    if (/\.read-plan(?:\.[a-f0-9]{64})?\.json[. ]*$/iu.test(basename(path))) throw planUnavailable();
+    const bytes = readFileSync(path);
+    const text = new TextDecoder(encoding).decode(bytes);
+    if (isLegacyReadPlan(text) || (encoding !== 'utf-8' && isLegacyReadPlan(bytes.toString('utf8')))) throw planUnavailable();
+    texts[key] = text;
   }
   return texts;
 }
@@ -276,7 +291,8 @@ async function callTool(name, args = {}, executionOptions={}) {
     if (args.paths && typeof args.paths === "object") {
       try {
         payload.texts = readPathTexts(args);
-      } catch {
+      } catch (error) {
+        if (error instanceof ToolCallError) throw error;
         // 不回显路径、文件名或原始异常。
         throw new ToolCallError("path_read_failed", "path_read_failed");
       }

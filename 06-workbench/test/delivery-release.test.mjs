@@ -79,6 +79,41 @@ test('多账套导出的数据库可重算同版，不含其他账套、后期�
     assert.throws(()=>publishReviewedDelivery({...f,files:[{name,bytes:Buffer.alloc(1)}]}),/file_invalid/);
   }
 });
+
+test('WAL 源快照签出后支持普通只读开库，重试也能复用完整的旧格式签出',()=>{
+  const f=fixture();
+  const source=new DatabaseSync(f.snapshotPath);
+  try{assert.equal(source.prepare('PRAGMA journal_mode=WAL').get().journal_mode,'wal');}
+  finally{source.close();}
+  const original=readFileSync(f.snapshotPath);
+  const relative=publishReviewedDelivery(f),dir=join(f.workspace,relative),book=join(dir,'books.sqlite');
+  const manifestFile=join(dir,'manifest.json'),manifestBytes=readFileSync(manifestFile);
+  const sha=bytes=>createHash('sha256').update(bytes).digest('hex');
+  const archived=readFileSync(book);
+  const bookDb=new DatabaseSync(book,{readOnly:true});
+  try{
+    assert.equal(bookDb.prepare('PRAGMA journal_mode').get().journal_mode,'delete');
+    assert.equal(bookDb.prepare('SELECT count(*) AS n FROM voucher_entries').get().n,2);
+  }finally{bookDb.close();}
+  assert.deepEqual(readFileSync(f.snapshotPath),original);
+  assert.deepEqual(readFileSync(book),archived);
+  assert.deepEqual(readdirSync(dir).sort(),['books.sqlite','manifest.json','outputs']);
+  assert.equal(verifyReviewedDelivery({...f,manifestSha256:sha(manifestBytes)}),relative);
+  assert.equal(publishReviewedDelivery(f),relative);
+
+  const legacyManifest=JSON.parse(manifestBytes);
+  legacyManifest.ledger.sha256=sha(original);
+  legacyManifest.ledger.bytes=original.length;
+  const legacyManifestBytes=Buffer.from(JSON.stringify(legacyManifest,null,2)+'\n');
+  writeFileSync(book,original);
+  writeFileSync(manifestFile,legacyManifestBytes);
+  assert.equal(publishReviewedDelivery(f),relative);
+  assert.equal(verifyReviewedDelivery({...f,manifestSha256:sha(legacyManifestBytes)}),relative);
+  assert.deepEqual(readFileSync(book),original);
+  writeFileSync(book+'-wal','额外文件');
+  assert.throws(()=>verifyReviewedDelivery({...f,manifestSha256:sha(legacyManifestBytes)}),/damaged/);
+  assert.throws(()=>publishReviewedDelivery(f),/damaged/);
+});
 test('两个同时发布者复用完整版本，路径大小写歧义不会生成新包',async()=>{
   const f=fixture(true);
   const module=new URL('../server/delivery-release.mjs',import.meta.url).href;
