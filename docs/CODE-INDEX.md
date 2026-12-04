@@ -9,6 +9,8 @@
 | 银行结单 | [结单读取](../06-workbench/server/bank-statement-source.mjs)、[账号归属](../06-workbench/server/bank-statement-account.mjs)、[离线账前资料](../06-workbench/server/bank-material-read-plan.mjs) | [字段与错位](../06-workbench/test/bank-statement-read-plan.test.mjs)、[终端导入和账库读回](../06-workbench/test/bank-statement-cli.test.mjs) |
 | 发票票头与明细 | [发票字段](../06-workbench/server/invoice-read-plan.mjs)、[离线资料](../06-workbench/server/offline-material-adapters.mjs)、[交付复核](../06-workbench/server/delivery-stock-invoices.mjs) | [原件、金额与归属](../06-workbench/test/invoice-read-plan.test.mjs)、[逐行复核](../06-workbench/test/delivery-invoice-read-plan.test.mjs) |
 | 一般纳税人增值税申报表 | [原表坐标、合并范围、表名与纳税人和所属期核对](../06-workbench/server/return-read-plan.mjs)、[每笔金额的单位依据与整数分换算](../06-workbench/server/return-money-units.mjs)、[逐栏账面差额与缺证待核](../06-workbench/server/delivery-vat-review.mjs) | [平行表头、声明归属与单位冲突](../06-workbench/test/return-read-plan.test.mjs)、[制单、复核与归档](../06-workbench/test/period-delivery.test.mjs) |
+| 旧账 CSV | [MCP 路径校验](../05-reconstruction/codex/mcp/finance-mcp/server-runtime.mjs)、[CSV 内容校验](../06-workbench/server/legacy-import-csv.mjs)、[资料槽解析](../06-workbench/server/accounting.mjs) | [预检、正式导入与 SQLite 终态](../05-reconstruction/codex/mcp/finance-mcp/import-incremental-test.mjs) |
+| 交付账簿 | [签出暂存、清单登记与验包](../06-workbench/server/delivery-release.mjs) | [普通只读开库、旧包复用和损坏阻断](../06-workbench/test/delivery-release.test.mjs) |
 
 在生成工作区时选择内置后端后，宿主查询目录经内部门面调用[本机目录执行](../06-workbench/server/finance-builtin-query-catalog.mjs)。[四宿主启动说明](../05-reconstruction/codex/hosts/START-HERE.md) · [目录路由回归](../06-workbench/test/finance-mcp-builtin-catalog.test.mjs)
 
@@ -70,6 +72,7 @@ MCP 运行源码进入工作台的唯一导入目标是[内部门面](../06-work
 - 独立账前核对：`plugins/finance/skills/prebook-review/SKILL.md`；后端 `06-workbench/server/finance-prebook-contracts.mjs`、`finance-prebook-evidence.mjs`、`finance-prebook.mjs`。`finance_prebook_review`核对上期及本期基础资料、一般／小规模VAT条件试算、老板声明与补件重算，不写正式账；`finance_record_contract(recordType=prebook)`披露实际输入及回复合同。
 - 账前合成演示：`plugins/finance/skills/prebook-review/scripts/demo.mjs`，调用真实MCP执行缺票→回复→补件重算和小规模非零税额；插件 `tests/structure.test.mjs`核验同一路径和技能可读。原始资料映射、状态与交接范围见该技能的`references/input-and-tools.md`。
 - [调用记录器](../06-workbench/server/finance-call-chain.mjs)保存输入、结果及证据。[调用上下文](../06-workbench/server/finance-call-context.mjs)向底稿明细提供当次引用和注记入口。[调用记录回归](../06-workbench/test/finance-call-chain.test.mjs)
+- [stdio 进程监督](../05-reconstruction/codex/mcp/finance-mcp/stdio-supervisor.mjs)记录实际进程退出，[进程追溯](../05-reconstruction/codex/mcp/finance-mcp/process-trace.mjs)关联会话、请求及业务调用。[本机查询 CLI](../06-workbench/scripts/finance-call-trace.mjs) · [正常入口与故障回归](../06-workbench/test/finance-call-trace.test.mjs)
 - 直接宿主入口：`hosts/shared/config.mjs`、四宿主 adapter、`pi/finance-direct.ts`；生成器默认 `plugins/finance/skills`，不支持外部插件路径；支持 `--audit-dir`；`quarter-workspace.mjs` 同样默认同仓库插件。
 - 验证：`06-workbench/test/finance-host-config.test.mjs`、`host-dsh.test.mjs`、`host-zcode.test.mjs`；`scripts/direct-pi-probe.mjs`仅无模型程序加载。
 - 人读顺序：账本金额→凭证/计算结果→规则依据→工具调用→输入与原件；日常前三项、异常按需深查，完整记录不裁剪。

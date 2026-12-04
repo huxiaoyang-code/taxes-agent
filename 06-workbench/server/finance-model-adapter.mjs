@@ -1,5 +1,6 @@
 import { postingFailureProjection } from './posting-evidence-guard.mjs';
 import { operationErrorEvidence } from './local-audit-coordinator.mjs';
+import { LegacyImportInputError } from './legacy-import-csv.mjs';
 // finance-model-adapter.mjs — 普通财务工具的模型边界适配器；路由由调用方接线。
 //
 // 职责：把 agent-tools.mjs 的普通财务工具调用变成**模型通道信封**。
@@ -628,6 +629,8 @@ function requestedView(args, operation, dto, accountSetId) {
 }
 
 function failureFromError(error, context = {}) {
+  // 这类异常只会在旧账资料解析时产生，先于领域写入。
+  if (error instanceof LegacyImportInputError) context = {...context,executed:false};
   // safeErrorProjection 自己按固定 allowlist 读取 code / message 作为查表键，永不回声原文。
   const registered = typeof context.operation === "string" && REGISTERED_OPERATIONS.has(context.operation)
     ? context.operation

@@ -286,14 +286,21 @@ test('正常 Direct 制单人提交 15B、复核人按同版签出；原表错�
     assert.equal(checked.status,'ready_for_accountant',JSON.stringify(checked));
     assert.equal(checked.outstanding,0);
     const archived=join(workspace,checked.package);
-    const readback=join(stage,'已签账库读回.sqlite');
-    copyFileSync(join(archived,'books.sqlite'),readback);
-    const signedBooks=new DatabaseSync(readback,{readOnly:true});
+    const signedBookPath=join(archived,'books.sqlite');
+    const archivedHash=hash(readFileSync(signedBookPath));
+    const signedBooks=new DatabaseSync(signedBookPath,{readOnly:true});
     try {
       const posted=signedBooks.prepare("SELECT e.credit FROM vouchers v JOIN voucher_entries e ON v.id=e.voucher_id "+
         "WHERE v.account_set_id=? AND v.period=? AND v.status='posted' AND e.code='222101' ORDER BY v.number").all(set.id,period);
       assert.deepEqual(posted.map(row=>row.credit),[5,13.64]);
+      assert.equal(existsSync(signedBookPath+'-wal'),false);
+      assert.equal(existsSync(signedBookPath+'-shm'),false);
+      const verified=await review(verifier,{version:checked.version});
+      assert.equal(verified.package,checked.package);
     } finally {signedBooks.close();}
+    assert.equal(hash(readFileSync(signedBookPath)),archivedHash);
+    assert.equal(existsSync(signedBookPath+'-wal'),false);
+    assert.equal(existsSync(signedBookPath+'-shm'),false);
     const proof=await review(verifier,{version:checked.version,evidence:true});
     for (const suffix of ['','.read-plan.json'])
       assert.deepEqual(readFileSync(join(workspace,proof.evidenceDirectory,'sources','增值税申报原表.csv'+suffix)),readFileSync(original+suffix));
@@ -333,8 +340,11 @@ test('正常 Direct 制单人提交 15B、复核人按同版签出；原表错�
           assert.equal(reference?.sha256,hash(bytes),sample.label+' '+file);
           assert.deepEqual(Buffer.from(readObject.get(reference.sha256).bytes),bytes,sample.label+' '+file);
         }
-        let bookBytes=Buffer.from(readObject.get(captured.book).bytes);
+        const bookBytes=Buffer.from(readObject.get(captured.book).bytes);
         assert.equal(hash(bookBytes),captured.book,sample.label);
+        const copy=join(stage,'账库读回-'+result.version+'.sqlite');
+        writeFileSync(copy,bookBytes);
+        const books=[copy];
         const release=join(workspace,'reviewed',result.version);
         if (sample.issue) {
           assert.deepEqual([submitted.status,result.status],['blocked','blocked'],sample.label+' '+JSON.stringify(result));
@@ -350,21 +360,20 @@ test('正常 Direct 制单人提交 15B、复核人按同版签出；原表错�
           assert.equal(report.package,'reviewed/'+result.version,sample.label);
           assert.equal(result.package,report.package,sample.label);
           const manifest=JSON.parse(readFileSync(join(release,'manifest.json'),'utf8'));
-          assert.deepEqual([manifest.version,manifest.ledger.sha256],[result.version,captured.book],sample.label);
-          const archived=readFileSync(join(release,manifest.ledger.path));
-          assert.deepEqual(archived,bookBytes,sample.label);
-          bookBytes=archived;
+          const archived=join(release,manifest.ledger.path);
+          assert.deepEqual([manifest.version,manifest.ledger.sha256],[result.version,hash(readFileSync(archived))],sample.label);
+          books.push(archived);
         }
-        const copy=join(stage,'账库读回-'+result.version+'.sqlite');
-        writeFileSync(copy,bookBytes);
-        const book=new DatabaseSync(copy,{readOnly:true});
-        try {
-          const opening=book.prepare("SELECT credit FROM opening_balances WHERE account_set_id=? AND code='222101'").get(set.id);
-          const postings=book.prepare("SELECT v.number,e.debit,e.credit FROM vouchers v JOIN voucher_entries e ON v.id=e.voucher_id "+
-            "WHERE v.account_set_id=? AND v.period=? AND v.status='posted' AND e.code='222101' ORDER BY v.number").all(set.id,period);
-          assert.equal(opening.credit,3,sample.label);
-          assert.deepEqual(postings.map(v=>[v.number,v.debit,v.credit]),[[1,0,5],[2,0,13.64]],sample.label);
-        } finally {book.close();}
+        for (const path of books) {
+          const book=new DatabaseSync(path,{readOnly:true});
+          try {
+            const opening=book.prepare("SELECT credit FROM opening_balances WHERE account_set_id=? AND code='222101'").get(set.id);
+            const postings=book.prepare("SELECT v.number,e.debit,e.credit FROM vouchers v JOIN voucher_entries e ON v.id=e.voucher_id "+
+              "WHERE v.account_set_id=? AND v.period=? AND v.status='posted' AND e.code='222101' ORDER BY v.number").all(set.id,period);
+            assert.equal(opening.credit,3,sample.label);
+            assert.deepEqual(postings.map(v=>[v.number,v.debit,v.credit]),[[1,0,5],[2,0,13.64]],sample.label);
+          } finally {book.close();}
+        }
       }
     } finally {history.close();}
   }finally{await Promise.all([verifier?.close(),maker.close()]);}

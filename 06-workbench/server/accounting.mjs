@@ -2612,7 +2612,7 @@ export function cashFlowStatement(setId, period) {
 const normKey = (s) => String(s ?? "").trim().toLowerCase().replace(/[\s_\u3000]/g, "");
 
 export {parseCsv} from './csv-rows.mjs';
-import {parseCsv} from './csv-rows.mjs';
+import { LegacyImportInputError, assertLegacyImportSlots, decodeLegacyImportFiles, readLegacyImportCsv } from './legacy-import-csv.mjs';
 
 const DIRECTIONS = { 借: "debit", debit: "debit", d: "debit", 借方: "debit", 贷: "credit", credit: "credit", c: "credit", 贷方: "credit" };
 
@@ -2656,14 +2656,29 @@ function coerceText(raw) {
   return { ok: false, error: `文本类型非法：${fmtRaw(raw)}` };
 }
 
-function headerMap(rows, synonyms, positions) {
+function headerMap(rows, slot, positions) {
+  const synonyms = CSV_COLS[slot];
   const first = (rows[0] || []).map(normKey);
   const idx = {}; let matched = 0;
   for (const key of Object.keys(synonyms)) {
     const i = first.findIndex((h) => synonyms[key].includes(h));
     if (i >= 0) { idx[key] = i; matched++; }
   }
-  if (matched >= 2) return { idx, start: 1 };
+  if (matched >= 2) {
+    if (slot === 'openings') {
+      const voucherColumn = key => first.some(label => CSV_COLS.vouchers[key].includes(label));
+      // 期初表也可带会计期间。另有凭证字，或同时具有日期和凭证号，才足以识别凭证表。
+      if (voucherColumn('period') && (voucherColumn('word') || (voucherColumn('date') && voucherColumn('number')))) {
+        throw new LegacyImportInputError('legacy_import_csv_invalid',slot);
+      }
+    }
+    const fields = slot === 'accounts'
+      ? idx.name !== undefined
+      : (idx.debit !== undefined || idx.credit !== undefined) && (slot !== 'vouchers' || idx.period !== undefined);
+    // 跨槽表头可能与本槽共享科目和金额列。表头必须具备本槽最少字段才能当作空表或带数据表处理。
+    if (idx.code === undefined || !fields) throw new LegacyImportInputError('legacy_import_csv_invalid',slot);
+    return { idx, start: 1 };
+  }
   const pos = {}; Object.keys(synonyms).forEach((k, n) => { pos[k] = positions[n]; });
   return { idx: pos, start: 0 };
 }
@@ -2693,24 +2708,30 @@ const CSV_COLS = {
 };
 const META_KEYS = {
   账套名称: "name", 名称: "name", name: "name",
-  纳税人性质: "taxpayer_type", 纳税人类型: "taxpayer_type", taxpayer_type: "taxpayer_type",
-  会计准则: "accounting_standard", accounting_standard: "accounting_standard",
-  启用期间: "start_period", start_period: "start_period",
+  纳税人性质: "taxpayer_type", 纳税人类型: "taxpayer_type", taxpayertype: "taxpayer_type",
+  会计准则: "accounting_standard", accountingstandard: "accounting_standard",
+  启用期间: "start_period", startperiod: "start_period",
 };
 
 /** 把 4 张 CSV 文本解析成导入 payload（不落库）。 */
 export function parseImportTexts(texts = {}, metaOverride = {}) {
+  assertLegacyImportSlots(texts);
   const payload = { account_set: { ...metaOverride }, accounts: [], opening_balances: [], vouchers: [] };
-  if (texts.meta) {
-    for (const r of parseCsv(texts.meta)) {
+  if (texts.meta != null) {
+    let found = false;
+    for (const r of readLegacyImportCsv(texts.meta,'meta')) {
       if (r.length < 2) continue;
-      const key = META_KEYS[normKey(r[0])];
-      if (key) payload.account_set[key] = String(r[1]).trim();
+      const label = normKey(r[0]);
+      if (!Object.hasOwn(META_KEYS,label)) continue;
+      const value = r[1].trim();
+      payload.account_set[META_KEYS[label]] = value;
+      if (value) found = true;
     }
+    if (!found) throw new LegacyImportInputError('legacy_import_csv_invalid','meta');
   }
-  if (texts.accounts) {
-    const rows = parseCsv(texts.accounts);
-    const { idx, start } = headerMap(rows, CSV_COLS.accounts, [0, 1, 2, 3]);
+  if (texts.accounts != null) {
+    const rows = readLegacyImportCsv(texts.accounts,'accounts');
+    const { idx, start } = headerMap(rows, 'accounts', [0, 1, 2, 3]);
     for (let i = start; i < rows.length; i++) {
       const row = rows[i];
       payload.accounts.push({
@@ -2720,9 +2741,9 @@ export function parseImportTexts(texts = {}, metaOverride = {}) {
       });
     }
   }
-  if (texts.openings) {
-    const rows = parseCsv(texts.openings);
-    const { idx, start } = headerMap(rows, CSV_COLS.openings, [0, 1, 2]);
+  if (texts.openings != null) {
+    const rows = readLegacyImportCsv(texts.openings,'openings');
+    const { idx, start } = headerMap(rows, 'openings', [0, 1, 2]);
     for (let i = start; i < rows.length; i++) {
       const row = rows[i];
       // 保留原始金额文本，由 validateImportPayload / importAccountSet 统一严格校验，避免静默归 0。
@@ -2732,9 +2753,9 @@ export function parseImportTexts(texts = {}, metaOverride = {}) {
       });
     }
   }
-  if (texts.vouchers) {
-    const rows = parseCsv(texts.vouchers);
-    const { idx, start } = headerMap(rows, CSV_COLS.vouchers, [0, 1, 2, 3, 4, 5, 6, 7]);
+  if (texts.vouchers != null) {
+    const rows = readLegacyImportCsv(texts.vouchers,'vouchers');
+    const { idx, start } = headerMap(rows, 'vouchers', [0, 1, 2, 3, 4, 5, 6, 7]);
     const groups = new Map();
     for (let i = start; i < rows.length; i++) {
       const row = rows[i];
@@ -2765,6 +2786,16 @@ export function parseImportTexts(texts = {}, metaOverride = {}) {
     payload.vouchers = [...groups.values()];
   }
   return payload;
+}
+
+export function resolveLegacyImportPayload({payload,texts,files,paths,encoding,meta} = {}) {
+  // 本机路径由 MCP 读取，并用已解码的文本进入本入口。
+  if (paths != null) throw new LegacyImportInputError('legacy_import_csv_invalid');
+  if ([payload,texts,files].filter(value => value != null).length > 1) {
+    throw new LegacyImportInputError('legacy_import_input_conflict');
+  }
+  if (texts != null || files != null) return parseImportTexts(texts ?? decodeLegacyImportFiles(files,encoding),meta || {});
+  return payload ?? null;
 }
 
 /**

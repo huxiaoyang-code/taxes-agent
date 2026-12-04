@@ -93,6 +93,22 @@ function saveBooks(snapshot,file,scope) {
   }finally{db.close();}
 }
 
+function archiveLedger(path,mode) {
+  const name='books.sqlite';
+  const readMetadata=()=>({path:name,mode,sha256:hashFile(path),bytes:safeFile(path).size});
+  let legacyLedger;
+  const db=new DatabaseSync(path);
+  try{
+    if(db.prepare('PRAGMA journal_mode').get().journal_mode==='wal'){
+      legacyLedger=readMetadata();
+      // 发布的是独立快照。只改暂存副本，使普通只读连接在归档目录也无需 WAL 或 SHM。
+      if(db.prepare('PRAGMA journal_mode=DELETE').get().journal_mode!=='delete')
+        fail('finance_delivery_package_snapshot_incomplete');
+    }
+  }finally{db.close();}
+  return {ledger:readMetadata(),legacyLedger};
+}
+
 function verify(root,expected) {
   requiredDirectory(root);
   const expectedDirs=new Set();
@@ -180,13 +196,15 @@ export function publishReviewedDelivery({workspace,version,files,evidenceSources
     const outputs=saveFiles('outputs',files);
     const sources=evidence?saveFiles('sources',evidenceSources):undefined;
     if(!evidence&&!outputs.length)fail('finance_delivery_package_empty');
-    const bookName='books.sqlite',bookPath=join(stage,bookName);
-    const mode=saveBooks(snapshotPath,bookPath,scope),hash=hashFile(bookPath);
-    expected.set(bookName,hash);
-    const manifest=Buffer.from(JSON.stringify({format:evidence?'finance-local-review-evidence/1':'finance-reviewed-delivery/1',version,
+    const bookPath=join(stage,'books.sqlite');
+    const mode=saveBooks(snapshotPath,bookPath,scope);
+    const {ledger,legacyLedger}=archiveLedger(bookPath,mode);
+    const manifestFor=ledger=>Buffer.from(JSON.stringify({format:evidence?'finance-local-review-evidence/1':'finance-reviewed-delivery/1',version,
       ...(evidence?{purpose:'本机复核取证，非正式交付包',sources}:{}),
       scope:{accountSetId:scope.accountSetId,period:scope.period,databaseInstanceId:scope.databaseInstanceId,enterpriseKey:scope.enterpriseKey},
-      ledger:{path:bookName,mode,sha256:hash,bytes:safeFile(bookPath).size},outputs},null,2)+'\n');
+      ledger,outputs},null,2)+'\n');
+    const manifest=manifestFor(ledger);
+    expected.set(ledger.path,ledger.sha256);
     writeFileSync(join(stage,'manifest.json'),manifest,{flag:'wx',mode:0o600});
     expected.set('manifest.json',digest(manifest));
     verify(stage,expected);
@@ -194,6 +212,16 @@ export function publishReviewedDelivery({workspace,version,files,evidenceSources
       try{renameSync(stage,target);}catch(e){if(!lstatSync(target,{throwIfNoEntry:false}))throw e;}
     }
     // 并发提交可复用赢家的完整版本；不覆盖损坏或部分存在的历史。
+    if(legacyLedger){
+      requiredDirectory(target);
+      const legacyManifestHash=digest(manifestFor(legacyLedger));
+      const targetManifest=join(target,'manifest.json');
+      if(lstatSync(targetManifest,{throwIfNoEntry:false})?.isFile()&&hashFile(targetManifest)===legacyManifestHash){
+        // 同一版旧包按原清单和原账簿摘要复验，保留既有签出。
+        expected.set(ledger.path,legacyLedger.sha256);
+        expected.set('manifest.json',legacyManifestHash);
+      }
+    }
     verify(target,expected);
     return directory+'/'+version;
   }finally{

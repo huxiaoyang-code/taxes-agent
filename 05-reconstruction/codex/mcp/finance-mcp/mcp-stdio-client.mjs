@@ -105,9 +105,10 @@ export class McpStdioClient {
     const child = this.child;
     const done = new Promise((resolve) => child.once("exit", resolve));
     try { child.stdin.end(); } catch { /* 忽略此处异常 */ }
-    child.kill();
-    const timer = new Promise((resolve) => setTimeout(resolve, 3000));
-    await Promise.race([done, timer]);
+    // 正常关闭先等待 stdio 的 EOF，让外层监督者记下实际退出状态。
+    let timeout;
+    try { await Promise.race([done, new Promise((resolve) => { timeout = setTimeout(resolve, 3000); })]); }
+    finally { clearTimeout(timeout); }
     if (!this.exited) { try { child.kill("SIGKILL"); } catch { /* 忽略此处异常 */ } }
   }
 }

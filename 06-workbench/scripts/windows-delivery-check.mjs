@@ -786,6 +786,13 @@ const correctionOcr = "06-workbench/server/voucher-correction-ocr.ps1";
 const claudeDiscoveryCheck = "06-workbench/scripts/claude-direct-discovery.mjs";
 const hostSessionEntry = "05-reconstruction/codex/hosts/shared/business-session.mjs";
 const hostSessionBinding = "05-reconstruction/codex/hosts/shared/business-session-binding.mjs";
+const mcpServerEntry = "05-reconstruction/codex/mcp/finance-mcp/server.mjs";
+const mcpTraceBundleFiles = [
+  "05-reconstruction/codex/mcp/finance-mcp/stdio-supervisor.mjs",
+  "05-reconstruction/codex/mcp/finance-mcp/process-trace.mjs",
+  "05-reconstruction/codex/mcp/finance-mcp/server-runtime.mjs",
+  "06-workbench/scripts/finance-call-trace.mjs",
+];
 const BUNDLE_KIND = "local-product-source-bundle";
 const bundleCompare = (a, b) => a < b ? -1 : a > b ? 1 : 0;
 const bundleError = (code, path = null) => new StageError(code, { details: path === null ? null : { path } });
@@ -801,6 +808,7 @@ function bundlePathAllowed(path, schemaVersion) {
   const backendSource = /^06-workbench\/(server|public)\/.+/.test(path);
   if (schemaVersion === 1) return backendBundleFiles.includes(path) || backendSource;
   if (requiredBundleFiles(schemaVersion).includes(path) || path === correctionGuide || path === correctionOcr || path === claudeDiscoveryCheck || path === hostSessionBinding) return true;
+  if (mcpTraceBundleFiles.includes(path)) return true;
   if (!backendSource || path.split("/").some(generatedDirectory)) return false;
   return /^06-workbench\/server\/.+\.mjs$/.test(path)
     || /^06-workbench\/public\/(?:app\.js|index\.html|styles\.css)$/.test(path);
@@ -858,6 +866,7 @@ export function validateReleaseManifest(manifest) {
   }
   const required = requiredBundleFiles(manifest.schemaVersion);
   const featureFiles = manifest.schemaVersion >= 2 && seen.has(correctionModule) ? [correctionGuide, correctionOcr] : [];
+  if (mcpTraceBundleFiles.some(path => seen.has(path))) featureFiles.push(...mcpTraceBundleFiles);
   for (const rel of [...required, ...featureFiles, "06-workbench/server/server.mjs", "06-workbench/public/index.html"]) {
     if (!seen.has(rel.toLowerCase())) throw bundleError("bundle_manifest_required_missing", rel);
   }
@@ -890,6 +899,9 @@ export function inspectReleaseBundle(releasePath) {
   // 同为第 4 版的旧宿主包在入口内实现绑定，新入口引用的同级模块须一并交付。
   const hostEntryBytes = schemaVersion >= 2 ? readBundleFile(root, hostSessionEntry) : null;
   if (hostEntryBytes && /\bfrom\s*['"]\.\/business-session-binding\.mjs['"]/.test(hostEntryBytes.toString("utf8"))) paths.push(hostSessionBinding);
+  const mcpEntryBytes = readBundleFile(root, mcpServerEntry);
+  // 同为第 4 版的旧源码包没有进程诊断；由实际入口判断是否需要它的完整依赖。
+  if (schemaVersion >= 2 && /\bfrom\s*['"]\.\/stdio-supervisor\.mjs['"]/.test(mcpEntryBytes.toString("utf8"))) paths.push(...mcpTraceBundleFiles);
   const walk = (rel, depth = 0) => {
     const path = join(root, ...rel.split("/"));
     const audit = auditDirectoryRoot(path, "bundle_source_directory");
@@ -909,7 +921,7 @@ export function inspectReleaseBundle(releasePath) {
   walk("06-workbench/server");
   walk("06-workbench/public");
   const files = [...new Set(paths)].sort(bundleCompare).map((rel) => {
-    const buffer = rel === hostSessionEntry ? hostEntryBytes : readBundleFile(root, rel);
+    const buffer = rel === hostSessionEntry ? hostEntryBytes : rel === mcpServerEntry ? mcpEntryBytes : readBundleFile(root, rel);
     return { path: rel, bytes: buffer.length, sha256: createHash("sha256").update(buffer).digest("hex") };
   });
   const bundleManifest = { schemaVersion, kind: BUNDLE_KIND, packageVersion: String(packageJson.version ?? ""), files };

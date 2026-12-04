@@ -79,6 +79,55 @@ test('多账套导出的数据库可重算同版，不含其他账套、后期�
     assert.throws(()=>publishReviewedDelivery({...f,files:[{name,bytes:Buffer.alloc(1)}]}),/file_invalid/);
   }
 });
+
+test('WAL 源快照签出后支持普通只读开库，重试也能复用完整的旧格式签出',()=>{
+  const f=fixture();
+  const source=new DatabaseSync(f.snapshotPath);
+  try{
+    assert.equal(source.prepare('PRAGMA journal_mode=WAL').get().journal_mode,'wal');
+    source.exec('PRAGMA wal_autocheckpoint=0; UPDATE vouchers SET number=7 WHERE id=1;');
+    assert.throws(()=>publishReviewedDelivery(f),{code:'finance_delivery_package_snapshot_incomplete'});
+    assert.deepEqual(readdirSync(join(f.workspace,'reviewed')),[]);
+  }finally{source.close();}
+  const original=readFileSync(f.snapshotPath);
+  const relative=publishReviewedDelivery(f),dir=join(f.workspace,relative),book=join(dir,'books.sqlite');
+  const manifestFile=join(dir,'manifest.json'),manifestBytes=readFileSync(manifestFile);
+  const sha=bytes=>createHash('sha256').update(bytes).digest('hex');
+  const archived=readFileSync(book);
+  const bookDb=new DatabaseSync(book,{readOnly:true});
+  try{
+    assert.equal(bookDb.prepare('PRAGMA journal_mode').get().journal_mode,'delete');
+    assert.equal(bookDb.prepare('SELECT count(*) AS n FROM voucher_entries').get().n,2);
+    assert.equal(bookDb.prepare('SELECT number FROM vouchers WHERE id=1').get().number,7);
+  }finally{bookDb.close();}
+  assert.deepEqual(readFileSync(f.snapshotPath),original);
+  assert.deepEqual(readFileSync(book),archived);
+  assert.deepEqual(readdirSync(dir).sort(),['books.sqlite','manifest.json','outputs']);
+  assert.equal(verifyReviewedDelivery({...f,manifestSha256:sha(manifestBytes)}),relative);
+  assert.equal(publishReviewedDelivery(f),relative);
+
+  const incomplete={...f,version:'b'.repeat(32)};
+  const incompleteDir=join(f.workspace,'reviewed',incomplete.version);
+  mkdirSync(incompleteDir);
+  assert.throws(()=>publishReviewedDelivery(incomplete),{code:'finance_delivery_package_damaged'});
+  assert.deepEqual(readdirSync(incompleteDir),[]);
+
+  const legacyManifest=JSON.parse(manifestBytes);
+  legacyManifest.ledger.sha256=sha(original);
+  legacyManifest.ledger.bytes=original.length;
+  const legacyManifestBytes=Buffer.from(JSON.stringify(legacyManifest,null,2)+'\n');
+  writeFileSync(book,original);
+  writeFileSync(manifestFile,legacyManifestBytes);
+  assert.equal(publishReviewedDelivery(f),relative);
+  assert.equal(verifyReviewedDelivery({...f,manifestSha256:sha(legacyManifestBytes)}),relative);
+  assert.deepEqual(readFileSync(book),original);
+  writeFileSync(book+'-wal','额外文件');
+  assert.throws(()=>verifyReviewedDelivery({...f,manifestSha256:sha(legacyManifestBytes)}),/damaged/);
+  assert.throws(()=>publishReviewedDelivery(f),/damaged/);
+  assert.deepEqual(readFileSync(book),original);
+  assert.deepEqual(readFileSync(manifestFile),legacyManifestBytes);
+  assert.equal(readFileSync(book+'-wal','utf8'),'额外文件');
+});
 test('两个同时发布者复用完整版本，路径大小写歧义不会生成新包',async()=>{
   const f=fixture(true);
   const module=new URL('../server/delivery-release.mjs',import.meta.url).href;

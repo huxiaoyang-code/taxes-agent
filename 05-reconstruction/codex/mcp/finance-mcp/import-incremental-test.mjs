@@ -9,7 +9,8 @@ const identityFixture = () => ({ enterpriseKey: 'SYNTHETIC-import-incremental-te
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { spawn } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -66,7 +67,7 @@ async function withBackend(run) {
       env: { FINANCE_API_BASE: base }, cwd: here,
     }).start();
     await client.initialize('import-incremental-synthetic-test');
-    await run(client, base);
+    await run(client, base, directory);
   } finally {
     if (client) await client.close();
     if (child && child.exitCode === null && child.signalCode === null) child.kill();
@@ -391,5 +392,80 @@ test('MCP 旧 legacy_book_import 入口行为不变（默认预检）', async ()
     assert.equal(formalRaw.created.name, 'MCP 旧接口公司');
     // 旧入口不产生增量导入的身份 / 批次记录，因此批次查询明确报「不存在」。
     await fails(client, 'book_import_batch', { batchId: 'legacy-none' }, 'batch_not_found');
+  });
+});
+
+test('旧账预检及正式导入校验 CSV 文件名、内容和槽位，保留正常旧账输入', async () => {
+  await withBackend(async (client, base, directory) => {
+    const openings = join(directory, 'openings.CSV');
+    const rows = '1002,20,0\r\n3001,0,20\r\n';
+    writeFileSync(openings, rows);
+    const plan = JSON.stringify({kind:'legacy-meta',sourceSha256:'a'.repeat(64),table:1,headerRow:1,columns:{key:1,value:2}});
+    const original = join(directory, 'meta.csv.read-plan.'+'b'.repeat(64)+'.json');
+    const renamed = join(directory, 'renamed.csv');
+    writeFileSync(original, plan);
+    writeFileSync(renamed, plan);
+    const wrongExtension = join(directory, 'openings.txt');
+    const unknownMeta = join(directory, 'unknown-meta.csv');
+    const openingHeader = join(directory, 'opening-header.csv');
+    const voucherRows = join(directory, 'voucher-rows.csv');
+    writeFileSync(wrongExtension, rows);
+    writeFileSync(unknownMeta, '键,值\r\n未识别字段,PRIVATE_CONTENT\r\n');
+    writeFileSync(openingHeader, 'code,debit,credit\r\n');
+    writeFileSync(voucherRows, 'period,date,word,number,summary,code,debit,credit\r\n'+
+      '2026-01,2026-01-09,记,1,合成验证,1002,20,0\r\n2026-01,2026-01-09,记,1,合成验证,3001,0,20\r\n');
+    const planPaths = [original, renamed];
+    if (process.platform === 'win32') planPaths.push(original.slice(0, -4) + 'JSON');
+    const enterprise = identityFixture();
+    const legacy = {enterprise, meta:meta()};
+    const incremental = {batchId:'MCP-PLAN', source:{...SOURCE, ...enterprise}, meta:meta()};
+    const db = new DatabaseSync(join(directory, 'workbench.db'), {readOnly:true});
+    try {
+      const counts = () => ['account_sets','opening_balances','import_batches']
+        .map(table => db.prepare('SELECT count(*) AS n FROM '+table).get().n);
+      assert.deepEqual(counts(), [0,0,0]);
+      for (const dryRun of [true, false]) {
+        for (const [name, args] of [['legacy_book_import', legacy], ['book_import_incremental', incremental]]) {
+          const cases = [
+            ...planPaths.map(path => [{paths:{meta:path,openings}}, 'source_read_plan_import_unavailable']),
+            [{paths:{meta:renamed},encoding:'utf-16le'}, 'source_read_plan_import_unavailable'],
+            [{texts:{meta:plan,openings:rows}}, 'source_read_plan_import_unavailable'],
+            [{files:{openings:Buffer.from(plan).toString('base64')}}, 'source_read_plan_import_unavailable'],
+            [{paths:{openings:wrongExtension}}, 'legacy_import_csv_invalid'],
+            [{paths:{meta:unknownMeta,openings}}, 'legacy_import_csv_invalid'],
+            [{paths:{vouchers:openingHeader}}, 'legacy_import_csv_invalid'],
+            [{paths:{openings:voucherRows}}, 'legacy_import_csv_invalid'],
+            [{texts:{accounts:'code,category,direction\r\n'}}, 'legacy_import_csv_invalid'],
+            [{texts:{meta:'',openings:rows}}, 'legacy_import_csv_invalid'],
+            [{texts:{meta:'账套名称,"PRIVATE_CONTENT'}}, 'legacy_import_csv_invalid'],
+            [{texts:{openings:'{"note":"PRIVATE_CONTENT"}'}}, 'legacy_import_csv_invalid'],
+            [{files:{meta:'INVALID_BASE64!!!'}}, 'legacy_import_csv_invalid'],
+            [{payload:payloadJan(),paths:{openings}}, 'legacy_import_input_conflict'],
+            [{payload:payloadJan(),texts:{meta:plan}}, 'legacy_import_input_conflict'],
+            [{payload:payloadJan(),files:{meta:Buffer.from(plan).toString('base64')}}, 'legacy_import_input_conflict'],
+            [{paths:{openings},texts:{openings:rows}}, 'legacy_import_input_conflict'],
+          ];
+          for (const [input,code] of cases) {
+            const rejected = await fails(client, name, {...args,dryRun,...input},code);
+            assert.doesNotMatch(rejected.text,/PRIVATE_CONTENT|unknown-meta\.csv/u);
+            if (rejected.data?.adapter) assert.equal(rejected.data.appliedReason,'rejected_before_execution');
+            assert.deepEqual(counts(), [0,0,0]);
+          }
+        }
+      }
+      await ok(client, 'legacy_book_import', {...legacy, encoding:'utf-16le',
+        files:{meta:Buffer.from('name,"合成 ""引号"" 公司"\r\nstart_period,2026-01\r\n','utf16le').toString('base64')}});
+      await ok(client, 'legacy_book_import', {...legacy, texts:{openings:'period,code,debit,credit\r\n2026-01,1002,20,0\r\n2026-01,3001,0,20\r\n'}});
+      assert.deepEqual(counts(), [0,0,0]);
+      await ok(client, 'legacy_book_import', {...legacy, dryRun:false, paths:{openings},texts:{vouchers:'period,code,debit,credit\r\n'}});
+      assert.deepEqual(counts(), [1,2,0]);
+      const appendSource = {...SOURCE, ...identityFixture()};
+      const {accountSetId} = await ok(client, 'account_set_create', {...meta(), enterprise:appendSource});
+      await ok(client, 'book_import_incremental', {...incremental, source:appendSource, accountSetId,
+        mode:'append', confirmNewBinding:true, dryRun:false, paths:{openings}});
+      assert.deepEqual(counts(), [2,4,1]);
+    } finally {
+      db.close();
+    }
   });
 });

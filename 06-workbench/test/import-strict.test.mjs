@@ -643,6 +643,28 @@ try {
       assert.equal(r.status, 200);
       assert.equal(r.data.validation.ok, false);
     });
+    await testAsync("HTTP 旧账：无有效字段的 meta 不得被参数掩盖，payload 不得遮蔽 CSV", async () => {
+      const meta = {name:"合成备用账套",start_period:"2026-01"};
+      const payload = {account_set:meta};
+      const enterprise = identityFixture();
+      const invalid = {texts:{meta:"键,值\n未知,PRIVATE_RAW\n",openings:GOOD_OPENINGS}};
+      for (const route of ["/api/import/parse","/api/import/account-set","/api/import/incremental"]) {
+        const args = {enterprise,meta,source:{...enterprise,system:"synthetic"},batchId:"SYNTHETIC-CSV",dryRun:false,...invalid};
+        const rejected = await api("POST",route,args);
+        assert.equal(rejected.status,400);
+        assert.equal(rejected.data.error,"legacy_import_csv_invalid");
+        assert.doesNotMatch(JSON.stringify(rejected.data),/PRIVATE_RAW/);
+        if (route === "/api/import/parse") continue;
+        const conflict = await api("POST",route,{...args,payload});
+        assert.equal(conflict.status,400);
+        assert.equal(conflict.data.error,"legacy_import_input_conflict");
+        const unhandledPath = await api("POST",route,{enterprise,payload,paths:{meta:"未获准.csv"},dryRun:false});
+        assert.equal(unhandledPath.status,400);
+        assert.equal(unhandledPath.data.error,"legacy_import_csv_invalid");
+      }
+      const sets = await api("GET","/api/account-sets");
+      assert.deepEqual(sets.data,[]);
+    });
     await testAsync("HTTP /api/import/account-set：解析返回 payload 再提交，dryRun=false 仍拒绝且不建账", async () => {
       const parsed = await api("POST", "/api/import/parse", { enterprise: identityFixture(), texts: badCsv });
       const r = await api("POST", "/api/import/account-set", { enterprise: identityFixture(), payload: parsed.data.payload, dryRun: false });

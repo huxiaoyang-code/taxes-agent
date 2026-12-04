@@ -12,7 +12,7 @@ import { buildOfficeExport } from "./report-office-export.mjs";
 import { listTaxReportTemplates, assessTaxReportReadiness, buildTaxReportExport } from "./tax-report-format.mjs";
 import { listAccountingProfiles } from "./accounting-profiles.mjs";
 import { COA, STANDARDS } from "./coa.mjs";
-import { callAgentTool, callAgentModelTool, decodeFiles, ToolError, taxBrowserSessions, AUXILIARY_ACTION_TO_TOOL, prepareBankDraft } from "./agent-tools.mjs";
+import { callAgentTool, callAgentModelTool, ToolError, taxBrowserSessions, AUXILIARY_ACTION_TO_TOOL, prepareBankDraft } from "./agent-tools.mjs";
 import { readLocalReference, computeLocalReference } from "./finance-model-entry.mjs";
 import { db } from './db.mjs';
 import {needsBoundQuery} from './query-view-contract.mjs';
@@ -295,15 +295,14 @@ async function api(req, res, url, m) {
   }
   if (p === "/api/import/parse" && m === "POST") {
     const b = await readBody(req);
-    const texts = b.texts || decodeFiles(b.files, b.encoding);
-    const payload = A.parseImportTexts(texts, b.meta || {});
+    const payload = A.resolveLegacyImportPayload({texts:b.texts,files:b.files,encoding:b.encoding,meta:b.meta})
+      ?? A.parseImportTexts({}, b.meta || {});
     return json(res, 200, { payload, validation: A.validateImportPayload(payload, { enterprise: b.enterprise, profileId: b.profileId }) });
   }
   if (p === "/api/import/account-set" && m === "POST") {
     const b = await readBody(req);
     // 与 MCP 一致：默认预检，只有显式 dryRun=false 才正式落库。
-    return json(res, 201, A.importAccountSet(b.payload || (b.texts ? A.parseImportTexts(b.texts, b.meta || {})
-      : b.files ? A.parseImportTexts(decodeFiles(b.files, b.encoding), b.meta || {}) : b),
+    return json(res, 201, A.importAccountSet(A.resolveLegacyImportPayload(b) ?? b,
       { dryRun: b.dryRun !== false, enterprise: b.enterprise, profileId: b.profileId }));
   }
   if (p === "/api/import/templates" && m === "GET") {
@@ -313,9 +312,7 @@ async function api(req, res, url, m) {
   // 与旧导入一致：默认 dryRun=true，只有显式 dryRun=false 才落库。
   if (p === "/api/import/incremental" && m === "POST") {
     const b = await readBody(req);
-    const payload = b.payload
-      || (b.texts ? A.parseImportTexts(b.texts, b.meta || {}) : null)
-      || (b.files ? A.parseImportTexts(decodeFiles(b.files, b.encoding), b.meta || {}) : null);
+    const payload = A.resolveLegacyImportPayload(b);
     try {
       const result = importIncremental({
         payload,

@@ -179,6 +179,26 @@ test("every fixed required file is mandatory, even when the historical optional 
   }
 });
 
+test("新版 MCP 追溯依赖随包交付，旧版清单仍可核验", () => {
+  const traceFiles = [
+    "05-reconstruction/codex/mcp/finance-mcp/stdio-supervisor.mjs",
+    "05-reconstruction/codex/mcp/finance-mcp/process-trace.mjs",
+    "05-reconstruction/codex/mcp/finance-mcp/server-runtime.mjs",
+    "06-workbench/scripts/finance-call-trace.mjs",
+  ];
+  for (const rel of traceFiles) {
+    const manifest = structuredClone(cold.bundleManifest);
+    assert(manifest.files.some(entry => entry.path === rel), rel);
+    manifest.files = manifest.files.filter(entry => entry.path !== rel);
+    resign(manifest);
+    assert.throws(() => validateReleaseManifest(manifest), {code:"bundle_manifest_required_missing"});
+  }
+  const earlier = structuredClone(cold.bundleManifest);
+  earlier.files = earlier.files.filter(entry => !traceFiles.includes(entry.path));
+  resign(earlier);
+  assert(validateReleaseManifest(earlier));
+});
+
 test("same-length wrong bytes and changed tool bytes after inspection reject before mkdir", () => {
   for (const rel of ["06-workbench/scripts/local-batch.mjs", "05-reconstruction/codex/mcp/finance-mcp/server.mjs", "06-workbench/server/server.mjs"]) {
     const source = coldSource();
@@ -425,7 +445,7 @@ test("发行清单拒绝将业务现场产物收入发行源码", () => {
   }
 });
 
-test("cold-copy five local CLIs and MCP initialize / list load without a default database", async () => {
+test("cold-copy local CLIs and MCP initialize / list load without a default database", async () => {
   // 从当前锁文件对应的已安装依赖构建测试环境。源码包本身始终不携带依赖或现场数据。
   const packages = JSON.parse(fs.readFileSync(join(cold.workbenchDir, "package-lock.json"), "utf8")).packages;
   for (const name of Object.keys(packages).filter(name => /^node_modules\/(?:@[^/]+\/)?[^/]+$/.test(name))) {
@@ -481,6 +501,10 @@ test("cold-copy five local CLIs and MCP initialize / list load without a default
     }
     assert.equal((await client.call("finance_record_contract", {recordType:"vat_planning"})).isError, false);
   } finally { await client.close(); }
+  const trace = await child(script("finance-call-trace.mjs"), ["--workspace", workspace, "--tool", "skills_read"]);
+  assert.equal(trace.exitCode, 0, trace.stderr);
+  const traceIndex = JSON.parse(trace.stdout);
+  assert(traceIndex.sessions.some(session => session.requests.some(request => request.tool === "skills_read" && request.callId)));
   assert(!fs.existsSync(missingDb));
   assert(!fs.existsSync(dirname(missingDb)));
   assert(!fs.existsSync(process.env.WORKBENCH_DATA_DIR));

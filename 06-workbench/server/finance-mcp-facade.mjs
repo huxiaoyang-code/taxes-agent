@@ -6,6 +6,7 @@ export {
   validateModelEnvelope, isModelEnvelope, parseModelEnvelope,
 } from './finance-model-envelope.mjs';
 export { PAGE_LIMIT, matchesRequestedQuery } from './query-view-contract.mjs';
+export { LEGACY_IMPORT_SLOTS, assertLegacyImportSlots, decodeLegacyImportCsv } from './legacy-import-csv.mjs';
 
 // 旧信封入口也经本门面加载。按需取得目录和恢复合同，保持独立校验的冷启动行为。
 export function loadFinanceMcpCatalog() {
