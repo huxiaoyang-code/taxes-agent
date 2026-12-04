@@ -1,6 +1,6 @@
 # 代码索引
 
-原件字段的[本机读取命令](../06-workbench/server/source-read.mjs)和[坐标计划校验](../06-workbench/server/source-read-plan.mjs)供银行、发票、旧账和增值税申报表共用。格式与实际业务入口见[原件读取调用链](AGENT-ARCHITECTURE.md#从原件定位业务字段)。
+原件字段的[本机读取命令](../06-workbench/server/source-read.mjs)和[坐标计划校验](../06-workbench/server/source-read-plan.mjs)供银行、发票和增值税申报表共用。格式与实际业务入口见[原件读取调用链](AGENT-ARCHITECTURE.md#从原件定位业务字段)。
 
 金额尺度在本机按原件声明复核。共用测试同时覆盖万元、分、外币、商品单位和元的小数精度。各领域再核对对应的主体、期间和金额列。[金额单位对照测试](../06-workbench/test/source-money-unit.test.mjs)
 
@@ -8,7 +8,6 @@
 | --- | --- | --- |
 | 银行结单 | [结单读取](../06-workbench/server/bank-statement-source.mjs)、[账号归属](../06-workbench/server/bank-statement-account.mjs)、[离线账前资料](../06-workbench/server/bank-material-read-plan.mjs) | [字段与错位](../06-workbench/test/bank-statement-read-plan.test.mjs)、[终端导入和账库读回](../06-workbench/test/bank-statement-cli.test.mjs) |
 | 发票票头与明细 | [发票字段](../06-workbench/server/invoice-read-plan.mjs)、[离线资料](../06-workbench/server/offline-material-adapters.mjs)、[交付复核](../06-workbench/server/delivery-stock-invoices.mjs) | [原件、金额与归属](../06-workbench/test/invoice-read-plan.test.mjs)、[逐行复核](../06-workbench/test/delivery-invoice-read-plan.test.mjs) |
-| 旧账 | [检查旧账字段并固定计划摘要](../06-workbench/server/legacy-read-plan.mjs) | [文件归属、单位和旧导入入口拒绝计划文件](../06-workbench/test/legacy-read-plan.test.mjs) |
 | 一般纳税人增值税申报表 | [原表坐标、合并范围、表名与纳税人和所属期核对](../06-workbench/server/return-read-plan.mjs)、[每笔金额的单位依据与整数分换算](../06-workbench/server/return-money-units.mjs)、[逐栏账面差额与缺证待核](../06-workbench/server/delivery-vat-review.mjs) | [平行表头、声明归属与单位冲突](../06-workbench/test/return-read-plan.test.mjs)、[制单、复核与归档](../06-workbench/test/period-delivery.test.mjs) |
 
 在生成工作区时选择内置后端后，宿主查询目录经内部门面调用[本机目录执行](../06-workbench/server/finance-builtin-query-catalog.mjs)。[四宿主启动说明](../05-reconstruction/codex/hosts/START-HERE.md) · [目录路由回归](../06-workbench/test/finance-mcp-builtin-catalog.test.mjs)

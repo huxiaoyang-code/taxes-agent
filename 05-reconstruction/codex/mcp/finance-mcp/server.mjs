@@ -199,10 +199,6 @@ function readPathTexts(args) {
   for (const key of ["meta", "accounts", "openings", "vouchers"]) {
     const p = args.paths[key];
     if (!p) continue;
-    // 固定的位置计划只供本机核对，防止旧导入通道把计划 JSON 当成账务 CSV。
-    if (typeof p === 'string' && /\.read-plan\.[a-f0-9]{64}\.json$/u.test(p)) {
-      throw new ToolCallError('source_read_plan_import_unavailable', '本机可核对这份旧账位置计划。当前导入入口需使用原有 CSV 资料。');
-    }
     texts[key] = new TextDecoder(encoding).decode(readFileSync(String(p)));
   }
   return texts;
@@ -280,8 +276,7 @@ async function callTool(name, args = {}, executionOptions={}) {
     if (args.paths && typeof args.paths === "object") {
       try {
         payload.texts = readPathTexts(args);
-      } catch (error) {
-        if (error instanceof ToolCallError) throw error;
+      } catch {
         // 不回显路径、文件名或原始异常。
         throw new ToolCallError("path_read_failed", "path_read_failed");
       }

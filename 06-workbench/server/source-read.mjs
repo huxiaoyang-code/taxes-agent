@@ -6,16 +6,10 @@ import { readPlanError } from './source-read-plan.mjs';
 
 try {
   const {values} = parseArgs({options:{kind:{type:'string'}, source:{type:'string'}, plan:{type:'string'},
-    offset:{type:'string'}, limit:{type:'string'}, pin:{type:'boolean'}, help:{type:'boolean'}}});
+    offset:{type:'string'}, limit:{type:'string'}, help:{type:'boolean'}}});
   if (values.help) {
-    console.log('node server/source-read.mjs --kind bank|bank-material|invoice|invoice-lines|legacy-meta|legacy-accounts|legacy-openings|legacy-vouchers|vat --source 原件 [--offset 0 --limit 30] [--plan 位置计划.json] [--pin 仅旧账]');
+    console.log('node server/source-read.mjs --kind bank|bank-material|invoice|invoice-lines|vat --source 原件 [--offset 0 --limit 30] [--plan 位置计划.json]');
     if (values.kind==='vat') console.log('申报表计划用 columns 标记金额列。moneyUnits 中每项填写原件位置 table、area（body 或 metadata）、row、column，再以 appliesTo 指明整表（table）或对应的金额字段。行列从 1 起算。逐栏或逐行印单位时，引用实际适用于本月金额的单位格。');
-  } else if (values.pin) {
-    if (!['legacy-meta','legacy-accounts','legacy-openings','legacy-vouchers'].includes(values.kind) || !values.source || !values.plan)
-      throw readPlanError();
-    const {pinLegacyReadPlan} = await import('./legacy-read-plan.mjs');
-    const {kind,sourceSha256,planSha256} = await pinLegacyReadPlan(values.source,values.plan,{kind:values.kind});
-    console.log(JSON.stringify({kind,sourceSha256,planSha256,planValidated:true}));
   } else {
     const {kind} = values;
     const options = {kind,offset:Number(values.offset ?? 0),limit:Number(values.limit ?? 30)};
@@ -25,8 +19,6 @@ try {
     if (kind === 'bank') ({inspectBankSource:inspect} = await import('./bank-statement-source.mjs'));
     else if (kind === 'bank-material') ({inspectBankMaterialSource:inspect} = await import('./bank-material-read-plan.mjs'));
     else if (kind === 'invoice' || kind === 'invoice-lines') ({inspectInvoiceSource:inspect} = await import('./invoice-read-plan.mjs'));
-    else if (['legacy-meta','legacy-accounts','legacy-openings','legacy-vouchers'].includes(kind))
-      ({inspectLegacySource:inspect} = await import('./legacy-read-plan.mjs'));
     else if (kind === 'vat') ({inspectReturnSource:inspect} = await import('./return-read-plan.mjs'));
     else throw readPlanError();
     console.log(JSON.stringify(await inspect(source,options)));
