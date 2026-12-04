@@ -3,7 +3,6 @@ import { assertRestoreOpenPath } from '../server/local-restore-control.mjs';
 import { operationErrorEvidence } from '../server/local-audit-coordinator.mjs';
 // local-batch.mjs — LOCAL-07 本机持久批量 CLI（可直接运行，无 HTTP / 无 Agent 入口）。
 //
-// 命令：help | start | status | resume | cancel | retry
 // 所有命令都必须显式 --data-dir；start 还必须显式 --manifest 与 --output-dir。
 //
 // 安全加载顺序（重要）：
@@ -34,6 +33,8 @@ const USAGE = `本机持久批量 CLI（LOCAL-07）
   node scripts/local-batch.mjs status --data-dir <目录> --job-key <键>
   node scripts/local-batch.mjs resume --data-dir <目录> --job-key <键> [--use-saved-inputs]
   node scripts/local-batch.mjs cancel --data-dir <目录> --job-key <键>
+  node scripts/local-batch.mjs reports-current --data-dir <目录> --account-set-id <账套ID> --period <YYYY-MM>
+  node scripts/local-batch.mjs reports-rollback --data-dir <目录> --account-set-id <账套ID> --period <YYYY-MM> --job-key <当前版本的作业键>
   node scripts/local-batch.mjs retry  --data-dir <目录> --job-key <键> [--item <itemKey>] [--period <YYYY-MM>] [--stage <stageKey>] [--use-saved-inputs]
 
 约定：
@@ -42,12 +43,15 @@ const USAGE = `本机持久批量 CLI（LOCAL-07）
   - stdout 只有受控 JSON；stderr 只输出错误码与简短说明（不含账务文本 / SQL / 堆栈）。
   - 退出码：0 全部成功；1 仍有失败 / 需复核 / 取消 / 执行中；2 参数或冲突；3 依赖或数据目录。
   - 输出文件只写入 --output-dir 之内（受控相对路径），从不覆盖已有无关文件。
+  - 一套报表开始生成后会继续运行。reports-current 查看指定账套、月份的当前整套报表及文件。
+  - reports-rollback 撤回这一套并恢复上一套；首次出表撤回后当前版本为空。历次文件和凭证保留。
 `;
 
-const COMMANDS = new Set(["help", "install", "start", "status", "resume", "cancel", "retry", "restore-check", "restore-activate"]);
+const REPORT_COMMANDS = new Set(["reports-current", "reports-rollback"]);
+const COMMANDS = new Set(["help", "install", "start", "status", "resume", "cancel", "retry", "restore-check", "restore-activate", ...REPORT_COMMANDS]);
 const FLAGS = new Set([
   "--out-dir", "--data-dir", "--manifest", "--output-dir", "--job-key", "--item", "--period", "--stage",
-  "--backup", "--ledger", "--operation", "--plan",
+  "--backup", "--ledger", "--operation", "--plan", "--account-set-id",
 ]);
 
 class CliError extends Error {
@@ -70,7 +74,9 @@ function parseArgs(argv) {
     if (!token.startsWith("--")) throw new CliError("argument_unexpected", 2, `多余参数：${token}`);
     if (token === "--help") { options.help = true; continue; }
     if (token === "--use-saved-inputs") { options.flags.add(token); continue; }
-    if (!FLAGS.has(token)) throw new CliError("flag_unknown", 2, `未知参数：${token}`);
+    if (!FLAGS.has(token) || (token === "--account-set-id" && !REPORT_COMMANDS.has(command))) {
+      throw new CliError("flag_unknown", 2, `未知参数：${token}`);
+    }
     const value = args[index + 1];
     if (value === undefined || value.startsWith("--")) throw new CliError("flag_value_required", 2, `参数缺少取值：${token}`);
     const key = token.slice(2).replace(/-([a-z])/g, (_, char) => char.toUpperCase());
@@ -205,6 +211,29 @@ async function dispatch({ command, options }) {
     return 0;
   }
   const dataDir = requireDataDir(options);
+  if (REPORT_COMMANDS.has(command)) {
+    const rollback = command === "reports-rollback";
+    const allowed = ["dataDir", "accountSetId", "period", "flags"];
+    if (rollback) allowed.push("jobKey");
+    if (options.flags.size || Object.keys(options).some((key) => !allowed.includes(key))) {
+      throw fail("argument_unexpected", 2, "请按 help 给出的报表命令提供参数");
+    }
+    const accountSetId = Number(options.accountSetId);
+    if (!/^[1-9]\d*$/.test(options.accountSetId ?? "") || !Number.isSafeInteger(accountSetId)) {
+      throw fail("account_set_id_invalid", 2, "请用 --account-set-id 指定一个正整数账套 ID");
+    }
+    if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(options.period ?? "")) {
+      throw fail("period_invalid", 2, "请用 --period 指定月份，格式为 YYYY-MM");
+    }
+    const scope = { accountSetId, period: options.period };
+    if (rollback) scope.jobKey = requireJobKey(options);
+    const { currentReportSet, rollbackReportSet } = await import("../server/local-batch-report-versions.mjs");
+    return withBatchDatabase(dataDir, { readOnly: !rollback }, (db) => {
+      const result = rollback ? rollbackReportSet(db, scope) : currentReportSet(db, scope);
+      emit({ ok: true, command, ...result });
+      return 0;
+    });
+  }
   if(command==='restore-check'||command==='restore-activate'){
     const allowed=new Set(['dataDir','backup','ledger','operation','plan','flags',...(command==='restore-activate'?['outDir']:[])]);
     if(Object.keys(options).some(k=>!allowed.has(k))||options.flags.size||!options.backup||!options.ledger||!options.operation||command==='restore-activate'&&(!options.plan||!options.outDir))throw fail('restore_contract_required',2,'恢复命令必须提供完整显式参数');
@@ -425,13 +454,20 @@ try {
     ...(operationErrorEvidence(error)??{}),
     error: {
       code,
-      message: error instanceof CliError ? error.message
-        : (transientBusy ? "数据目录正被其它执行者占用：请稍后重试（阶段可 resume）" : "命令执行失败：请查看错误码"),
+      message: error instanceof CliError ? error.message : cliErrorMessage(code),
       details: sanitizeDetails(error?.details),
     },
   });
   process.exitCode=exitCode;
 }finally{if(openedBusinessDatabase)openedBusinessDatabase.close();}
+
+function cliErrorMessage(code) {
+  if (code === "database_busy") return "数据目录正被其它执行者占用：请稍后重试（阶段可 resume）";
+  if (code === "report_generation_not_cancellable") return "作业正在生成整套报表，或仅剩报表阶段。生成后可用 reports-rollback 按账套和月份回退";
+  if (code === "report_set_not_current") return "作业键与当前报表不符，请用 reports-current 核对账套、月份和版本";
+  if (code === "report_set_archive_invalid") return "报表文件与归档回执不符，请核对归档文件";
+  return "命令执行失败：请查看错误码";
+}
 
 /** 错误详情只保留结构化字段，绝不外泄 SQL / 堆栈 / 账务原值。 */
 function sanitizeDetails(details) {

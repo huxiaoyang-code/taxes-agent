@@ -1,0 +1,14 @@
+{
+  "name": "finance-dependency-check",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test test/boundary.test.mjs",
+    "check": "node check.mjs --mcp-boundary",
+    "check:cycles": "node check.mjs",
+    "check:mcp-boundary": "node check.mjs --mcp-boundary"
+  },
+  "dependencies": {
+    "typescript": "5.9.3"
+  }
+}

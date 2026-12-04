@@ -32,7 +32,7 @@ test('原件更正已过账凭证后，只有从新账重出报表才可独立�
   writeFileSync(join(originals,'2026-10期初库存.csv'),'商品编码,品名,规格,单位,期初数量,期初金额\nA,合成零件,S,件,10,100');
   writeFileSync(join(originals,'2026-10仓库收发单.csv'),'单据号,业务类型,商品编码,品名,规格,单位,数量,金额\nP01,采购入库,A,合成零件,S,件,6,60');
   const taxRows=[[24,'本期应纳'],[25,'期初未缴'],[26,'出口退税'],[27,'本期已缴'],[32,'期末未缴']];
-  writeFileSync(join(originals,'申报原表.csv'),['纳税人名称,所属期,栏次,项目,一般项目本月数',...taxRows.map(([n,label])=>[name,period,n,label,0].join(','))].join('\n'));
+  writeFileSync(join(originals,'申报原表.csv'),['纳税人名称,所属期,栏次,项目,一般项目本月数（元）',...taxRows.map(([n,label])=>[name,period,n,label,0].join(','))].join('\n'));
   const backend=await startBackend({data,dbPath,sourceB:originals,auditB:join(root,'audit')});
   t.after(()=>backend.child.kill());
   const ctx=createContext({nodePath:process.execPath,apiBase:backend.apiBase,databasePath:dbPath,sourceRoot:originals,outputDir:host,

@@ -71,10 +71,11 @@ const PARENTS = {
   headerFooter: ['oddHeader', 'oddFooter', 'evenHeader', 'evenFooter', 'firstHeader', 'firstFooter'],
 };
 const DELIVERY_CHILDREN = {worksheet: ['mergeCells', 'autoFilter'], mergeCells: ['mergeCell']};
+const printTextTags = ['oddHeader', 'oddFooter', 'evenHeader', 'evenFooter', 'firstHeader', 'firstFooter'];
 const REPEATED = new Set(['Relationship', 'Default', 'Override', 'workbookView', 'sheet', 'si', 'numFmt', 'font', 'fill', 'border', 'xf', 'cellStyle', 'sheetView', 'selection', 'col', 'row', 'c']);
 function tree(n, uri, allowed, delivery = false) {
   check(n.uri === uri && allowed.includes(n.name));
-  if (!['t', 'v', 'f'].includes(n.name)) check(n.text.trim() === '');
+  if (!['t', 'v', 'f', ...printTextTags].includes(n.name)) check(n.text.trim() === '');
   const seen = new Set();
   for (const c of n.children) {
     check(((PARENTS[n.name] ?? []).includes(c.name) || delivery && DELIVERY_CHILDREN[n.name]?.includes(c.name)) && (!seen.has(c.name) || REPEATED.has(c.name) || delivery && c.name === 'mergeCell')); seen.add(c.name); tree(c, uri, allowed, delivery);
@@ -133,11 +134,41 @@ function consumePrintRanges(wb) {
   wb.children=wb.children.filter(child=>child!==names);
 }
 
-function worksheetRows(selected, rels, entries, formats, strings, delivery, formatCodes) {
+function numericCellFormats(types, formatCodes) {
+  const cellFormats = {};
+  for (const [index, style] of types.entries()) if (style?.type === 'n' && style.format !== '0') {
+    cellFormats[index] = formatCodes.get(style.format) ?? Number(style.format);
+  }
+  return cellFormats;
+}
+
+function worksheetRows(selected, rels, entries, formats, strings, delivery, formatCodes, evidence) {
   const sheetRel = rels.get(selected.attrs[`{${DOCREL}}id`]); check(sheetRel?.type === DOCREL + '/worksheet');
   const sheet = xml(entries.get(sheetRel.path));
+  // 记录静态合并坐标。各领域可核对封面或分组的覆盖范围，再检查实际取数格。
+  const groups = evidence?.mergedRanges && one(sheet, 'mergeCells', false);
+  if (groups) {
+    check(groups.uri === MAIN && !groups.text.trim() && groups.children.length > 0 &&
+      Object.keys(groups.attrs).every(key => key === 'count'));
+    for (const group of groups.children) {
+      check(group.uri === MAIN && group.name === 'mergeCell' && !group.children.length && !group.text.trim() &&
+        Object.keys(group.attrs).length === 1);
+      const ends = (group.attrs.ref ?? '').split(':');
+      check(ends.length === 2);
+      const [first, last] = ends.map(cellPosition);
+      check(first.column <= last.column && first.row <= last.row);
+      evidence.mergedRanges.push([first.row,last.row,first.column-1,last.column-1]);
+    }
+    sheet.children = sheet.children.filter(child => child !== groups);
+  }
   tree(sheet, MAIN, ['worksheet', 'sheetPr', 'outlinePr', 'pageSetUpPr', 'dimension', 'sheetViews', 'sheetView', 'selection', 'pane', 'sheetFormatPr', 'cols', 'col', 'sheetData', 'row', 'c', 'v', 'is', 't', 'f', 'pageMargins', 'pageSetup', 'printOptions', 'headerFooter', 'oddHeader', 'oddFooter', 'evenHeader', 'evenFooter', 'firstHeader', 'firstFooter', ...(delivery ? ['mergeCells', 'mergeCell', 'autoFilter'] : [])], delivery);
   check(sheet.name === 'worksheet'); const rows = one(sheet, 'sheetData').children; const seenRows = new Set(), records = [];
+  const print = evidence && one(sheet, 'headerFooter', false);
+  if (print) for (const part of print.children) {
+    const active = part.name.startsWith('odd') ||
+      ['1','true'].includes(print.attrs[part.name.startsWith('even') ? 'differentOddEven' : 'differentFirst']);
+    if (active && part.text.trim()) evidence.metadata.push({cells: [part.text], location: {section: part.name}});
+  }
   for (const row of rows) {
     check(row.name === 'row' && /^[1-9]\d{0,4}$/.test(row.attrs.r ?? ''), 'xlsx_cell_invalid'); const rowNumber = Number(row.attrs.r);
     check(rowNumber <= 10000 && !seenRows.has(rowNumber), 'xlsx_limit'); seenRows.add(rowNumber);
@@ -146,10 +177,11 @@ function worksheetRows(selected, rels, entries, formats, strings, delivery, form
       check(c.name === 'c' && Object.keys(c.attrs).every(k => ['r', 's', 't'].includes(k)), 'xlsx_cell_invalid');
       const pos = cellPosition(c.attrs.r); check(pos.row === rowNumber && !seenCells.has(pos.column), 'xlsx_cell_invalid'); seenCells.add(pos.column);
       const formula = one(c, 'f', false);
-      check(!formula || delivery, 'xlsx_formula_unsupported');
+      check(!formula || delivery || evidence, 'xlsx_formula_unsupported');
       if (formula) formulas.push(pos.column - 1);
-      const type = c.attrs.t ?? 'n'; check(['s', 'inlineStr', 'n'].includes(type), 'xlsx_cell_type_unsupported');
-      check(c.children.every(n => n.name === 'v' || n.name === 'is' || delivery && n.name === 'f'), 'xlsx_cell_invalid');
+      const type = c.attrs.t ?? 'n'; check(['s', 'inlineStr', 'n'].includes(type) ||
+        evidence && !delivery && formula && ['str', 'e', 'b'].includes(type), 'xlsx_cell_type_unsupported');
+      check(c.children.every(n => n.name === 'v' || n.name === 'is' || (delivery || evidence) && n.name === 'f'), 'xlsx_cell_invalid');
       const v = one(c, 'v', false), inline = one(c, 'is', false); let value;
       if (type === 'inlineStr') {
         check(!v && (inline || delivery && c.children.length === 0));
@@ -164,18 +196,15 @@ function worksheetRows(selected, rels, entries, formats, strings, delivery, form
       cells[pos.column - 1] = value; types[pos.column - 1] = { type, format: formats[Number(style)] };
     }
     if (delivery) {
-      const cellFormats={};
-      for(const [index,style] of types.entries()) if(style?.type==='n' && style.format!=='0') {
-        cellFormats[index]=formatCodes.get(style.format) ?? Number(style.format);
-      }
+      const cellFormats = numericCellFormats(types, formatCodes);
       records.push({number:rowNumber,cells:Array.from(cells,value=>value==='' || value===undefined ? null : value),formulas,cellFormats});
     }
-    else records.push({rowNumber, cells: Array.from(cells, value => value ?? ''), types});
+    else records.push({rowNumber, cells: Array.from(cells, value => value ?? ''), types, ...(evidence && {formulas})});
   }
   return records;
 }
 
-function readMappedXlsx(bytes, mapping, numericKeys, strictNumericLexical = false, structureOnly = false, delivery = false) {
+function readMappedXlsx(bytes, mapping, numericKeys, strictNumericLexical = false, structureOnly = false, delivery = false, columnPositions) {
   try {
     const entries = unpack(bytes);
     for (const [name, content] of entries) if (name.endsWith('.rels')) {
@@ -244,11 +273,35 @@ function readMappedXlsx(bytes, mapping, numericKeys, strictNumericLexical = fals
     }
     if (delivery) {
       check(sheets.length > 0 && sheets.length <= 64, 'xlsx_limit');
-      return sheets.map(sheet => ({
-        name: sheet.attrs.name,
-        date1904:['1','true'].includes(one(wb,'workbookPr',false)?.attrs.date1904),
-        rows: worksheetRows(sheet, rels, entries, formats, strings, true, formatCodes).sort((a,b) => a.number - b.number),
-      }));
+      return sheets.map(sheet => {
+        const evidence = {metadata: [], mergedRanges: []};
+        const rows = worksheetRows(sheet, rels, entries, formats, strings, true, formatCodes, evidence);
+        return {name: sheet.attrs.name, ...(sheet.attrs.state && sheet.attrs.state !== 'visible' && {hidden:true}),
+          date1904: ['1','true'].includes(one(wb,'workbookPr',false)?.attrs.date1904),
+          rows: rows.sort((a,b) => a.number - b.number), metadata: evidence.metadata, mergedRanges: evidence.mergedRanges};
+      });
+    }
+    if (structureOnly?.kind === 'invoice-tables') {
+      check(sheets.length > 0, 'xlsx_sheet_missing');
+      return sheets.map(sheet => {
+        try {
+          check(!sheet.attrs.state || sheet.attrs.state === 'visible');
+          const evidence = structureOnly.evidence ? {metadata: [], mergedRanges: []} : undefined;
+          const records = worksheetRows(sheet, rels, entries, formats, strings, false, formatCodes, evidence);
+          const rows = records.sort((a, b) => a.rowNumber - b.rowNumber)
+            .map(({rowNumber, cells, types, formulas}) => ({location: {row: rowNumber}, cells, ...(evidence && {rowNumber, formulas}),
+              ...(structureOnly.typed && {types, cellFormats: numericCellFormats(types, formatCodes)})}));
+          const date1904 = ['1','true'].includes(one(wb,'workbookPr',false)?.attrs.date1904);
+          return {sheet: sheet.attrs.name, rows, ...(structureOnly.typed && {date1904}),
+            ...(evidence && {metadata: evidence.metadata}), ...(evidence?.mergedRanges && {mergedRanges:evidence.mergedRanges}),
+            ...(evidence && rows.some(row => row.formulas.length) && {issue: 'xlsx_formula_unsupported'})};
+        } catch (error) {
+          // 保留原工作表序号。某张表无法取数时，其他可读的原表仍可办理。
+          if (!error.code?.startsWith('xlsx_')) throw error;
+          return {sheet: sheet.attrs.name, rows: [], issue: error.code,
+            ...(sheet.attrs.state && sheet.attrs.state !== 'visible' && {hidden: true})};
+        }
+      });
     }
     const matches = structureOnly && !mapping.sheet ? sheets.filter((s,i) => i === mapping.sheetIndex) : sheets.filter(s => s.attrs.name === mapping.sheet); check(matches.length === 1, 'xlsx_sheet_missing');
     const selected = matches[0]; check(!selected.attrs.state || selected.attrs.state === 'visible', 'xlsx_structure_unsupported');
@@ -256,10 +309,20 @@ function readMappedXlsx(bytes, mapping, numericKeys, strictNumericLexical = fals
     // 仅供本机受限字段适配器使用；仍执行上方完整安全解析与公式拒绝，模型投影由调用方负责。
     if (structureOnly) return {sheetIndex:sheets.indexOf(selected),sheetCount:sheets.length,rows:records,
       date1904:['1','true'].includes(one(wb,'workbookPr',false)?.attrs.date1904),formatCodes};
+    return mappedWorkbookRows(records, mapping, numericKeys, strictNumericLexical, columnPositions);
+  } catch (error) {
+    if (typeof error?.code === 'string' && error.code.startsWith('xlsx_')) throw error;
+    fail('xlsx_zip_or_xml_invalid');
+  }
+}
+
+// 具名表头和已核过的物理位置共用原始单元格类型、数字格式和 A1 定位校验。
+function mappedWorkbookRows(records, mapping, numericKeys, strictNumericLexical, columnPositions) {
     const header = records.find(r => r.rowNumber === mapping.headerRow); check(header, 'xlsx_header_missing');
     const index = new Map();
     for (const [key, label] of Object.entries(mapping.columns)) {
-      const found = header.cells.flatMap((v, i) => v === label ? [i] : []); check(found.length === 1, 'xlsx_header_ambiguous');
+      const found = columnPositions ? [columnPositions[key] - 1] : header.cells.flatMap((v, i) => v === label ? [i] : []);
+      check(found.length === 1 && Number.isSafeInteger(found[0]) && found[0] >= 0 && header.cells[found[0]] === label && ![...index.values()].includes(found[0]), 'xlsx_header_ambiguous');
       check(['s', 'inlineStr'].includes(header.types[found[0]]?.type), 'xlsx_cell_type_unsupported'); index.set(key, found[0]);
     }
     const data = records.filter(r => r.rowNumber > mapping.headerRow).sort((a, b) => a.rowNumber - b.rowNumber); check(data.length > 0, 'xlsx_rows_missing');
@@ -277,15 +340,22 @@ function readMappedXlsx(bytes, mapping, numericKeys, strictNumericLexical = fals
       else check(['s', 'inlineStr'].includes(type.type), 'xlsx_text_required');
     }
     return { headers: header.cells, index, rows: data.map(r => ({ ...r, lineNumber: undefined, location: { sheet: mapping.sheet, row: r.rowNumber, fields: Object.fromEntries([...index].map(([key, col]) => [key, { sheet: mapping.sheet, row: r.rowNumber, column: col + 1, cell: `${a1(col + 1)}${r.rowNumber}`, header: mapping.columns[key] }])) } })) };
-  } catch (error) {
-    if (typeof error?.code === 'string' && error.code.startsWith('xlsx_')) throw error;
-    fail('xlsx_zip_or_xml_invalid');
-  }
 }
 
 // 数值许可由固定适配器决定，不能由调用者可控制的映射决定。
 export const readInvoiceXlsx = (bytes, mapping) => readMappedXlsx(bytes, mapping, ['net', 'tax', 'gross']);
-export const readBankXlsx = (bytes, mapping) => readMappedXlsx(bytes, mapping, ['amount', 'balance'], true);
+export function readInvoiceXlsxRows(table, mapping) {
+  if (table.issue) fail(table.issue);
+  check(!table.mergedRanges?.some(([,bottom]) => bottom >= mapping.headerRow), 'xlsx_structure_unsupported');
+  return mappedWorkbookRows(table.rows, mapping, ['net', 'tax', 'gross']);
+}
+export const readInvoiceXlsxTables = (bytes, {typed = false, evidence = false} = {}) =>
+  readMappedXlsx(bytes, {}, [], false, {kind: 'invoice-tables', typed, evidence});
+export function readBankXlsxRows(table, mapping, columnPositions) {
+  check(!table.mergedRanges.some(([,bottom]) => bottom >= mapping.headerRow), 'xlsx_structure_unsupported');
+  return mappedWorkbookRows(table.rows, mapping, ['amount','balance'], true, columnPositions);
+}
+export const readBankXlsx = (bytes, mapping, columnPositions) => readMappedXlsx(bytes, mapping, ['amount', 'balance'], true, false, false, columnPositions);
 export const readXlsxStructure = (bytes, {sheetIndex=0,sheet}={}) => {
   check(Number.isSafeInteger(sheetIndex) && sheetIndex>=0 && sheetIndex<8,'xlsx_limit');
   return readMappedXlsx(bytes,{sheetIndex,sheet},[],false,true);

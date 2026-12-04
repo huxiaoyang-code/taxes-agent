@@ -16,10 +16,11 @@
 import {
   parseModelEnvelope,
   transportFailure,
+  validateModelEnvelope,
 } from "./finance-model-transport.mjs";
 import { MODEL_PLAIN_TOOL_NAMES, MODEL_WRITE_TOOL_NAMES } from "./tools.mjs";
-import {matchesRequestedQuery} from "../../../../06-workbench/server/query-view-contract.mjs";
-import { annotateFinanceCall } from '../../../../06-workbench/server/finance-call-chain.mjs';
+import { callBuiltinFinanceQueryCatalog, matchesRequestedQuery, loadFinanceMcpCatalog } from '../../../../06-workbench/server/finance-mcp-facade.mjs';
+const { annotateFinanceCall } = await loadFinanceMcpCatalog();
 
 const API_BASE = String(process.env.FINANCE_API_BASE ?? "http://127.0.0.1:8787").replace(/\/+$/, "");
 const API_TOKEN = process.env.FINANCE_API_TOKEN || "";
@@ -66,6 +67,23 @@ const isModelTool = (name) => MODEL_TOOLS.has(name);
 
 function modelFailure(code, forWrite) {
   return new ModelTransportError(transportFailure(code, { forWrite }));
+}
+
+function checkedModelResult(name, args, parsed, forWrite) {
+  if (!parsed.ok) throw modelFailure(parsed.failure.error.code, forWrite);
+  if (!matchesRequestedQuery(name, args, parsed.envelope)) throw modelFailure('envelope_projection_invalid', forWrite);
+  return parsed.envelope;
+}
+
+export async function callBuiltinQueryCatalog(args, options) {
+  let result;
+  try {
+    result = await callBuiltinFinanceQueryCatalog(args, options);
+  } catch {
+    // 旧路将工作台的身份拒绝和内部错误投影为同一固定码。
+    throw modelFailure('backend_http_error', false);
+  }
+  return checkedModelResult('finance_query_catalog', args, validateModelEnvelope(result), false);
 }
 
 /**
@@ -138,10 +156,7 @@ export async function callBackend(name, args, catalog, options={}) {
 
   if (modelMode) {
     if (!res.ok) throw modelFailure("backend_http_error", forWrite);
-    const parsed = parseModelEnvelope(text);
-    if (!parsed.ok) throw modelFailure(parsed.failure.error.code, forWrite);
-    if (!matchesRequestedQuery(name,args,parsed.envelope)) throw modelFailure("envelope_projection_invalid",forWrite);
-    return parsed.envelope;
+    return checkedModelResult(name, args, parseModelEnvelope(text), forWrite);
   }
 
   let data = null;

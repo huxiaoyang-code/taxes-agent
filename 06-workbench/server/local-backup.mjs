@@ -1,6 +1,22 @@
-import { markAuditInstanceFork } from './local-audit-storage.mjs';
-import { RESTORE_CONTROL_TABLES,RESTORE_CONTROL_SQL,inspectRestoreControl,restoreControlFacts,assertRestoreControl,restoreHash,restoreCanonical,restorePathKey,plainRestorePath,restoreDigest,restoreTechId,isRestoreUuid,restoreError, readRestoreActivation, RESTORE_ACTIVATION_FILE } from './local-restore-control.mjs';
-import { openRestoreLedger,restoreLedgerId,beginRestoreOperation,markRestorePrepared,completeRestoreOperation,failRestoreOperation,getRestoreOperation,reconcileRestoreOperation } from './local-restore-audit.mjs';
+import { normalizeBinding } from './local-audit-binding.mjs';
+import { terminalEvent, terminalUpdate } from './local-audit-terminal.mjs';
+import * as Intent from './local-restore-plan.mjs';
+import { auditError as fail } from './local-audit.mjs';
+import { SCHEMA_STATEMENTS, V2_STATEMENTS, V3_STATEMENTS, readBatchInstance } from './local-batch-schema.mjs';
+import { nowIso } from './import-migrations.mjs';
+import { initialBatchInstance, initialInstanceSql, initialBatchBindings } from './local-batch-bindings.mjs';
+import { assertInstalledSchema, V1_STATEMENTS, V2_STEPS, currentAuditInstanceId, IMMUTABLE_OPERATION_COLUMNS, targetsOfRow } from './local-audit-schema.mjs';
+import {
+  RESTORE_CONTROL_TABLES, RESTORE_CONTROL_SQL, inspectRestoreControl, restoreControlFacts,
+  assertRestoreControl, restoreHash, restoreCanonical, restorePathKey, plainRestorePath,
+  restoreDigest, restoreTechId, isRestoreUuid, restoreError, readRestoreActivation,
+  RESTORE_ACTIVATION_FILE
+} from './local-restore-control.mjs';
+import {
+  openRestoreLedger, restoreLedgerId, beginRestoreOperation, markRestorePrepared,
+  completeRestoreOperation, failRestoreOperation, getRestoreOperation,
+  reconcileRestoreOperation
+} from './local-restore-audit.mjs';
 import { randomUUID } from 'node:crypto';
 // local-backup.mjs — LOCAL-06 独立子包：运行中 SQLite 一致性快照 + 可验证备份清单 + 恢复到全新独立目标。
 //
@@ -44,22 +60,25 @@ import { randomUUID } from 'node:crypto';
 // 7) 错误一律返回稳定 code，不回显账务原文、原始 SQL、堆栈或绝对路径；明细只含字段名、计数、
 //    表名 / 列名、版本号与固定的 reason 标记。
 
-import { inspectAuditSchema, auditComponentContract, auditSchemaFacts, AUDIT_TABLES } from './local-audit-storage.mjs';
+import { inspectAuditSchema, auditComponentContract, auditSchemaFacts, AUDIT_TABLES } from './local-audit-schema.mjs';
 import { AUDIT_COMPONENT } from './local-audit.mjs';
-import { LOCAL_BATCH_COMPONENT, LOCAL_BATCH_TABLES, inspectBatchSchema, batchComponentContract, batchSchemaFacts } from './local-batch-storage.mjs';
-import { AUX_TABLES, AUX_COMPONENT_STRUCTURE, auxiliaryComponentContract, inspectAuxiliarySchema } from './auxiliary-storage.mjs';
-import { BUSINESS_MEMORY_COMPONENT, BUSINESS_MEMORY_TABLES, businessMemoryComponentContract, businessMemorySchemaFacts, inspectBusinessMemorySchema } from './business-memory-storage.mjs';
+import { LOCAL_BATCH_COMPONENT, LOCAL_BATCH_TABLES, inspectBatchSchema, batchComponentContract, batchSchemaFacts } from './local-batch-schema.mjs';
+import { AUX_TABLES, AUX_COMPONENT_STRUCTURE, auxiliaryComponentContract, inspectAuxiliarySchema } from './auxiliary-schema.mjs';
+import {
+  BUSINESS_MEMORY_COMPONENT, BUSINESS_MEMORY_TABLES, businessMemoryComponentContract,
+  businessMemorySchemaFacts, inspectBusinessMemorySchema
+} from './business-memory-schema.mjs';
 import { DatabaseSync } from "node:sqlite";
 import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
-import { IMPORT_SCHEMA_VERSION, schemaVersion } from "./import-storage.mjs";
+import { IMPORT_SCHEMA_VERSION, schemaVersion } from './import-migrations.mjs';
 import {
   BANK_COMPONENT_STRUCTURE,
   BANK_TABLES,
   canonicalSqlCondition,
   indexWherePredicate,
-} from "./bank-storage.mjs";
+} from './bank-schema-contract.mjs';
 
 /** 备份清单格式标识；格式不匹配一律拒绝恢复。 */
 export const BACKUP_FORMAT = "youshu-workbench-local-backup";
@@ -2342,7 +2361,6 @@ function verifyRestorePreservation(snapshot,target,receipt){
  }catch{throw restoreError('restore_verify_failed');}finally{source.close();}
 }
 
-
 // 唯一允许有两个硬链接的对象，是本操作精确的发布配对；
 // 不进行目录发现，也不提供通用硬链接例外。
 function ownedPublicationPair(file,partial,expectedIdentity){
@@ -2548,7 +2566,6 @@ export async function checkRestoreTarget(args={}) {
   const op=getRestoreOperation(ledger,args.operationId);if(op?.status!=='succeeded')throw restoreError('restore_reconcile_pending');
   const e=receiptEvidence(args,ledger,verified);
   conn=new DatabaseSync(e.file,{readOnly:true});const state=assertRestoreControl(conn).row;
-  const Intent=await import('./local-restore-batch.mjs');
   const activation=state.write_state==='ready'?readRestoreActivation(conn):undefined;
   const plan=args.plan?Intent.validateRestorePlan(conn,args.plan,{...args,activation}):null;
   if(state.write_state==='ready'&&plan){
@@ -2573,7 +2590,7 @@ export async function activateRestoreTarget(args={}) {
   if(!identitySame(before,e.receipt.target.database.identity))throw restoreError('restore_target_binding_mismatch');
   conn=new DatabaseSync(e.file);conn.exec('PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000');
   if(conn.isTransaction)throw restoreError('restore_transaction_conflict');
-  const Intent=await import('./local-restore-batch.mjs'),released=assertRestoreControl(conn).row.write_state==='ready'?readRestoreActivation(conn):undefined,initial=Intent.validateRestorePlan(conn,args.plan,{...args,activation:released});
+  const released=assertRestoreControl(conn).row.write_state==='ready'?readRestoreActivation(conn):undefined,initial=Intent.validateRestorePlan(conn,args.plan,{...args,activation:released});
   if(assertRestoreControl(conn).row.write_state==='ready'){
    const a=readRestoreActivation(conn);
    if(a.planDigest!==initial.planDigest||a.protectionDir!==args.outDir)throw restoreError('restore_plan_conflict');
@@ -2599,13 +2616,12 @@ export async function activateRestoreTarget(args={}) {
   const maintenanceFile=join(args.targetDir,MAINTENANCE_FILE);
   if(!previous)writeSyncedFile(maintenanceFile,restoreCanonical(maintenance)+'\n','restore_fsync_failed');
   cap=Object.freeze(Object.create(null));restoreCapabilities.set(cap,{db:conn,file:e.file,identity:before,targetInstanceId:state.target_instance_id,operationId:state.restore_operation_id,ledgerBindingDigest:state.ledger_binding_digest,backupDigest:state.source_backup_digest,targetBindingDigest:state.target_binding_digest});
-  const Core=await import('./import-storage.mjs'),Audit=await import('./local-audit-storage.mjs'),Batch=await import('./local-batch-storage.mjs');
-  await Core.upgradeRestoreImportSchema(conn,{capability:cap,backup:{path:join(args.outDir,SNAPSHOT_FILE),bytes:protection.manifest.snapshot.bytes}});
-  Audit.upgradeRestoreAuditSchema(conn,{capability:cap});
-  await Batch.upgradeRestoreBatchSchema(conn,{capability:cap});
-  const active=Batch.readBatchInstance(conn),at=new Date().toISOString();
+  await upgradeRestoreImportSchema(conn,{capability:cap,backup:{path:join(args.outDir,SNAPSHOT_FILE),bytes:protection.manifest.snapshot.bytes}});
+  upgradeRestoreAuditSchema(conn,{capability:cap});
+  await upgradeRestoreBatchSchema(conn,{capability:cap});
+  const active=readBatchInstance(conn),at=new Date().toISOString();
   // 不含 audit 的 batch3 曾是合法发布；这里只绑定其 active NULL 映射。
-  if(active.audit_instance_id===null)conn.prepare('UPDATE local_batch_database_instances SET audit_instance_id=? WHERE instance_id=? AND audit_instance_id IS NULL').run(Audit.currentAuditInstanceId(conn),active.instance_id);
+  if(active.audit_instance_id===null)conn.prepare('UPDATE local_batch_database_instances SET audit_instance_id=? WHERE instance_id=? AND audit_instance_id IS NULL').run(currentAuditInstanceId(conn),active.instance_id);
   for(const o of checked.outputs){
    if(!fs.existsSync(o.root))fs.mkdirSync(o.root);
    const id=plainRestorePath(o.root,{directory:true});if(o.identity&&!identitySame(id,o.identity))throw restoreError('restore_target_binding_mismatch');o.identity={dev:id.dev,ino:id.ino};
@@ -2625,7 +2641,7 @@ export async function activateRestoreTarget(args={}) {
   // 只读状态命令不能报告整个作业成功。
   conn.prepare("UPDATE local_batch_items SET status='needs_review',updated_at=? WHERE EXISTS(SELECT 1 FROM local_batch_stages s WHERE s.item_id=local_batch_items.id AND s.status='needs_review')").run(at);
   conn.prepare("UPDATE local_batch_jobs SET status='needs_review',updated_at=? WHERE EXISTS(SELECT 1 FROM local_batch_items i WHERE i.job_id=local_batch_jobs.id AND i.status='needs_review')").run(at);
-  const anchor={version:1,targetInstanceId:state.target_instance_id,operationId:args.operationId,receiptDigest:restoreHash(e.receipt),publishedDigest:e.receipt.target.database.sha256,planDigest:checked.planDigest,plan:checked.plan,inputs:checked.inputs,outputs:checked.outputs,protectionDir:args.outDir,protectionDigest:protection.manifestFileSha256,protectionSnapshotDigest:protection.manifest.snapshot.sha256,auditInstanceId:Audit.currentAuditInstanceId(conn),batchInstanceId:active.instance_id};
+  const anchor={version:1,targetInstanceId:state.target_instance_id,operationId:args.operationId,receiptDigest:restoreHash(e.receipt),publishedDigest:e.receipt.target.database.sha256,planDigest:checked.planDigest,plan:checked.plan,inputs:checked.inputs,outputs:checked.outputs,protectionDir:args.outDir,protectionDigest:protection.manifestFileSha256,protectionSnapshotDigest:protection.manifest.snapshot.sha256,auditInstanceId:currentAuditInstanceId(conn),batchInstanceId:active.instance_id};
   const anchorFile=join(args.targetDir,RESTORE_ACTIVATION_FILE);
   if(fs.existsSync(anchorFile)){
    // 只有由前次签发者精确记录的孤立对象才可退役；未知对象
@@ -2640,7 +2656,7 @@ export async function activateRestoreTarget(args={}) {
   writeSyncedFile(next,restoreCanonical({...maintenance,anchorDigest:restoreHash(anchor)})+'\n','restore_fsync_failed');
   plainRestorePath(maintenanceFile);fs.renameSync(next,maintenanceFile);
   writeSyncedFile(anchorFile,restoreCanonical(anchor)+'\n','restore_fsync_failed');
-  Audit.recordRestoreActivation(conn,{capability:cap,request:anchor});
+  recordRestoreActivation(conn,{capability:cap,request:anchor});
   conn.prepare("UPDATE local_batch_database_instances SET write_state='ready' WHERE instance_id=?").run(active.instance_id);
   conn.prepare("UPDATE restore_control_state SET write_state='ready',released_at=? WHERE singleton=1 AND write_state='pending'").run(at);
   inspectDatabase(conn);assertPrivateRestoreCapability(conn,cap);
@@ -2655,4 +2671,87 @@ export async function activateRestoreTarget(args={}) {
   else if(commitStarted)return {ok:false,status:'unknown',code:'restore_activation_unknown'};
   return {ok:false,status:'rejected',code:e?.code??'restore_activation_failed'};
  }finally{if(cap)restoreCapabilities.delete(cap);conn?.close();ledger?.close();}
+}
+
+/** 恢复使用的固定受保护升级，不接受回调或通用 SQL 权限。 */
+export function upgradeRestoreAuditSchema(db,{capability}={}) {
+ assertPrivateRestoreCapability(db,capability);
+ const s=inspectAuditSchema(db);if(s.state!=='not_installed')assertInstalledSchema(db);
+ if(s.version===2)return;
+ if(s.state==='not_installed'){
+  for(const sql of V1_STATEMENTS)db.exec(sql);
+  db.prepare('INSERT INTO audit_components VALUES(?,?,?,?)').run(AUDIT_COMPONENT,1,new Date().toISOString(),'LOCAL-06');
+  db.prepare('INSERT INTO audit_database_instances VALUES(?,?,?,?,?)').run(randomUUID(),new Date().toISOString(),null,1,'initial');
+ }
+ for(const sql of V2_STEPS)db.exec(sql);
+ db.prepare('UPDATE audit_components SET version=2 WHERE component=?').run(AUDIT_COMPONENT);
+ if(db.prepare("SELECT 1 FROM sqlite_master WHERE name='local_batch_database_instances'").get())db.prepare('UPDATE local_batch_database_instances SET audit_instance_id=? WHERE is_active=1 AND audit_instance_id IS NULL').run(currentAuditInstanceId(db));
+ assertInstalledSchema(db);
+}
+
+/** 仅追加的激活锚点。路径及计划内容保留在本机文件中，审计存储只接收固定技术 ID 和摘要。 */
+export function recordRestoreActivation(db,{capability,request}={}) {
+ assertPrivateRestoreCapability(db,capability);
+ const r=normalizeBinding(db,{context:{action:'restore.activate',actor:'cli',operationId:'activate:'+request.targetInstanceId,attempt:1},scope:{kind:'database',value:null},request},{verifyRestore:()=>assertPrivateRestoreCapability(db,capability)});
+ if(db.prepare('SELECT 1 FROM audit_operations WHERE database_instance_id=? AND operation_id=? AND attempt=?').get(r.database_instance_id,r.operation_id,r.attempt))throw fail('audit_operation_conflict');
+ r.prepared_at=new Date().toISOString();
+ const cols=[...IMMUTABLE_OPERATION_COLUMNS,'state'];
+ db.prepare(`INSERT INTO audit_operations (${cols.join(',')}) VALUES(${cols.map(()=>'?').join(',')})`).run(...IMMUTABLE_OPERATION_COLUMNS.map(k=>r[k]),'pending');
+ const spec={state:'succeeded',resultCode:'ok',reasonCode:'none',targets:targetsOfRow(r)};
+ const event=terminalEvent(r,spec);
+ db.prepare(event.sql).run(...event.parameters);
+ const persisted=db.prepare('SELECT * FROM audit_events WHERE event_id=?').get(event.id);
+ const update=terminalUpdate(r,spec,persisted);
+ if(db.prepare(update.sql).run(...update.parameters).changes!==1)throw fail('audit_operation_conflict');
+ assertInstalledSchema(db);
+}
+
+export function markAuditInstanceFork(db,{capability,createdAt=new Date().toISOString()}={}){
+ assertPrivateRestoreCapability(db,capability);const parent=assertInstalledSchema(db).activeInstanceId,id=randomUUID();
+ db.exec('UPDATE audit_database_instances SET is_active=0 WHERE is_active=1');
+ db.prepare('INSERT INTO audit_database_instances VALUES(?,?,?,?,?)').run(id,createdAt,parent,1,'restore-new');assertInstalledSchema(db);return id;
+}
+
+/** 仅供恢复的固定精确升级，在签发者持有的保护点下执行。 */
+export async function upgradeRestoreBatchSchema(db,{capability}={}) {
+ const {assertBatchSchema}=await import('./local-batch-schema.mjs');
+ assertPrivateRestoreCapability(db,capability);
+ const s=inspectBatchSchema(db);if(s.state!=='not_installed')assertBatchSchema(db);
+ if(s.version===3)return;
+ if(s.state==='not_installed'){
+  for(const sql of SCHEMA_STATEMENTS)db.exec(sql);
+  db.prepare('INSERT INTO local_batch_component VALUES(?,?,?,?)').run(LOCAL_BATCH_COMPONENT,1,nowIso(),'LOCAL-07');
+ }
+ // 复制来的 v1/v2 执行权限，在此显式目标上不具权威性。
+ if(s.version===1||s.version===2)db.exec("DELETE FROM local_batch_locks; UPDATE local_batch_stages SET status='needs_review' WHERE status='running'");
+ if(s.version<2){
+  for(const sql of V2_STATEMENTS)db.exec(sql);
+  const {id,auditId,at}=initialBatchInstance(db);
+ db.prepare(initialInstanceSql).run(id,auditId,at);
+ for(const row of initialBatchBindings(db,id,at)) db.prepare(row.sql).run(...row.args);
+ }
+ for(const sql of V3_STATEMENTS)db.exec(sql);
+ db.exec('INSERT INTO local_batch_lock_epochs SELECT resource_key,fencing_token FROM local_batch_locks');
+ db.prepare('UPDATE local_batch_component SET version=3 WHERE component=?').run(LOCAL_BATCH_COMPONENT);
+ const audit=inspectAuditSchema(db),active=db.prepare('SELECT * FROM local_batch_database_instances WHERE is_active=1').get();
+ if(active.audit_instance_id===null)db.prepare('UPDATE local_batch_database_instances SET audit_instance_id=? WHERE instance_id=?').run(audit.activeInstanceId,active.instance_id);
+ assertBatchSchema(db);
+}
+
+/** 仅供恢复的固定精确迁移。私有签发者先验证其持有的官方保护备份，再向此入口交付一次性能力。 */
+export async function upgradeRestoreImportSchema(db, { capability, backup } = {}) {
+  const {MIGRATIONS}=await import('./import-migrations.mjs');
+  assertPrivateRestoreCapability(db, capability);
+  const from = schemaVersion(db);
+  if (![3,4,5].includes(from)) throw new Error('migration_failed');
+  if (from === 5) return;
+  if (!backup || typeof backup.path !== 'string' || !Number.isSafeInteger(backup.bytes)) throw new Error('migration_failed');
+  db.prepare('INSERT INTO schema_backups(version,path,created_at,bytes,integrity,note) VALUES(?,?,?,?,?,?)')
+    .run(5,backup.path,nowIso(),backup.bytes,'ok','pre-migration');
+  for (const migration of MIGRATIONS) {
+    if (migration.version <= from) continue;
+    for (const step of migration.steps) typeof step === 'function' ? step(db) : db.exec(step);
+    db.prepare('INSERT INTO schema_migrations(version,applied_at,note) VALUES(?,?,?)').run(migration.version,nowIso(),migration.note);
+  }
+  assertPrivateRestoreCapability(db, capability);
 }

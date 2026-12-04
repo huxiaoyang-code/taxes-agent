@@ -122,6 +122,9 @@ async function child(script, args, input = "") {
 test("complete source bundle has exact version, canonical hashes, directories and independent core digest", () => {
   const manifest = original.bundleManifest;
   assert(validateReleaseManifest(manifest));
+  assert.equal(fs.existsSync(join(REPO, "package.json")), false, "仓库根应继续按嵌套工作台识别");
+  assert.equal(inspectRelease(sourceRoot).workbenchDir, join(sourceRoot, "06-workbench"));
+  assert.equal(JSON.parse(fs.readFileSync(join(cold.workbenchDir, "package.json"))).scripts["check:cycles"], undefined);
   assert.equal(manifest.packageVersion, JSON.parse(fs.readFileSync(join(REPO, "06-workbench/package.json"))).version);
   assert.equal(cold.bundleDigest, manifest.digest);
   assert.equal(cold.digest, digestTree(cold.workbenchDir, ["server", "public", "package.json", "package-lock.json"]));
@@ -166,7 +169,8 @@ test("every fixed required file is mandatory, even when the historical optional 
     assert.throws(() => validateReleaseManifest(manifest), {code:"bundle_manifest_required_missing"});
   }
   for (const rel of ["06-workbench/scripts/local-batch.mjs", "05-reconstruction/codex/mcp/finance-mcp/direct-tools.mjs",
-    "plugins/finance/skills/tax-review/references/vat-planning.md", "05-reconstruction/codex/hosts/shared/task-routing.mjs"]) {
+    "plugins/finance/skills/tax-review/references/vat-planning.md", "05-reconstruction/codex/hosts/shared/task-routing.mjs",
+    "05-reconstruction/codex/hosts/shared/business-session-binding.mjs"]) {
     const file = join(cold.destRoot, rel);
     const held = next("held");
     fs.renameSync(file, held);
@@ -366,6 +370,7 @@ test("legacy core-only release remains usable and is never promoted to complete 
   assert.equal(inspected.bundleManifest, undefined);
   const copied = copyReleaseWhitelist(inspected, next("legacy-copy"));
   assert.equal(copied.digest, inspected.digest);
+  assert.equal(JSON.parse(fs.readFileSync(join(copied.workbenchDir, "package.json"))).scripts["check:cycles"], undefined);
   assert.equal(copied.optionalMissing.length, 5);
   expectNoCopy(inspected, next("legacy-full"));
   assert.throws(() => inspectReleaseBundle(legacy));

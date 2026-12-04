@@ -1,3 +1,4 @@
+import {gunzipSync} from 'node:zlib';
 import { randomUUID as restoreUUID } from 'node:crypto';
 import { mkdirSync as restoreMkdir,copyFileSync as restoreCopy,existsSync as restoreExists } from 'node:fs';
 import {DatabaseSync as RestoreDb} from 'node:sqlite';
@@ -95,8 +96,39 @@ await suite('strict source/snapshot drift and component omission reject without 
 function rewriteSnapshotDigest(b){const snapshot=join(b.backupDir,LB.SNAPSHOT_FILE),m=JSON.parse(fs.readFileSync(join(b.backupDir,LB.MANIFEST_FILE),'utf8'));m.snapshot.sha256=hash(snapshot);m.snapshot.bytes=fs.statSync(snapshot).size;fs.writeFileSync(join(b.backupDir,LB.MANIFEST_FILE),JSON.stringify(m));}
 
 await suite('real report publication windows and mutable history keep only saved-row authority',async()=>{
- const roundtrip=async(h,name)=>{
-  assert.equal(S.inspectBatchSchema(h.db).ok,true,JSON.stringify(S.inspectBatchSchema(h.db)));const before=logical(h.db),b=LB.createBackup({dbPath:h.file,outDir:join(h.dir,name+'-backup')});assert.equal(b.ok,true,JSON.stringify(b));assert.equal(LB.verifyBackup({backupDir:b.backupDir}).ok,true);const target=join(h.dir,name+'-restore');assert.equal(LB.restoreNew(R4({backupDir:b.backupDir,targetDir:target})).ok,true);const file=join(target,LB.TARGET_DATABASE_FILE),copy=new DatabaseSync(file,{readOnly:true});try{assertRestoredHistory(h.db,copy);assert.throws(()=>S.assertBatchRunnable(copy),/restore_target_pending/);}finally{copy.close();}const legacyFile=join(businessSeed4(target),'workbench.db'),d=new DatabaseSync(legacyFile);d.exec('PRAGMA foreign_keys=ON');try{assert.equal(logical(d),before);assert.equal(S.inspectBatchSchema(d).ok,true);if(d.prepare("SELECT 1 FROM sqlite_master WHERE name='local_batch_lock_epochs'").get())d.exec('DROP TABLE local_batch_lock_epochs');d.exec('DROP TABLE local_batch_input_bindings;DROP TABLE local_batch_job_bindings;DROP TABLE local_batch_database_instances;UPDATE local_batch_component SET version=1');const old=originalRows(d);await S.installBatchSchema(d,{dbPath:legacyFile,outDir:join(h.dir,name+'-upgrade')});assert.equal(originalRows(d),old);assert.equal(S.inspectBatchSchema(d).ok,true);}finally{d.close();console.log('restored/upgraded DB actualclose '+name);}assert.equal(logical(h.db),before);assert.equal(LB.createBackup({dbPath:file,outDir:join(h.dir,name+'-again')}).ok,true);console.log('legal actual '+name+' logical SHA256 '+digest(before));
+ const roundtrip=async(h,name,historicalBackupDir)=>{
+  assert.equal(S.inspectBatchSchema(h.db).ok,true,JSON.stringify(S.inspectBatchSchema(h.db)));
+  const before=logical(h.db);
+  const backupDir=historicalBackupDir ?? join(h.dir,name+'-backup');
+  if(!historicalBackupDir){
+   const backup=LB.createBackup({dbPath:h.file,outDir:backupDir});
+   assert.equal(backup.ok,true,JSON.stringify(backup));
+  }
+  const checked=LB.verifyBackup({backupDir});
+  assert.equal(checked.ok,true,JSON.stringify(checked));
+  const target=join(h.dir,name+'-restore');
+  const restored=LB.restoreNew(R4({backupDir,targetDir:target}));
+  assert.equal(restored.ok,true,JSON.stringify(restored));
+  const file=join(target,LB.TARGET_DATABASE_FILE),copy=new DatabaseSync(file,{readOnly:true});
+  try{
+   assertRestoredHistory(h.db,copy);
+   assert.throws(()=>S.assertBatchRunnable(copy),/restore_target_pending/);
+  }finally{copy.close();}
+  const legacyFile=join(businessSeed4(target),'workbench.db'),d=new DatabaseSync(legacyFile);
+  d.exec('PRAGMA foreign_keys=ON');
+  try{
+   assert.equal(logical(d),before);
+   assert.equal(S.inspectBatchSchema(d).ok,true);
+   if(d.prepare("SELECT 1 FROM sqlite_master WHERE name='local_batch_lock_epochs'").get())d.exec('DROP TABLE local_batch_lock_epochs');
+   d.exec('DROP TABLE local_batch_input_bindings;DROP TABLE local_batch_job_bindings;DROP TABLE local_batch_database_instances;UPDATE local_batch_component SET version=1');
+   const old=originalRows(d);
+   await S.installBatchSchema(d,{dbPath:legacyFile,outDir:join(h.dir,name+'-upgrade')});
+   assert.equal(originalRows(d),old);
+   assert.equal(S.inspectBatchSchema(d).ok,true);
+  }finally{d.close();console.log('restored/upgraded DB actualclose '+name);}
+  assert.equal(logical(h.db),before);
+  assert.equal(LB.createBackup({dbPath:file,outDir:join(h.dir,name+'-again')}).ok,true);
+  console.log('legal actual '+name+' logical SHA256 '+digest(before));
  };
  const pending=await fresh({batch:3});try{const j=job(pending,{report:true});assert.equal(pending.db.prepare('SELECT COUNT(*) n FROM local_batch_snapshots').get().n,0);assert.equal(pending.db.prepare('SELECT COUNT(*) n FROM local_batch_artifacts').get().n,0);assert.equal(pending.db.prepare('SELECT MAX(attempt) n FROM local_batch_stages').get().n,0);await roundtrip(pending,'unclaimed-no-report-records');}finally{pending.close();}
  const claimed=await fresh({batch:3});try{await realReports(claimed,{window:'before-register',formats:['csv']});assert.equal(claimed.db.prepare('SELECT COUNT(*) n FROM local_batch_snapshots').get().n,1);assert.equal(claimed.db.prepare('SELECT COUNT(*) n FROM local_batch_artifacts').get().n,0);const stage=claimed.db.prepare('SELECT * FROM local_batch_stages').get();assert.equal(stage.status,'running');assert.equal(stage.attempt,1);await roundtrip(claimed,'claimed-snapshot-no-artifact');}finally{claimed.close();}
@@ -109,11 +141,52 @@ await suite('real report publication windows and mutable history keep only saved
  const invalid=await fresh({batch:3});try{const saved=await realReports(invalid,{formats:['csv']}),artifact=invalid.db.prepare('SELECT * FROM local_batch_artifacts').get(),stage=invalid.db.prepare('SELECT * FROM local_batch_stages').get();fs.writeFileSync(join(saved.outputDir,artifact.relative_path),'synthetic changed bytes');S.resetStage(invalid.db,{stageId:stage.id,status:S.STAGE_STATUS.NEEDS_REVIEW,errorCode:'evidence_changed'});S.resetStagesForRetry(invalid.db,{jobKey:saved.job.job_key});
   const code="const R=await import('./server/local-batch-runner.mjs');try{await R.resumeJob({jobKey:"+JSON.stringify(saved.job.job_key)+",hooks:{beforeArtifactPublish(){console.log('W3A_INVALID_WINDOW');Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,30000);}}});}finally{R.database.close();}";const c=await child(['--input-type=module','-e',code],{env:{WORKBENCH_DATA_DIR:invalid.dir},onOutput(text,p){if(text.includes('W3A_INVALID_WINDOW'))p.kill();}});assert.equal(c.closed,true);assert.match(c.out,/W3A_INVALID_WINDOW/);const old=invalid.db.prepare('SELECT * FROM local_batch_artifacts').get(),current=invalid.db.prepare('SELECT * FROM local_batch_stages').get();assert.equal(old.status,'invalid');assert.equal(old.attempt<current.attempt,true);await roundtrip(invalid,'invalid-old-attempt');
  }finally{invalid.close();}
- const h=await fresh({batch:3});try{const saved=await realReports(h),stage=h.db.prepare("SELECT * FROM local_batch_stages WHERE stage_key='report:balance-sheet:csv'").get(),old=h.db.prepare("SELECT * FROM local_batch_artifacts WHERE format='csv'").get();
-  const priorSnapshot=h.db.prepare('SELECT * FROM local_batch_snapshots').get(),changedCsv=priorSnapshot.csv_text+'\n';S.saveSnapshot(h.db,{jobId:priorSnapshot.job_id,itemId:priorSnapshot.item_id,period:priorSnapshot.period,kind:priorSnapshot.kind,dtoHash:priorSnapshot.dto_hash,businessHash:priorSnapshot.business_hash,dtoJson:priorSnapshot.dto_json,csvText:changedCsv,csvHash:S.sha256(changedCsv)});assert.notEqual(old.bytes_hash,S.sha256(changedCsv));await roundtrip(h,'checkpointed-csv-representation-history');
-  S.resetStage(h.db,{stageId:stage.id,status:S.STAGE_STATUS.NEEDS_REVIEW,errorCode:'evidence_changed'});S.resetStagesForRetry(h.db,{jobKey:saved.job.job_key,stageKey:stage.stage_key});
-  const code="const {db}=await import('./server/db.mjs');try{const A=await import('./server/accounting.mjs');const B=await import('./server/local-batch-actions.mjs');const S=await import('./server/local-batch-storage.mjs');A.setOpeningBalances(1,[{code:'1002',debit:402.41},{code:'3001',credit:402.41}]);const snapshots=B.buildReportSnapshots({item:S.getItem(db,"+stage.item_id+"),period:'2026-01',reports:[{kind:'balance-sheet',code:null}]});for(const snapshot of snapshots.reports)B.persistSnapshot({jobId:"+saved.job.id+",itemId:"+stage.item_id+",snapshot});console.log('actual business 379.23 -> 402.41; new DTO persisted');}finally{db.close();console.log('DB actualclose');}";const c=await child(['--input-type=module','-e',code],{env:{WORKBENCH_DATA_DIR:h.dir}});assert.equal(c.code,0,c.err+c.out);const snap=h.db.prepare('SELECT * FROM local_batch_snapshots').get(),nextHash=S.sha256(S.canonicalJson({dtoHash:snap.dto_hash,businessHash:snap.business_hash,format:'csv',code:null}));assert.notEqual(nextHash,old.snapshot_hash);assert.equal(S.inspectBatchSchema(h.db).ok,true);const claimCode="import {DatabaseSync} from 'node:sqlite';const S=await import('./server/local-batch-storage.mjs');const db=new DatabaseSync("+JSON.stringify(h.file)+");db.exec('PRAGMA foreign_keys=ON');try{const lock=S.acquireLock(db,{resourceKey:'job:"+saved.job.id+"',instance:'synthetic-next-claim',pid:process.pid});S.claimStage(db,{stageId:"+stage.id+",instance:'synthetic-next-claim',token:lock.token,inputHash:"+JSON.stringify(nextHash)+"});console.log(process.pid);}finally{db.close();console.log('DB actualclose');}";const claimed=await child(['--input-type=module','-e',claimCode]);assert.equal(claimed.code,0,claimed.err+claimed.out);assert.equal(old.attempt<h.db.prepare('SELECT attempt FROM local_batch_stages WHERE id=?').get(stage.id).attempt,true);await roundtrip(h,'mutable-latest-history');
- }finally{h.close();}
+ const live=await fresh({batch:3});
+ try{
+  await realReports(live);
+  const snap=live.db.prepare('SELECT * FROM local_batch_snapshots').get();
+  const changed=snap.csv_text+'\n';
+  const before=logical(live.db);
+  assert.throws(()=>S.saveSnapshot(live.db,{
+   jobId:snap.job_id,itemId:snap.item_id,period:snap.period,kind:snap.kind,
+   dtoHash:snap.dto_hash,businessHash:snap.business_hash,dtoJson:snap.dto_json,csvText:changed,csvHash:S.sha256(changed),
+  }),error=>error.code==='report_snapshot_changed' && error.details?.publishedReportSnapshot===true);
+  assert.equal(logical(live.db),before);
+ }finally{live.close();}
+
+ // 这两份合成备份由 Step 0 的正式发布和保存入口生成。新版直接恢复旧记录，保留当时的报表和尝试次数。
+ for(const [name,expectedHash] of [
+  ['checkpointed-csv-representation-history','827af32008410f55c01492223a532ede2d958608c3461bf3faa9afcbc8309bf0'],
+  ['mutable-latest-history','112161562ad4491945577dba3a3bc1a994f72946e24bf0589d6542daac4bac4e'],
+ ]){
+  const fixture=new URL('./fixtures/published-report-history/'+name+'/',import.meta.url);
+  const dir=fs.mkdtempSync(join(restoreTmpdir(),'report-history-')),backupDir=join(dir,'backup');
+  fs.mkdirSync(backupDir);
+  const snapshotFile=join(backupDir,LB.SNAPSHOT_FILE);
+  fs.writeFileSync(snapshotFile,gunzipSync(fs.readFileSync(new URL('snapshot.gz',fixture))),{flag:'wx'});
+  assert.equal(hash(snapshotFile),expectedHash);
+  fs.copyFileSync(new URL('manifest.json',fixture),join(backupDir,LB.MANIFEST_FILE));
+  const db=new DatabaseSync(snapshotFile,{readOnly:true});
+  try{
+   const snap=db.prepare('SELECT * FROM local_batch_snapshots').get();
+   const artifact=db.prepare("SELECT * FROM local_batch_artifacts WHERE format='csv'").get();
+   const stage=db.prepare("SELECT * FROM local_batch_stages WHERE stage_key='report:balance-sheet:csv'").get();
+   assert.equal(artifact.status,'published');
+   assert.equal(snap.csv_hash,S.sha256(snap.csv_text));
+   assert.notEqual(artifact.bytes_hash,snap.csv_hash);
+   if(name==='checkpointed-csv-representation-history'){
+    assert.equal(snap.csv_text.at(-1),'\n');
+    assert.equal(artifact.bytes_hash,S.sha256(snap.csv_text.slice(0,-1)));
+    assert.equal(artifact.attempt,stage.attempt);
+   }else{
+    const nextHash=S.sha256(S.canonicalJson({dtoHash:snap.dto_hash,businessHash:snap.business_hash,format:'csv',code:null}));
+    assert.notEqual(nextHash,artifact.snapshot_hash);
+    assert.ok(artifact.attempt<stage.attempt);
+    assert.match(snap.csv_text,/402\.41/);
+   }
+   await roundtrip({db,dir},name,backupDir);
+  }finally{db.close();}
+ }
 });
 await suite('each malformed snapshot/artifact field rejects inspect source verify restore and protected v1 upgrade',async()=>{
  const h=await fresh({batch:3});let v1;

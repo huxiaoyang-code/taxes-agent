@@ -6,6 +6,74 @@
 
 ## 正常调用链
 
+四宿主的 15 个银行 MCP 工具已暂停。按旧名调用返回 `tool_not_available`。工作台签发的银行 `draftRef` 由该工作台验证和消费。本机银行 CLI 支持结单文件预览与确认导入，工作台可按流水编号核对结果。[银行工具登记](../05-reconstruction/codex/mcp/finance-mcp/tools.mjs) · [银行 CLI](../06-workbench/scripts/bank-reconcile.mjs)
+
+### 从原件定位业务字段
+
+宿主可以在 `06-workbench` 运行 `node server/source-read.mjs --kind bank --source "一月流水.xlsx"`。回执给出原件摘要、表序号、物理行列、能辨认的字段类型与合并范围。账号、金额、摘要和表名留在本机。回执里的 `text` 表示原文含义尚待核实。可用 `--offset`、`--limit` 继续查看同一份布局。[读取入口](../06-workbench/server/source-read.mjs)
+
+Agent 依据这些位置提出 JSON 计划。比如原件第 1 张表第 4 行依次印有日期、收入、支出和流水号，计划可写为以下结构，摘要取自刚才的回执。
+
+```json
+{"kind":"bank","sourceSha256":"<原件的64位摘要>","table":1,"headerRow":4,"columns":{"date":1,"debit":2,"credit":3,"refId":4}}
+```
+
+用同一条命令加 `--plan 位置.json` 可先检查计划。业务入口会重新读取原件，核对摘要、表头归属、适用于明细的封面和表内声明。换文件后须重新核对。银行和发票按元办理时，原件明示的其他金额单位须先核实。发票上的“件”等数量单位和“元（列至角分）”等精度说明各按其含义处理。[字段校验](../06-workbench/server/source-read-plan.mjs)
+
+| 资料 | 已接入的原件 | 计划如何进入实际业务 |
+| --- | --- | --- |
+| 银行结单 | XLS、XLSX、CSV、PDF、PNG、JPEG | 预览和本机确认导入使用相同的 `--statement 原件 --read-plan 位置.json`。程序按登记的本方账号、币种和金额单位核验，实际提交仍需操作者确认。 |
+| 发票 | CSV、XLSX 票头及交付复核使用的票面明细 | 离线资料的发票使用 `mapping.readPlan`。期末交付将计划放在原件旁的 `原文件名.read-plan.json`，票头用 `invoice`，明细用 `invoice-lines`。 |
+| 增值税申报表 | 一般纳税人原始 CSV 和可定位表头的文本 PDF | 将 `vat` 计划放在同目录的 `原文件名.read-plan.json`。期末复核实读纳税人、期间、栏次和一般项目本月数，返工、重新提交与归档走原交付入口。 |
+
+**申报表金额和单位分开定位。** Agent 阅读获准原件，用 `columns` 标出金额列，再用 `moneyUnits` 指向印有单位的原文，说明该声明适用于哪一栏或整张表。例如第 4 列是一般项目本月数，A7 写明“本表金额均以万元列示”，就在 `vat` 计划中填入 `columns.generalCurrent = 4`，并加上以下字段。
+
+```json
+{"moneyUnits":[{"table":1,"area":"body","row":7,"column":1,"appliesTo":"table"}]}
+```
+
+位置从 1 起算，`area` 取布局回执中的 `body` 或 `metadata`。印在某个金额列表头的声明用该列的字段名作为 `appliesTo`。本机按坐标重读同一原件，核实声明适用范围，将金额精确换算为分。例中原表的 18.64 对应 186,400 元，账面为 18.64 元时须列出差额。“元，列至角分”按元取值。原文与坐标、范围或其他适用声明冲突时，制单和复核均须退回核实。[申报原表读取](../06-workbench/server/return-read-plan.mjs) · [金额单位核验](../06-workbench/server/return-money-units.mjs)
+
+例如 D2 的一般项目本月数为 18.64，E1 印有“即征即退项目本月数（元）”，第 7 行依次为“填表人”、空白单元格、“一般项目本月数以万元列示”。只给 E1 时，制单和复核都会提示补一般项目本月数的单位依据。补上 C7 并指向 `generalCurrent` 后，两端都按 186,400 元与账面核对。原件逐行印单位时，Agent 可以逐笔引用实际值格。每处引用只覆盖所在行或原件中纵向合并的行，空白单元格保留原坐标。
+
+普通表名下方写有“本表金额均以人民币元列示”时，可以直接引用这条整表声明。表名若写有企业或年月，程序用同表实印的纳税人和税款所属期逐项核实。并排区域各按自己的抬头读取。如果引用指向上季度、其他企业、尚待批准或归属不明的声明，制单与复核都会退回。若同一笔的“各栏金额单位”印着万元，而“一般项目本月数单位”印着元，两处都管辖这笔一般项目金额。即使计划只引用其中一处，制单与复核仍会退回该原件。
+
+同一段先写“其他纳税人上季度资料”，再印通用申报表名，后面的“本表”仍承接前段的企业和期间。后续标题写明本企业全称时可以重新确认主体，写明本期年月时可以重新确认期间。“填写说明”等排版标题延续所在段的归属。申报材料另有审批条件时，制单和复核还须核实该条件。
+
+本期核对使用第 24、25、26、27、32 栏的一般项目本月数，还核查有填数的即征即退项目本月数（含零）。累计数另核原数格式。原件完全缺少金额单位时仍能预览布局，制单和复核保留待核，补齐依据后可重新提交。已有证据的栏次照常列出差额。[本期差额与签出检查](../06-workbench/server/delivery-vat-review.mjs)
+
+银行账前预检读取带“金额、方向”两列的 CSV 或 XLSX，可用 `--kind bank-material` 形成位置计划并传入 `mapping.readPlan`。具名列与位置计划都要核对交易金额和本方表头。原件印有本方账号时，使用能核对银行登记账号的结单入口。该入口同时处理原件缺项的本机补核和正式入账。
+
+期末交付重读发票和申报原件。发票行的单价、净额和税额按本票声明核对。同一工作簿中，能够按销方、票号及发票代码区分的独立票表各用本页口径，明示适用全册的声明约束各表。增值税表取原件的纳税人和税款所属期，并与绑定企业和交付期间核对。制单与复核使用同一份原件证据。[发票明细](../06-workbench/server/delivery-stock-invoices.mjs) · [增值税表](../06-workbench/server/return-read-plan.mjs)
+
+该设计借鉴了 Anthropic 在表单处理中先生成中间结构、再用程序对照原件检查的做法。账套归属、金额、入账与审批由本项目的本机程序核验。[Anthropic 表单处理示例](https://github.com/anthropics/skills/blob/main/skills/pdf/FORMS.md)
+
+### 银行流水原件
+
+会计在本机选定已登记的银行账户和期间。Excel 通过工作表及行号定位，PDF 和照片通过页、行及坐标定位。程序先预览新增、已存在、疑似重复和无法辨认的项目。金额或方向无法确定时整批待核。导入时终端展示同一份预览，操作者输入 `IMPORT` 后由现有银行事务落库。批次保留原件的 SHA-256 和各行位置，工作台随后可查询同一账套的流水。[原件读取](../06-workbench/server/bank-statement-source.mjs) · [账库核对](../06-workbench/server/bank-statement-book.mjs)
+
+原件写明本方账号与人民币元、交易行清晰时，只需确认一次。拍照裁掉账号或结单省略单位时，预览列出缺项。会计可对照完整资料，在本机终端补输缺少的完整本方账号或确认金额单位为人民币元，再核对流水并提交。账号须与本账套登记号码相符，补核回执仅保存账号摘要。[本机终端](../06-workbench/server/bank-statement-terminal.mjs)
+
+在 `06-workbench` 目录运行以下命令，将示例参数替换为所选账库、已登记来源和本机原件。将 `import-preview` 改为 `import` 即可在本机核对并提交。工作簿中有多张流水表时用 `--sheet` 指定表名。银行自定义表头可用 `--mapping` 指定日期、收入和支出或金额与方向的对应列。
+
+```powershell
+node scripts/bank-reconcile.mjs import-preview --db 'D:/账务/workbench.db' --account-set 1 --bank-account BANK01 --source STMT --period 2026-01 --statement 'D:/原件/一月流水.pdf' --format text
+```
+
+网银登录预留在资料获取端。未来取得的结单按同一输入约定提供原件字节和文件格式，读取器自行核对摘要。当前入口读取本地文件，原件及识别明细留在本机。
+
+程序核对标题、表头、逐行单位、Excel 单元格格式、封面和打印页眉页脚，也读取 PDF 文字表格之外印有账号或单位的页边图片。原件明示外币、分、万元或其他本方账号时，预览标出原位置，整批待核。已印出的账号有遮挡或银行账户未登记完整号码时，须先核实完整号码。对方账号只用于识别交易对手。
+
+预检先判断每条声明属于本方、交易对手还是整张结单，再分别核对账号、币种和计量单位。Excel 横向或纵向合并的“对手方信息”可覆盖多列或多行。该区里的账号、币种只用于对手，缺少本方资料时仍须补核。手续费单独注明的币种只适用于手续费。
+
+表头或各笔金额已经注明“元”时，回执指向实际计量位置。结单标题写美元、金额列用分、数值省略小数点，或原件写有“100 格＝1 元”等换算关系时，预览标出相应声明并拦截整批。
+
+原图数字的小数点可能被 OCR 漏读。图片或扫描件的非零发生额缺少两位小数时，终端请操作者对照原页重录金额。批次同时保存该位置的 OCR 读数与人工核实值。两次识别的流水行出现分歧，或日期、流水号、收支列无法辨认时，预检标出原图位置，须换用清晰原件后再办理。
+
+`.xlsx` 使用工作台自带的 JavaScript 依赖。`.xls` 需要本机 Python 与 `xlrd`，PDF 和图片使用本机 Python、`pdfplumber`、`pypdfium2` 和 Pillow。照片及扫描页还需可用的本机 OCR 语言包。可用 `FINANCE_PYTHON_PATH` 指定已安装依赖的 Python。
+
+MCP 通过工作台内部门面取得工具合同与业务分派。显式选择内置后端的宿主在本机执行 `finance_query_catalog`，复用工作台的目录投影并记录操作号。Web 继续从自己的 HTTP 入口提供服务。其余未迁移工具和自定义后端保留原通道。旧信封入口和业务记忆共用校验实现，写后刷新仍由成功的原生写入触发。[内部门面](../06-workbench/server/finance-mcp-facade.mjs) · [目录执行](../06-workbench/server/finance-builtin-query-catalog.mjs) · [后端适配器](../05-reconstruction/codex/mcp/finance-mcp/backend.mjs)
+
 已绑定整期工作区用 `finance_period_review({delivery:{}})` 一次送审。服务从 SQLite 一致性快照读取已过账分录、库存和税费，重开 `outputs/` 并核授权原件。版本随账库、文件和规则变化。返工按角色与同类诊断归集，首屏有界，按版本、问题及偏移取证，重提自动复验。连续两次返工没有新依据且证据仍相同的项目转负责人。通过三项检查后在 `reviewed/<version>/` 原子发布可打开的本机复核包；账务签认由会计完成。
 
 独立 Codex 可用同一绑定配置启动第二个 Direct stdio，并在该进程设置 `FINANCE_DIRECT_ROLE=delivery_reviewer`。该角色仅发现和调用期间复核、查询目录及受绑定约束的账务查询。案件队列的 `role` 是筛选条件；凭证更正与规则修改仍使用各自的实际授权。
@@ -45,6 +113,8 @@ Agent 根据目标自主调查与选择工具；后台没有为它建立新的�
 | 财税 MCP | `mcp/finance-mcp/server.mjs`、`direct-tools.mjs`、`direct-tool-catalog.mjs` | 默认 direct 工具面、输入校验、真实模块分派、模型投影 |
 | 原生业务 | `06-workbench/server/direct-finance.mjs`、`agency-business.mjs`、`accounting.mjs` | 已支持的底稿/税费/凭证/账簿/报表计算与受控写入 |
 
+工作台原有 `agent-tools.mjs` 入口从 `agent-tools-raw.mjs` 导出原生工具。模型调用按需加载 `finance-model-entry.mjs`，该入口复用原生执行，签发、读取与撤销本机引用共用同一进程内的引用池。
+
 四宿主共用的 `finance_vat_plan` 从明确账套、决策日与本机来源映射构造逐票候选，按 Agent 给出的两个计划逐月调用一般计税算式。来源索引、预测条件和账期结果可按调用编号复核。模拟只读打开现库；正式确认、申报及缴款由业务的实际回执证明。
 
 已绑定工作区的调用记录按账库文件、实例和账套隔离，换月后从同一目录取回会计交接。宿主会话及其 MCP 使用绑定中核实的 `auditDir`。既有明确目录和绑定前已产生的资料沿用原址，接续步骤见[启动指南](../05-reconstruction/codex/hosts/START-HERE.md)。
@@ -71,6 +141,8 @@ Agent 根据目标自主调查与选择工具；后台没有为它建立新的�
 
 ## 自动调用记录
 
+`finance-call-context.mjs` 让记录器和底稿明细取得同一个异步调用引用。记录器继续负责注记的字段筛选、来源去重和脱敏。底稿明细只向当前调用补充取证信息。嵌套和并发调用各自保留自己的引用。
+
 `finance-call-chain.mjs` 在最外层包裹每次 MCP 工具调用，记录参数拒绝、业务错误及成功返回。每次调用在 `FINANCE_AUDIT_DIR/<callId>/` 独立保存：
 
 - `begin.json`：工具、时间、范围、输入文件摘要、观察到的原件摘要和记录器代码版本。
@@ -83,6 +155,14 @@ Agent 根据目标自主调查与选择工具；后台没有为它建立新的�
 本机 `listFinanceCalls` / `readFinanceCall` / `verifyFinanceCalls` 供人工核查，不作为绕过模型投影的原值 MCP 通道。摘要核验只有每调用输入/结果哈希及 begin→end 绑定，没有外部可信锚点；不能声称不可篡改、原件真实、财税正确或已获人审。
 
 原生 `local-audit-coordinator.mjs` / `local-audit-storage.mjs` 继续负责账库写入的操作身份、请求/结果摘要、凭证引用与事务恢复。它与自动 MCP 记录职责不同，既不替换原生写审计，也不要求 Agent 手工维护审计。
+
+写入时，持锁者在同步作用域登记提交前的锁校验，审计和批量事务在提交边界执行它。银行导入回滚后，审计在新的事务内一并记录失败批次与失败回执。恢复到新库时，备份模块读取各组件的结构契约、核验恢复计划，并在私有凭据有效的事务内执行迁移和写入激活凭据。[提交前锁校验](../06-workbench/server/local-commit-fence.mjs) · [银行失败写回](../06-workbench/server/bank-batch-failure.mjs) · [恢复计划](../06-workbench/server/local-restore-plan.mjs)
+
+## 本机批量报表的生成与回退
+
+本机批量 CLI 按账套、月份归集同一作业的报表。整套开始生成后会运行到结束。该月份清单里全部报表和格式成功后，`reports-current` 才列出新一套的文件。生成中或生成失败时仍可取回上一套。
+
+操作人用 `reports-rollback` 指定同一账套、月份和当前版本的作业键，恢复上一套仍有效的报表。首次出表后撤回，该账套当月的当前版本为空。补录凭证后，用新的 `jobKey` 出新版。旧作业即使因账务变化进入待复核，仍可按原发布回执和文件还原当时的报表。回退记录随账库保存，历次输出文件和已入账凭证保留。其他账套、月份各自取其当前版本。[本机批量 CLI](../06-workbench/scripts/local-batch.mjs)
 
 ## 人工核对顺序
 
@@ -102,7 +182,7 @@ Agent 根据目标自主调查与选择工具；后台没有为它建立新的�
 
 ## 账套记忆
 
-`start-business-session.mjs` 从实际账库验证企业、账套和本期并写入工作区绑定。它按账库文件名、实例和账套定位 `<账库目录>/.finance-memory/<账库文件名>/<databaseInstanceId>/<accountSetId>/MEMORY.md`。绑定中的 `memoryPath` 跨月稳定，异名账库副本、其他实例和账套各用自己的目录。`--check` 核实已绑定范围和路径。`--prepare-only` 只准备目录和会话绑定，口径文件由实际使用的宿主管理。详见[宿主手册](../05-reconstruction/codex/hosts/BUSINESS-MEMORY.md)。
+已生成的 `start-business-session.mjs` 调用 `shared/business-session.mjs` 选择宿主。四个启动器和 Claude hook 共用 `shared/business-session-binding.mjs` 读写绑定，从实际账库验证企业、账套和本期。它按账库文件名、实例和账套定位 `<账库目录>/.finance-memory/<账库文件名>/<databaseInstanceId>/<accountSetId>/MEMORY.md`。绑定中的 `memoryPath` 跨月稳定，异名账库副本、其他实例和账套各用自己的目录。`--check` 核实已绑定范围和路径。`--prepare-only` 只准备目录和会话绑定，口径文件由实际使用的宿主管理。详见[宿主手册](../05-reconstruction/codex/hosts/BUSINESS-MEMORY.md)。
 
 Claude Code 的[启动器](../05-reconstruction/codex/hosts/claude-code/launcher.mjs)使用原生 `--settings` 指定 `autoMemoryDirectory`，由 Claude 加载和维护文件。SessionStart 和 UserPromptSubmit hook 负责会话身份及恢复校验。Pi 与 dsh 在启动提示告知绑定路径，ZCode 按工作区 `AGENTS.md` 的指引读取绑定。各宿主使用本机文件工具读写同一份记忆。 [Claude Code 官方记忆文档](https://code.claude.com/docs/en/memory#storage-location)
 
@@ -136,7 +216,9 @@ Claude Code 的[启动器](../05-reconstruction/codex/hosts/claude-code/launcher
 
 增值税规划可用 `plan: {strategy: "earliest_eligible"}` 与基准方案比较，保留已报所属期和已确认用票。新版本引用前次交接后，期间复核列出实际资料及预测月份、申报回执金额、付款月现金、重算后发生变化的所属期与产物。
 
-年度结果按十二月账套目标读取。期间复核将原生年度工件的范围、版本、累计金额、年度调整与次年承接同调用摘要核对。缺少全年经营月份或有未决税种时，年度结果保留原生状态。
+年度结果按十二月账套目标读取。期间复核将原生年度工件的范围、版本、累计金额、年度调整与次年承接同调用摘要核对。生成摘要与复核历史记录均从 `workpaper-amounts.mjs` 读取账本金额和税种摘要。缺少全年经营月份或有未决税种时，年度结果保留原生状态。
+
+年度入口 `agency-tax-rules.mjs` 调用 `agency-business-rules.mjs` 逐月重放，重放从 `agency-tax-calculations.mjs` 读取税额算式。原税务入口继续导出已有函数。原生记录说明中的税额源码引用指向实际算式，底稿版本核验同时覆盖年度入口和算式。
 
 ## 历史兼容与验证
 

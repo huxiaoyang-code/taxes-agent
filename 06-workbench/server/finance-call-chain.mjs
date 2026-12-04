@@ -1,12 +1,12 @@
 // 本机自动调用记录；只记录执行，不为 Agent 建立任务、事实或业务依赖图。
-import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, writeFile, readFile, readdir, lstat, realpath } from 'node:fs/promises';
 import { dirname, join, resolve, isAbsolute } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {captureBusinessEvidence,summaryBusinessEvidence} from './business-evidence.mjs';
+import {runInFinanceCall,currentFinanceCall,annotateFinanceCall} from './finance-call-context.mjs';
+export {currentFinanceCall,annotateFinanceCall};
 
-const context = new AsyncLocalStorage();
 // 结构接收工具由领域先核准路径和范围，再登记实际来源。
 const domainManagedSources = new Set(['finance_baseline_materials','finance_prebook_review','finance_vat_plan','voucher_correct']);
 export const hasDomainManagedSources=tool=>domainManagedSources.has(tool);
@@ -91,7 +91,6 @@ const scopeOf = options => snapshot(options.scope ?? options.args?.scope ?? opti
   ['enterpriseKey','accountSetId','databaseInstanceId','period','currency'].filter(key => options.args?.[key] !== undefined).map(key => [key, options.args[key]])));
 let recorderDigest;
 async function recorderVersion() { return recorderDigest ??= sha(await readFile(fileURLToPath(import.meta.url))); }
-export function currentFinanceCall() { return context.getStore() ?? null; }
 
 const localRuleFields = new Set(['ruleId','revision','filters','businessEvidence']);
 async function policyInputForAudit({tool,args={}}) {
@@ -121,8 +120,7 @@ function rejectedPolicyOutcome(error,value) {
   const safeCodes=['invalid_arguments','finance_input_invalid','invalid_url','unofficial_url','credential_in_url'];
   return {inputRedacted:true,...(safeCodes.includes(code)?{code}:{}),...(value?.status==='unavailable'?{status:'unavailable'}:{})};
 }
-export function annotateFinanceCall(values) {
-  const active=context.getStore();if(!active)return false;
+function annotateCallRecord(active,values) {
   for(const key of ['scope','ruleVersion','codeDigest','catalogDigest','artifactRefs','nativeOperationId','configuredTarget','businessBaselineMaterials','financeCalculationContext'])if(values?.[key]!==undefined)active.metadata[key]=snapshot(values[key]);
   if(Array.isArray(values?.sources)){
     const rows=[...(active.metadata.sources??[]),...values.sources.map(source=>({...snapshot(source),observedAt:new Date().toISOString(),observationStage:'native_loaded'}))];
@@ -144,12 +142,12 @@ export async function withFinanceCall(options, fn) {
   const initialScope=policyInput?{}:scopeOf(options);
   const begin = {version:'finance-call-record/1', callId, tool:options.tool, startedAt, scope:initialScope, scopeState:Object.keys(initialScope??{}).length?'provided':'unknown', input, sources,
     configuredTarget:policyInput?null:snapshot({databasePath:process.env.FINANCE_DATABASE_PATH??null,apiBase:process.env.FINANCE_API_BASE??null,verification:'configured_only_not_runtime_proof'}),
-    recorderCodeDigest:await recorderVersion(), parentCallId:context.getStore()?.callId ?? null,
+    recorderCodeDigest:await recorderVersion(), parentCallId:currentFinanceCall()?.callId ?? null,
     evidenceMeaning:'本机文件与调用记录可核验；不证明原件真实、业务判断正确或已获人审。'};
   const beginRef = await save(join(directory,'begin.json'), begin);
   const reference = Object.freeze({callId, auditDir:root, recordPath:directory, metadata:{}});
   let value, error, completed = false;
-  try { value = await context.run(reference, async()=>{
+  try { value = await runInFinanceCall(reference, annotateCallRecord, async()=>{
     if(typeof options.validate==='function')await options.validate();
     const businessEvidence=options.args?.businessEvidence??(options.tool==='finance_tax_summary_calculate'?summaryBusinessEvidence(options.args):undefined);
     // 凭证由领域写入边界核对，post 的映射针对已存草稿字段；不能在运输层猜字段。

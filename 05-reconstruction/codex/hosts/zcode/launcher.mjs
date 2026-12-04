@@ -2,7 +2,7 @@ import {existsSync,statSync} from 'node:fs';
 import {isAbsolute} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {spawn} from 'node:child_process';
-import {prepareBoundBusinessSession,loadBoundBusinessSession} from '../shared/business-session.mjs';
+import {prepareBoundBusinessSession,loadBoundBusinessSession} from '../shared/business-session-binding.mjs';
 export async function runZcode(workspaceUrl,args,bound){
  const workspace=fileURLToPath(workspaceUrl),options={};
  for(let i=0;i<args.length;i++){

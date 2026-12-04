@@ -680,7 +680,16 @@ function unboundWriteEnvelope(toolName, operation, summary, refUnavailable) {
 }
 
 // ---------------------------------------------------------------- 静态目录 / 计划摘要
-function buildStaticCatalog(toolName) {
+export function projectStaticQueryCatalog(args) {
+  const toolName = "finance_query_catalog";
+  const context = { tool: toolName, operation: toolName, category: "static" };
+  if (!isPlainArgs(args)) return failure("model_arguments_invalid", context);
+  try {
+    // 目录只返回常量，但仍沿用模型调用的参数快照、类型和预算检查。
+    snapshotArguments(args);
+  } catch (error) {
+    return failureFromError(error, context);
+  }
   const projection = sanitizeProjection({
     availableCount: FINANCE_QUERY_AVAILABLE.length,
     unimplementedCount: FINANCE_QUERY_UNIMPLEMENTED.length,
@@ -1121,6 +1130,7 @@ export function createFinanceModelAdapter(options = {}) {
       }
       return failure("model_tool_unknown");
     }
+    if (name === "finance_query_catalog") return projectStaticQueryCatalog(args);
     const spec = PLAIN_MODEL_TOOLS[name];
     if (!isPlainArgs(args)) {
       return failure("model_arguments_invalid", { tool: name, operation: spec.operation, category: spec.category });
@@ -1135,7 +1145,7 @@ export function createFinanceModelAdapter(options = {}) {
     try {
       if (name.startsWith("bank_")) bankCallArgs(snapshot);
       if (spec.category === "static") {
-        return name === "finance_query_catalog" ? buildStaticCatalog(name) : buildPlanSummary(name, snapshot);
+        return buildPlanSummary(name, snapshot);
       }
       if (spec.category === "context") return await runContextTool(name, spec, snapshot);
       if (spec.category === "node_query") return await runFinanceQuery(snapshot);

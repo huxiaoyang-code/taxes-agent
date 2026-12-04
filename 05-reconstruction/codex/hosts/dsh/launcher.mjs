@@ -3,7 +3,7 @@ import {isAbsolute,join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {spawn} from 'node:child_process';
 import {PERIOD_TASK_ROUTING} from '../shared/task-routing.mjs';
-import {BUSINESS_MEMORY_ROUTING,sessionPath,prepareBoundBusinessSession} from '../shared/business-session.mjs';
+import {BUSINESS_MEMORY_ROUTING,sessionPath,prepareBoundBusinessSession} from '../shared/business-session-binding.mjs';
 
 const HELP='node start-dsh.mjs --dsh-cli <已安装dsh包的JS bin绝对路径> (--task <明确任务> | --task-file <UTF-8任务绝对路径>) [--model-patch <已有模型覆盖层绝对路径>]\n不安装宿主，不读取凭据；仅显式开始任务时调用所选CLI。';
 export function parseArgs(args){

@@ -14,38 +14,80 @@
 import { createInterface } from "node:readline";
 import { readFileSync, existsSync, openSync, closeSync, fstatSync, lstatSync, readSync, realpathSync, constants } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { dirname, join, resolve, isAbsolute, posix } from "node:path";
-import { callBackend, backendInfo, BackendError, ModelTransportError } from "./backend.mjs";
+import { basename, dirname, join, resolve, isAbsolute, posix } from "node:path";
+import { callBackend, callBuiltinQueryCatalog, backendInfo, BackendError, ModelTransportError } from "./backend.mjs";
 import { CANONICAL_QUERY_NODES, isModelEnvelope, validateModelEnvelope } from "./finance-model-transport.mjs";
 import { TOOL_BY_NAME, validateArgs, ToolCallError, MODEL_PLAIN_TOOL_NAMES, MODEL_WRITE_TOOL_NAMES } from "./tools.mjs";
-import {validateSchemaValue} from '../../../../06-workbench/server/schema-validation.mjs';
+import { loadFinanceMcpService } from '../../../../06-workbench/server/finance-mcp-facade.mjs';
 import {listDirectTools,directTools} from './direct-tool-catalog.mjs';
 import {FINANCE_MCP_DISCOVERY} from '../../hosts/shared/task-routing.mjs';
 import {DIRECT_TOOL_NAMES} from './direct-tools.mjs';
-import {callDirectFinanceTool} from '../../../../06-workbench/server/direct-finance.mjs';
-import {getFinanceSummarySafeDiagnostics} from '../../../../06-workbench/server/finance-summary.mjs';
-import {PREBOOK_INPUT_SCHEMA,PREBOOK_REPLIES_SCHEMA} from '../../../../06-workbench/server/finance-prebook-contracts.mjs';
-import {BASELINE_OBSERVATIONS_SCHEMA} from '../../../../06-workbench/server/business-baseline-contracts.mjs';
-import {validateDirectInput} from '../../../../06-workbench/server/direct-finance-contracts.mjs';
-import {withFinanceCall,currentFinanceCall,annotateFinanceCall,hasDomainManagedSources} from '../../../../06-workbench/server/finance-call-chain.mjs';
-import {resolveDirectFinanceTarget,nativeVoucherObservation} from '../../../../06-workbench/server/direct-finance-target.mjs';
-import {PLUGIN_SKILL_FILES, MOVED_SKILL_REFERENCES} from '../../../../06-workbench/server/finance-skill-assets.mjs';
 import {skillMetadata} from './skill-metadata.mjs';
 import {directRecovery,directErrorCode,directSchemaDiagnostics,directInterpretationDiagnostics,voucherCorrectionDiagnostics,DIRECT_MATERIAL_DIAGNOSTIC_TOOLS} from './direct-recovery.mjs';
-import {assertBusinessSessionToolTarget,resolveBusinessSessionBinding,prepareBusinessMemory} from '../../../../06-workbench/server/business-memory.mjs';
-import {needsBoundQuery} from '../../../../06-workbench/server/query-view-contract.mjs';
-import {retainDirectMethodProjection} from '../../../../06-workbench/server/finance-direct-method-result.mjs';
+
+const {
+  validateSchemaValue, callDirectFinanceTool, getFinanceSummarySafeDiagnostics,
+  PREBOOK_INPUT_SCHEMA, PREBOOK_REPLIES_SCHEMA, BASELINE_OBSERVATIONS_SCHEMA,
+  validateDirectInput,
+  withFinanceCall, currentFinanceCall, annotateFinanceCall, hasDomainManagedSources,
+  resolveDirectFinanceTarget, nativeVoucherObservation,
+  PLUGIN_SKILL_FILES, MOVED_SKILL_REFERENCES,
+  assertBusinessSessionToolTarget, resolveBusinessSessionBinding, prepareBusinessMemory,
+  needsBoundQuery, retainDirectMethodProjection,
+} = await loadFinanceMcpService();
 
 // 已生成的工作区仍可显式断言 direct。旧配置留在独立仓库。
 if ((process.env.FINANCE_MCP_PROFILE ?? 'direct') !== 'direct') {
   throw new Error('finance_mcp_profile_invalid: use the direct host configuration');
 }
+// Windows 可按目录启用大小写敏感。名称仅大小写不同时，核实文件或最近已存在的父目录。
+function sameHostPath(configured, actual) {
+  if (typeof configured !== 'string' || typeof actual !== 'string' || !isAbsolute(configured) || !isAbsolute(actual)) return false;
+  let left = resolve(configured), right = resolve(actual);
+  if (left === right) return true;
+  if (process.platform !== 'win32' || left.toLowerCase() !== right.toLowerCase()) return false;
+  try {
+    for (;;) {
+      const a = lstatSync(left, { bigint: true, throwIfNoEntry: false });
+      const b = lstatSync(right, { bigint: true, throwIfNoEntry: false });
+      if (a || b) {
+        return Boolean(a && b && a.dev === b.dev && a.ino === b.ino
+          && realpathSync.native(left) === realpathSync.native(right));
+      }
+      // 初启时账库或会话可能尚未创建。未创建的部分须逐段同名。
+      if (basename(left) !== basename(right) || dirname(left) === left) return false;
+      left = dirname(left);
+      right = dirname(right);
+    }
+  } catch {
+    return false;
+  }
+}
+
+// 启动配置与工作区同时选中内置执行才启用。旧工作区、自定义端点和鉴权沿用原调用。
+async function workspaceUsesBuiltinBackend(env) {
+  if (env.FINANCE_MODEL_BACKEND !== 'builtin' || !env.FINANCE_API_BASE || env.FINANCE_API_TOKEN) return false;
+  if (!isAbsolute(env.FINANCE_BUSINESS_SESSION ?? '') || !isAbsolute(env.FINANCE_DATABASE_PATH ?? '')) return false;
+  const workspace = dirname(dirname(env.FINANCE_BUSINESS_SESSION));
+  if (!existsSync(join(workspace, '.finance', 'host.json'))) return false;
+  const {loadBusinessHost} = await import('../../hosts/shared/business-session-binding.mjs');
+  const config = loadBusinessHost(workspace, {builtinOnly:true});
+  if (!config) return false;
+  const {mcpEnv} = config;
+  return !mcpEnv.FINANCE_API_TOKEN
+    && mcpEnv.FINANCE_API_BASE === env.FINANCE_API_BASE
+    && sameHostPath(config.workspace, workspace)
+    && sameHostPath(mcpEnv.FINANCE_BUSINESS_SESSION, env.FINANCE_BUSINESS_SESSION)
+    && sameHostPath(config.databasePath, mcpEnv.FINANCE_DATABASE_PATH)
+    && sameHostPath(mcpEnv.FINANCE_DATABASE_PATH, env.FINANCE_DATABASE_PATH);
+}
+const builtinModelBackend = await workspaceUsesBuiltinBackend(process.env);
 // 四宿主在生成配置时尚未选择账套。MCP 启动后以已核实的会话统一定位本次调用和会计交接。
 if(process.env.FINANCE_AUDIT_MODE==='bound_account'&&process.env.FINANCE_BUSINESS_SESSION&&existsSync(process.env.FINANCE_BUSINESS_SESSION)){
   const {loadBoundBusinessSession}=await import('../../hosts/shared/business-session.mjs');
   const workspace=dirname(dirname(process.env.FINANCE_BUSINESS_SESSION));
-  const bound=loadBoundBusinessSession(workspace);
-  if(resolve(bound.path)!==resolve(process.env.FINANCE_BUSINESS_SESSION)||resolve(bound.session.databasePath)!==resolve(process.env.FINANCE_DATABASE_PATH))throw Error('host_business_binding_mismatch');
+  const bound=loadBoundBusinessSession(workspace,{previousInstallation:process.env.FINANCE_MODEL_BACKEND==='builtin' && !builtinModelBackend});
+  if(!sameHostPath(bound.path,process.env.FINANCE_BUSINESS_SESSION)||!sameHostPath(bound.session.databasePath,process.env.FINANCE_DATABASE_PATH))throw Error('host_business_binding_mismatch');
   process.env.FINANCE_AUDIT_DIR=bound.session.auditDir;
 }
 const reviewOnly=process.env.FINANCE_DIRECT_ROLE==='delivery_reviewer';
@@ -254,7 +296,9 @@ async function callTool(name, args = {}, executionOptions={}) {
     payload.accountSetId = binding.scope.accountSetId;
     executionOptions = { ...executionOptions, expectedScope: binding.scope };
   }
-  const result = await callBackend(name, payload, CATALOG, executionOptions);
+  const result = builtinModelBackend && name === 'finance_query_catalog'
+    ? await callBuiltinQueryCatalog(payload, executionOptions)
+    : await callBackend(name, payload, CATALOG, executionOptions);
   // 后端明确回报未实现时，同样升级为工具错误，避免“成功返回 not_implemented”。
   if (result && typeof result === "object" && result.not_implemented === true) {
     throw new ToolCallError("not_implemented", "not_implemented", { tool: spec.name });
@@ -293,7 +337,9 @@ async function executeRecordedTool(name,args={},onReference,executionOptions={})
   if(MODEL_WRITE_TOOL_NAMES.includes(name)&&value?.ok===true&&value.applied===true){
    // 已获准的原生写入自动刷新对应企业目录；同步失败不改写已发生的原生结果。
    try{
-    const {refreshBusinessMemoryAfterNativeWrite}=await import('../../../../06-workbench/server/business-memory.mjs'),refresh=await refreshBusinessMemoryAfterNativeWrite(args);if(refresh)annotateFinanceCall({businessMemoryRefresh:refresh});
+    const {refreshBusinessMemoryAfterNativeWrite}=await loadFinanceMcpService();
+    const refresh=await refreshBusinessMemoryAfterNativeWrite(args);
+    if(refresh)annotateFinanceCall({businessMemoryRefresh:refresh});
    }catch{annotateFinanceCall({businessMemoryRefresh:{status:'refresh_required'}});}
   }
   return value;

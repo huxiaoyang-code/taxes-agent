@@ -1,6 +1,6 @@
 // 恢复导航只取固定工具与文档，不读取原件、异常正文或自由 recordType。
-import {BASELINE_FACT_VALUES,BASELINE_FIELDS} from '../../../../06-workbench/server/business-baseline-contracts.mjs';
-import {isIdentitySourceCountError} from '../../../../06-workbench/server/business-evidence.mjs';
+import { loadFinanceMcpRecovery } from '../../../../06-workbench/server/finance-mcp-facade.mjs';
+const { BASELINE_FACT_VALUES, BASELINE_FIELDS, isIdentitySourceCountError } = await loadFinanceMcpRecovery();
 export const DIRECT_MATERIAL_DIAGNOSTIC_TOOLS=new Set(['finance_baseline_materials','finance_prebook_review','finance_calculation_run','finance_vat_plan','finance_rules']);
 const baselineContract=()=>[{code:'inspect_baseline_observation_contract',tool:'finance_record_contract',arguments:{recordType:'baseline'}}];
 const schemaHints={required:['required field','补齐该字段；业务事实须来自实际材料。'],additionalProperties:['only declared properties','删除未声明字段，按当前工具 schema 重试。'],type:['declared type','按 schema 使用声明类型，不自动转换原值。'],enum:['declared enum','选用当前 schema 声明的枚举。'],const:['declared constant','使用 schema 声明的固定标识。']};

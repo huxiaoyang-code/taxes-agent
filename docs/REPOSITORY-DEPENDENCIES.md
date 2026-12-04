@@ -35,6 +35,8 @@ flowchart TD
 
 ## 核心源码依赖
 
+下图记录 Step 2A 收口前的依赖。当前 MCP 只从工作台内部门面导入，门面按调用场景加载具名绑定。[现行调用图](architecture-map.md#模块依赖关系) · [门面与门禁](CODE-INDEX.md)
+
 实线为静态导入，虚线为已定位的字面量 `import()`。下图聚焦宿主、工具合约、技能清单、自动留痕和账套记忆。跨进程调用和实际读写见上图。
 
 ```mermaid
@@ -48,29 +50,31 @@ flowchart LR
   DIRECT --> METHODS
   STDIO -. 读取会话绑定 .-> SCOPE["business-session"]
   METHODS -. 按需读取 .-> METHOD_DB["business-memory-storage"]
-  CLAUDE["Claude launcher"] --> SCOPE
-  SCOPE -. 启动与接续 .-> CLAUDE
+  SCOPE --> BINDING["business-session-binding"]
+  SCOPE -. 启动与接续 .-> CLAUDE["Claude launcher"]
+  CLAUDE --> BINDING
   DIRECT -. 期间复核 .-> REVIEW["finance-period-review"]
-  REVIEW -->|"taxSummary / workpaperLedgerAmounts"| DIRECT
+  DIRECT -. 增值税交接 .-> VAT["vat-period-handoff"]
+  VAT -->|"loadRecord / safeFile"| REVIEW
+  REVIEW --> AMOUNTS["workpaper-amounts"]
+  DIRECT --> AMOUNTS
+  ANNUAL["agency-tax-rules"] -. 年度逐月重放 .-> REPLAY["agency-business-rules"]
+  REPLAY --> TAX["agency-tax-calculations"]
+  ANNUAL -->|保留原有导出| TAX
+  AGENT["agent-tools"] -. 模型投影 .-> MODEL["finance-model-entry"]
+  MODEL --> RAW["agent-tools-raw"]
+  AGENT --> RAW
   LOG --> EVIDENCE["business-evidence"]
   EVIDENCE --> DETAILS["direct-finance-details"]
-  DETAILS --> LOG
+  DETAILS --> CTX["finance-call-context"]
+  LOG --> CTX
 ```
 
 [工具目录](../05-reconstruction/codex/mcp/finance-mcp/direct-tool-catalog.mjs) · [Skill 清单](../06-workbench/server/finance-skill-assets.mjs) · [会话绑定](../05-reconstruction/codex/hosts/shared/business-session.mjs) · [原生记忆](../06-workbench/server/business-memory.mjs)
 
 ## 源码循环
 
-静态导入有 **2 组**，纳入字面量动态导入后共 **6 组**。表中是强连通分量的代表边及成员范围。
-
-| 类型 | 闭环与代表符号 |
-| --- | --- |
-| 静态 · 3 文件 | `finance-call-chain` → `business-evidence` → `direct-finance-details` → `finance-call-chain`，分别涉及 `captureBusinessEvidence`、`captureWorkpaperAmount`、`annotateFinanceCall`。 |
-| 静态 7 文件 · 扩展后 10 文件 | `local-audit-storage` 与 `local-backup` 双向导入。另一支经 `local-write-lock`、`local-batch-storage` 回到审计。静态成员还含 `auxiliary-storage`、`bank-storage`、`business-memory-storage`。动态边并入 `db`、`import-storage`、`local-restore-batch`。 |
-| 延迟 · 6 文件 | `business-session` 动态加载四宿主启动器及 Claude hook，启动器或 hook 再引用 `prepareBoundBusinessSession` 或 `loadBoundBusinessSession`。 |
-| 延迟 · 2 文件 | `agency-business-rules` 引用 `agency-tax-rules`，`calculateAgencyAnnualAdjustments` 再动态读取 `replayAgencyFinancials`。 |
-| 延迟 · 3 文件 | `direct-finance` 动态进入 `finance-period-review`，后者回用金额投影。`vat-period-handoff` 经 `loadRecord` / `safeFile` 连入同组。 |
-| 延迟 · 2 文件 | `agent-tools` 在请求时取 `finance-model-entry.callModelTool`，模型入口将 `callAgentTool` 作为默认原生调用。 |
+Step 0 有 2 组静态循环，纳入动态导入共 6 组。依次拆开调用取证、四宿主启动、期间复核、模型与原生工具、年度税务、存储与恢复后，总数分别为 5、4、3、2、1、0 组。全库门禁分别检查静态导入、字面量动态导入和枚举宿主后的完整图。
 
 ## 热点与维护范围
 
@@ -78,13 +82,27 @@ flowchart LR
 
 | 文件 | 入度 | 出度 | 主要职责 |
 | --- | ---: | ---: | --- |
-| [offline-material-adapters](../06-workbench/server/offline-material-adapters.mjs) | 35 | 4 | `fields`、`validateScope`、`normalizeMaterial` 跨领域复用。 |
+| [offline-material-adapters](../06-workbench/server/offline-material-adapters.mjs) | 36 | 4 | `fields`、`validateScope`、`normalizeMaterial` 跨领域复用。 |
 | [money](../06-workbench/server/money.mjs) | 27 | 0 | `parseMoney` 等金额基础合同。 |
-| [direct-finance](../06-workbench/server/direct-finance.mjs) | 3 | 24 | `callDirectFinanceTool` 汇集不同业务入口。 |
-| [local-audit-storage](../06-workbench/server/local-audit-storage.mjs) | 18 | 8 | `executePreparedOperation`、`withAuditSavepoint` 连接事务与恢复。 |
-| [business-session](../05-reconstruction/codex/hosts/shared/business-session.mjs) | 15 | 7 | `prepareBoundBusinessSession` 核实会话身份与记忆路径。 |
+| [direct-finance](../06-workbench/server/direct-finance.mjs) | 2 | 25 | `callDirectFinanceTool` 汇集不同业务入口。 |
+| [local-audit-storage](../06-workbench/server/local-audit-storage.mjs) | 16 | 12 | `executePreparedOperation`、`withAuditSavepoint` 负责审计事务和回滚。 |
+| [business-session](../05-reconstruction/codex/hosts/shared/business-session.mjs) | 10 | 6 | 为已生成工作区提供稳定入口，按需加载各宿主启动器和 Claude hook。 |
+| [business-session-binding](../05-reconstruction/codex/hosts/shared/business-session-binding.mjs) | 6 | 2 | 从实际账库核实会话身份、审计目录与记忆路径。 |
 | [MCP server](../05-reconstruction/codex/mcp/finance-mcp/server.mjs) | 0 | 21 | `callTool`、`executeRecordedTool` 组合目录、验证、分派与记录。 |
 | [business-memory](../06-workbench/server/business-memory.mjs) | 5 | 11 | 依据账套与版本准备、读取、审阅和执行方法。 |
 | [finance-skill-assets](../06-workbench/server/finance-skill-assets.mjs) | 4 | 0 | 中文 Skill 与受控旧资源名的随包声明。 |
 
-用 Serena 2.1.0 和 TypeScript 5.9.3 索引 JS/TS 文件，采用 TypeScript AST 提取静态导入、再导出和字面量动态导入。文件对去重后用 Tarjan 算法求强连通分量。排除 `test/`、`tests/`、`evals/`、`fixtures/`、`upstream/` 和 `*-test.mjs` 后，运行源码有 **261 个文件、734 条静态边、827 条扩展边**。注册配置、文件访问和非字面量动态加载按实际入口核对。
+全仓体检位于工作台的独立开发包，Windows 冷拷贝沿用原有的工作台命令集。体检使用 TypeScript 5.9.3 的语法树解析运行源码，按文件对去重，再用 Tarjan 算法求强连通分量。默认命令只有在总环数为零时才返回成功。逐环命令另核对消失的成员组及所有剩余组的完整成员。
+
+```sh
+cd 06-workbench/tools/dependency-cycles
+npm ci --ignore-scripts
+npm run check:cycles
+npm run check:mcp-boundary
+npm test
+npm run check:cycles -- --before f95646a --after HEAD --removed 06-workbench/server/local-audit-storage.mjs
+```
+
+在 `06-workbench` 目录运行 `npm --prefix tools/dependency-cycles run check:cycles` 也会检查整个仓库。
+
+Step 0 共 262 个运行文件、734 条静态边和 827 条含字面量动态导入的边。第 6 环后共 280 个运行文件、776 条静态边、865 条含字面量动态导入的边。枚举四个宿主适配器后共有 869 条边。报告另列依赖操作者参数或外部 SDK 的运行时加载点。新增未能归类的加载点会使体检失败。

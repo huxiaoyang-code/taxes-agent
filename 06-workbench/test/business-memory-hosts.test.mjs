@@ -51,6 +51,15 @@ for(const host of ['pi','claude-code','dsh','zcode']){
  assert.equal(prepared.memoryPath,join(data,'.finance-memory','workbench.db',session.scope.databaseInstanceId,String(companyA),'MEMORY.md'));assert.equal(prepared.memoryPath,memoryPath);assert.equal(session.memoryPath,memoryPath);
  assert.equal(existsSync(memoryPath),false,'准备目录由宿主首次实际使用时写文件');assert.equal(existsSync(context.auditDir),false,'目录准备不走旧基线工具');assert.equal(sha(dbPath),before,'准备记忆目录不改账库');
  const check=ok(run(context.outputDir,['--check']));assert.equal(check.readOnly,true);assert.equal(check.memoryPath,memoryPath);assert.equal(Object.hasOwn(check,'context'),false);assert.equal(sha(dbPath),before,'只读检查不刷新索引');
+ // 已绑定但记忆目录暂缺时，两个只读入口都应返回原路径，也都不能重新创建目录。
+ const memoryDir=dirname(memoryPath),held=join(root,'held-memory-'+host);
+ renameSync(memoryDir,held);
+ try{
+  for(const script of ['start-business-session.mjs','business-memory-context.mjs']){
+   const checked=ok(run(context.outputDir,['--check'],script));
+   assert.equal(checked.readOnly,true);assert.equal(checked.memoryPath,memoryPath);assert.equal(existsSync(memoryDir),false);
+  }
+ }finally{renameSync(held,memoryDir);}
  const restart=ok(run(context.outputDir,['--prepare-only']));assert.deepEqual(restart.scope,prepared.scope,'新Node进程仍用同一实际账套');assert.equal(restart.memoryPath,memoryPath);
  const wrong=run(context.outputDir,['--account-set-id',String(companyB),'--period','2026-02','--prepare-only']);assert.notEqual(wrong.status,0);assert.match(wrong.stderr,/host_business_binding_immutable/);
  const next=run(context.outputDir,['--account-set-id',String(companyA),'--period','2026-03','--prepare-only']);assert.notEqual(next.status,0);assert.match(next.stderr,/host_business_binding_immutable/);

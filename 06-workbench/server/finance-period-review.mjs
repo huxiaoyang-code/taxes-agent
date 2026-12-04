@@ -12,7 +12,7 @@ import {digest as vatDigest} from './finance-prebook-evidence.mjs';
 import {handoffFiles,vatCodeVersion,bookSnapshot} from './vat-handoff-versions.mjs';
 import {captureAgencyCode} from './agency-business-evidence.mjs';
 import {workpaperBookState} from './direct-finance-details.mjs';
-import {workpaperLedgerAmounts,taxSummary} from './direct-finance.mjs';
+import {workpaperLedgerAmounts,taxSummary} from './workpaper-amounts.mjs';
 import {AGENCY_RULE_VERSION} from './agency-business.mjs';
 import {FINANCE_SUMMARY_RULE_VERSION} from './finance-summary-engine.mjs';
 
@@ -26,10 +26,10 @@ const object=value=>value!==null&&typeof value==='object'&&!Array.isArray(value)
 const count=value=>Number.isSafeInteger(value)&&value>=0?value:0;
 const states=new Set(['partial','partial_known_invoices','calculated_draft','conditional_calculated','needs_inputs','unsupported','ready_for_bookkeeping_review','executed','failed']);
 const tools={finance_vat_plan:'vat_planning',finance_workpaper:'native_workpaper',finance_annual_workpaper:'annual_workpaper',finance_tax_calculate:'native_workpaper',finance_tax_summary_calculate:'tax_summary',finance_prebook_review:'prebook',finance_calculation_run:'calculation'};
-const summaryFiles=['finance-summary.mjs','finance-summary-contracts.mjs','finance-summary-engine.mjs','agency-tax-rules.mjs','agency-rule-catalog.mjs','money.mjs','direct-finance-target.mjs','finance-call-chain.mjs'];
+const summaryFiles=['finance-summary.mjs','finance-summary-contracts.mjs','finance-summary-engine.mjs','agency-tax-rules.mjs','agency-tax-calculations.mjs','agency-rule-catalog.mjs','money.mjs','direct-finance-target.mjs','finance-call-chain.mjs'];
 // 代码只允许来自固定生产模块中的常量。保存记录中的任意新字符串不能成为模型输出。
 const issueCodes=new Set();
-for(const name of ['agency-business-rules.mjs','agency-tax-rules.mjs','agency-extended-tax-rules.mjs','agency-regional-rules.mjs','agency-business.mjs','finance-prebook.mjs','finance-summary-engine.mjs']){
+for(const name of ['agency-business-rules.mjs','agency-tax-rules.mjs','agency-tax-calculations.mjs','agency-extended-tax-rules.mjs','agency-regional-rules.mjs','agency-business.mjs','finance-prebook.mjs','finance-summary-engine.mjs']){
  const code=readFileSync(join(serverRoot,name),'utf8');
  for(const m of code.matchAll(/['"]([a-z][a-z0-9_]{2,100})['"]/g))issueCodes.add(m[1]);
 }

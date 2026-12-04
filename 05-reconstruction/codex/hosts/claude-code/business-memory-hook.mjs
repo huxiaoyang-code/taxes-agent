@@ -2,7 +2,7 @@
 import {existsSync,lstatSync,mkdirSync,writeFileSync} from 'node:fs';
 import {resolve,join} from 'node:path';
 import {createHash} from 'node:crypto';
-import {loadBoundBusinessSession,loadBusinessHost,readHostJson,sessionPath,assertSameScope} from '../shared/business-session.mjs';
+import {loadBoundBusinessSession,loadBusinessHost,readHostJson,sessionPath,assertSameScope} from '../shared/business-session-binding.mjs';
 const fail=code=>{throw Object.assign(new Error(code),{code});};
 export function claudeBusinessHooks(nodePath,workspace){
  const command=mode=>({type:'command',command:nodePath,args:[join(workspace,'business-memory-context.mjs'),mode],timeout:20});

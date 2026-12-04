@@ -26,7 +26,8 @@ flowchart TD
   HOST -->|读写绑定路径| MEM["账套 MEMORY.md"]
   HOST --> MCP["direct MCP stdio"]
   MCP -->|skills_read / resources/read| SKILL
-  MCP -->|callDirectFinanceTool| BUSINESS["原生底稿、计算、复核和方法"]
+  MCP --> FACADE["工作台内部门面 · finance-mcp-facade"]
+  FACADE -->|callDirectFinanceTool| BUSINESS["原生底稿、计算、复核和方法"]
   MCP -->|callBackend| HTTP["本机 HTTP · /agent/model-tools"]
   HTTP --> BOOKS["原生会计、银行、资产及报表"]
   BUSINESS -->|账套方法与已授权取数| SQLITE[("本机 SQLite")]

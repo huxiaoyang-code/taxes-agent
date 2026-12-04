@@ -1,10 +1,24 @@
 # 代码索引
 
+原件字段的[本机读取命令](../06-workbench/server/source-read.mjs)和[坐标计划校验](../06-workbench/server/source-read-plan.mjs)供银行、发票和增值税申报表共用。格式与实际业务入口见[原件读取调用链](AGENT-ARCHITECTURE.md#从原件定位业务字段)。
+
+金额尺度在本机按原件声明复核。共用测试同时覆盖万元、分、外币、商品单位和元的小数精度。各领域再核对对应的主体、期间和金额列。[金额单位对照测试](../06-workbench/test/source-money-unit.test.mjs)
+
+| 读取对象 | 本机取值与业务验证 | 可复验的测试 |
+| --- | --- | --- |
+| 银行结单 | [结单读取](../06-workbench/server/bank-statement-source.mjs)、[账号归属](../06-workbench/server/bank-statement-account.mjs)、[离线账前资料](../06-workbench/server/bank-material-read-plan.mjs) | [字段与错位](../06-workbench/test/bank-statement-read-plan.test.mjs)、[终端导入和账库读回](../06-workbench/test/bank-statement-cli.test.mjs) |
+| 发票票头与明细 | [发票字段](../06-workbench/server/invoice-read-plan.mjs)、[离线资料](../06-workbench/server/offline-material-adapters.mjs)、[交付复核](../06-workbench/server/delivery-stock-invoices.mjs) | [原件、金额与归属](../06-workbench/test/invoice-read-plan.test.mjs)、[逐行复核](../06-workbench/test/delivery-invoice-read-plan.test.mjs) |
+| 一般纳税人增值税申报表 | [原表坐标、合并范围、表名与纳税人和所属期核对](../06-workbench/server/return-read-plan.mjs)、[每笔金额的单位依据与整数分换算](../06-workbench/server/return-money-units.mjs)、[逐栏账面差额与缺证待核](../06-workbench/server/delivery-vat-review.mjs) | [平行表头、声明归属与单位冲突](../06-workbench/test/return-read-plan.test.mjs)、[制单、复核与归档](../06-workbench/test/period-delivery.test.mjs) |
+
+在生成工作区时选择内置后端后，宿主查询目录经内部门面调用[本机目录执行](../06-workbench/server/finance-builtin-query-catalog.mjs)。[四宿主启动说明](../05-reconstruction/codex/hosts/START-HERE.md) · [目录路由回归](../06-workbench/test/finance-mcp-builtin-catalog.test.mjs)
+
+MCP 运行源码进入工作台的唯一导入目标是[内部门面](../06-workbench/server/finance-mcp-facade.mjs)。它提供[信封校验](../06-workbench/server/finance-model-envelope.mjs)，按需加载[目录合同](../06-workbench/server/finance-mcp-catalog.mjs)及[服务分派所用的绑定](../06-workbench/server/finance-mcp-service.mjs)。在 `06-workbench/tools/dependency-cycles` 安装开发依赖后，运行 `npm run check:mcp-boundary`，同时检查零环、MCP 深层导入和工作台服务对 MCP 的反向导入。[门禁实现](../06-workbench/tools/dependency-cycles/check.mjs)
+
 普通凭证自主更正使用[工具合同](../06-workbench/server/voucher-correction-contract.mjs)、[原件复核](../06-workbench/server/voucher-correction-proof.mjs)和[实际入口验收](../06-workbench/test/voucher-correction-mcp.test.mjs)。现场配置及业务操作见[自主更正说明](../plugins/finance/skills/reconciliation/references/voucher-correction.md)。
 
 月度抵扣的会计交接由 [vat-period-handoff.mjs](../06-workbench/server/vat-period-handoff.mjs) 生成，本机报告由 [vat-handoff-html.mjs](../06-workbench/server/vat-handoff-html.mjs) 排版，后续会话通过 [期间复核](../06-workbench/server/finance-period-review.mjs) 取回。
 
-换月时由[宿主会话绑定](../05-reconstruction/codex/hosts/shared/business-session.mjs)核定本账套的调用目录，实际记录和资料整理使用绑定回执的 `auditDir`。[跨工作区交接回归](../06-workbench/test/vat-handoff-mcp.test.mjs)覆盖次月分页查回以及沿用旧目录。
+换月时由[宿主会话绑定](../05-reconstruction/codex/hosts/shared/business-session-binding.mjs)核定本账套的调用目录，实际记录和资料整理使用绑定回执的 `auditDir`。[跨工作区交接回归](../06-workbench/test/vat-handoff-mcp.test.mjs)覆盖次月分页查回以及沿用旧目录。
 
 从任务定位入口与测试；行为、规则和支持范围直接查看对应源码及工具契约。当前需求在 [Issues](https://github.com/huxiaoyang-code/taxes-agent/issues)，未完工作参见 [#76](https://github.com/huxiaoyang-code/taxes-agent/issues/76) 及相关 Issue / PR。
 
@@ -46,7 +60,7 @@
 - 企业方法记忆：`06-workbench/server/business-memory-storage.mjs`（不可变版本/案例、组件迁移、只读/备份恢复、整账级联）、`business-memory-bootstrap.mjs`（初始化及live只读来源观察）、`business-memory-contracts.mjs`（objectScope/JSON匹配及参数合同）、`business-memory.mjs`（摘要/方法/案例/候选/按版本执行、对象匹配及有效区间）、`06-workbench/scripts/review-business-method.mjs`（本机TTY选择，展示受影响版本，不接受模型自批）。direct MCP工具名与实际合同见 `direct-tools.mjs`，企业scope由 `direct-finance-target.mjs` 从实际DB推导。
 - 企业历史自动接续：`05-reconstruction/codex/mcp/finance-mcp/server.mjs` 的 `executeRecordedTool` 核已绑定普通计算scope、原生写成功同步，以及完整计算/方法执行记录落盘后的后台同步；`06-workbench/server/finance-direct-method-result.mjs` 保留原生VAT/季度等安全业务结果/产物。读取的cache差异不当作业务失效，跨获准来源/记录根保留不可访问旧依据，known changed/missing仍阻断。
 - 方法适用/取数边界：`business-memory.mjs` 的 `matchingState` 不忽略额外自由scope/conditions，`parametersFor` 固定constant保存值，`bindNativeObjectSources` 仅为原生summary originals分支绑定已匹配路径/SHA/原件ID；其他native business_object明确not_supported。`finance-calculation.mjs` 按后端expectedSourceVersions核实际snapshot，版本不符不向子脚本放行；方法记录保留matchedSources，计算记录保留methodSourceVersionChecks，后置变化/未知副作用核原执行。资产/结转方法的结构化account_set与解释notes见bootstrap。
-- 账套绑定：[business-session.mjs](../05-reconstruction/codex/hosts/shared/business-session.mjs) 校验实际账库、账套、本期，绑定中的 `memoryPath` 由账库文件、实例和账套确定。Claude [启动器](../05-reconstruction/codex/hosts/claude-code/launcher.mjs) 传原生 `autoMemoryDirectory`，[hook](../05-reconstruction/codex/hosts/claude-code/business-memory-hook.mjs) 仅管理会话身份绑定。Pi、dsh、ZCode 使用各自的文件工具。
+- [宿主会话入口](../05-reconstruction/codex/hosts/shared/business-session.mjs)选择启动器。[账套绑定](../05-reconstruction/codex/hosts/shared/business-session-binding.mjs)校验实际账库、账套、本期，绑定中的 `memoryPath` 由账库文件、实例和账套确定。Claude [启动器](../05-reconstruction/codex/hosts/claude-code/launcher.mjs) 传原生 `autoMemoryDirectory`，[hook](../05-reconstruction/codex/hosts/claude-code/business-memory-hook.mjs) 仅管理会话身份绑定。Pi、dsh、ZCode 使用各自的文件工具。
 - 按需方法与案例：[业务参考](../plugins/finance/skills/shared/references/business-memory.md)；[business-memory-acceptance.mjs](../06-workbench/scripts/business-memory-acceptance.mjs) 验证已选方法接续。
 - 相关验证：[账库方法存储](../06-workbench/test/business-memory-storage.test.mjs)、[账库方法端到端](../06-workbench/test/business-memory-e2e.test.mjs)、[Claude argv](../06-workbench/test/host-claude-argv.test.mjs)。宿主参数配置与模型实际原生读写分别验证。
 - 接续投影：`06-workbench/server/finance-period-review-contracts.mjs`、`finance-period-review.mjs` 与 direct MCP 注册；同范围固定只读投影、分页覆盖、未知及未决保留，未绑定记录分支不确认企业或整期状态。发现元数据：`05-reconstruction/codex/mcp/finance-mcp/skill-metadata.mjs` 解析实际 frontmatter，`skills_list.entries` 保留有效性状态。
@@ -55,7 +69,7 @@
 - 独立有来源税务汇总条件试算：`06-workbench/server/finance-summary-contracts.mjs`、`finance-summary-engine.mjs`、`finance-summary.mjs`；由同一MCP入口自动记录，summary产物与完整账务workpaper分开。
 - 独立账前核对：`plugins/finance/skills/prebook-review/SKILL.md`；后端 `06-workbench/server/finance-prebook-contracts.mjs`、`finance-prebook-evidence.mjs`、`finance-prebook.mjs`。`finance_prebook_review`核对上期及本期基础资料、一般／小规模VAT条件试算、老板声明与补件重算，不写正式账；`finance_record_contract(recordType=prebook)`披露实际输入及回复合同。
 - 账前合成演示：`plugins/finance/skills/prebook-review/scripts/demo.mjs`，调用真实MCP执行缺票→回复→补件重算和小规模非零税额；插件 `tests/structure.test.mjs`核验同一路径和技能可读。原始资料映射、状态与交接范围见该技能的`references/input-and-tools.md`。
-- 每次工具调用记录与本机核查：`06-workbench/server/finance-call-chain.mjs`；测试 `test/finance-call-chain.test.mjs`。
+- [调用记录器](../06-workbench/server/finance-call-chain.mjs)保存输入、结果及证据。[调用上下文](../06-workbench/server/finance-call-context.mjs)向底稿明细提供当次引用和注记入口。[调用记录回归](../06-workbench/test/finance-call-chain.test.mjs)
 - 直接宿主入口：`hosts/shared/config.mjs`、四宿主 adapter、`pi/finance-direct.ts`；生成器默认 `plugins/finance/skills`，不支持外部插件路径；支持 `--audit-dir`；`quarter-workspace.mjs` 同样默认同仓库插件。
 - 验证：`06-workbench/test/finance-host-config.test.mjs`、`host-dsh.test.mjs`、`host-zcode.test.mjs`；`scripts/direct-pi-probe.mjs`仅无模型程序加载。
 - 人读顺序：账本金额→凭证/计算结果→规则依据→工具调用→输入与原件；日常前三项、异常按需深查，完整记录不裁剪。
@@ -68,7 +82,7 @@
 ## 服务与网页入口
 
 - HTTP 路由：[server.mjs](../06-workbench/server/server.mjs) 的 `api`，包括 `/api/account-sets`、`/api/import/parse`、`/agent/tools/` 与 `/agent/model-tools/`；网页入口 [index.html](../06-workbench/public/index.html)、[app.js](../06-workbench/public/app.js)。
-- Agent 分派：[agent-tools.mjs](../06-workbench/server/agent-tools.mjs) 的 `AGENT_TOOL_NAMES`、`callAgentTool`、`callAgentModelTool`。
+- 工具分派仍从 [agent-tools.mjs](../06-workbench/server/agent-tools.mjs) 导出 `AGENT_TOOL_NAMES`、`callAgentTool` 和 `callAgentModelTool`。原生注册表与执行在 [agent-tools-raw.mjs](../06-workbench/server/agent-tools-raw.mjs)，模型入口复用该模块的 `callAgentTool`。
 - 依赖与 npm 命令：[package.json](../06-workbench/package.json)。CLI 参数见各脚本的帮助 / 参数解析；仅在明确任务与数据范围内执行。
 
 <a id="account-import"></a>
@@ -90,6 +104,12 @@
 <a id="bank-auxiliary"></a>
 
 ## 银行对账与辅助核算
+
+四宿主通过 [MCP 工具登记](../05-reconstruction/codex/mcp/finance-mcp/tools.mjs)暂停了 15 个银行工具。[stdio 回归](../05-reconstruction/codex/mcp/finance-mcp/bank-disabled-test.mjs)核对目录、按名拒绝、零出站及工作台消费原草稿。
+
+- 本机银行原件预检和人工确认导入由 [银行 CLI](../06-workbench/scripts/bank-reconcile.mjs) 的 `import-preview/import --statement` 提供。[原件映射](../06-workbench/server/bank-statement-source.mjs)将 [Excel 单元格](../06-workbench/server/bank-statement-excel.mjs)及 [PDF、照片](../06-workbench/server/bank-statement-visual.mjs)对回原位置。[账库预检和提交](../06-workbench/server/bank-statement-book.mjs)复用原有流水、批次、审计和事务。[多格式 CLI 验收](../06-workbench/test/bank-statement-cli.test.mjs)核对真实文件、取消、确认和重复导入。
+- 本方账号、人民币元单位与已登记账户由[原件与实库核对](../06-workbench/server/bank-statement-comparison.mjs)校验。原件缺项时，[本机终端](../06-workbench/server/bank-statement-terminal.mjs)只询问须从完整资料补核的字段。
+- Excel 读取保留 XLS、普通和严格 XLSX 的合并范围，分组内各行、各列据此核实声明归属。金额及余额按原件的单位、换算和小数位说明核对，回执记录计量依据的位置。[声明归属](../06-workbench/server/bank-statement-account.mjs) · [金额与余额计量](../06-workbench/server/bank-statement-units.mjs) · [Excel 分组实测](../06-workbench/test/bank-statement-excel.test.mjs) · [计量附注回归](../06-workbench/test/bank-statement-unit-declarations.test.mjs)
 
 - 银行导入 / 对账：[bank-import.mjs](../06-workbench/server/bank-import.mjs) 的 `parseBankCsv`；[bank-reconciliation.mjs](../06-workbench/server/bank-reconciliation.mjs) 的 `previewBankImport`、`confirmMatch`；命令行入口（CLI）：[bank-reconcile.mjs](../06-workbench/scripts/bank-reconcile.mjs)。
 - 辅助核算：[auxiliary-accounting.mjs](../06-workbench/server/auxiliary-accounting.mjs) 的 `auxiliaryLedger`、`replaceAuxiliaryAllocations`；命令行入口（CLI）：[local-auxiliary.mjs](../06-workbench/scripts/local-auxiliary.mjs)。
@@ -117,7 +137,7 @@
 ## 代账业务与中国财税规则
 
 - 规则说明与按需导航：[AGENCY-RULES.md](AGENCY-RULES.md)；统一登记/来源/修订/候选政策：[agency-rule-catalog.mjs](../06-workbench/server/agency-rule-catalog.mjs)，地区参数：[agency-regional-rules.mjs](../06-workbench/server/agency-regional-rules.mjs)。
-- 原件与底稿/实际规则匹配：[agency-business.mjs](../06-workbench/server/agency-business.mjs) 的 `loadAgencyMaterials`、`buildAgencyWorkpaper`、`matchAgencyRules`；会计/成本重放：[agency-business-rules.mjs](../06-workbench/server/agency-business-rules.mjs)，税费：[agency-tax-rules.mjs](../06-workbench/server/agency-tax-rules.mjs)、[agency-extended-tax-rules.mjs](../06-workbench/server/agency-extended-tax-rules.mjs)。
+- [agency-business.mjs](../06-workbench/server/agency-business.mjs) 的 `loadAgencyMaterials`、`buildAgencyWorkpaper`、`matchAgencyRules` 处理原件、底稿与规则匹配。[agency-tax-rules.mjs](../06-workbench/server/agency-tax-rules.mjs) 提供年度入口及原税费导出，由 [agency-business-rules.mjs](../06-workbench/server/agency-business-rules.mjs) 重放会计、成本和各月税额。税额算式见 [agency-tax-calculations.mjs](../06-workbench/server/agency-tax-calculations.mjs) 和 [agency-extended-tax-rules.mjs](../06-workbench/server/agency-extended-tax-rules.mjs)。
 - 目录/详情/匹配和本机政策维护 命令行入口（CLI）：[agency-business.mjs](../06-workbench/scripts/agency-business.mjs)；测试：[agency-business](../06-workbench/test/agency-business.test.mjs)。`finance-capability/1` 仍复用三项 agency 能力；候选登记不自动激活、不执行申报缴费。
 
 <a id="vat-history-q2"></a>
@@ -141,12 +161,16 @@
 ## 年度核算与复核
 
 - `finance_annual_workpaper` 通过 [direct-finance.mjs](../06-workbench/server/direct-finance.mjs) 调用 [agency-business.mjs](../06-workbench/server/agency-business.mjs) 的原生年度工作底稿。全年账表另由 [accounting.mjs](../06-workbench/server/accounting.mjs) 读取。
+- 月度与年度底稿的账本金额、按税种筛选的应纳、实缴与差额由 [workpaper-amounts.mjs](../06-workbench/server/workpaper-amounts.mjs) 提取。期间复核用同一函数核验历史年度底稿与当时的调用摘要。
 - 按[财务报表](../plugins/finance/skills/financial-statements/SKILL.md)及[税费复核](../plugins/finance/skills/tax-review/SKILL.md)核对适用范围、缺件、报表和计算结果。
 
 ## 审计、写锁、批处理与备份恢复
 
+提交前的写锁校验由 `assertWriteCommitFence` 执行。银行失败批次通过 `markBatchFailed` 写入，恢复计划通过 `validateRestorePlan` 核对目标实例、每项作业及输入。[提交校验](../06-workbench/server/local-commit-fence.mjs) · [银行失败写回](../06-workbench/server/bank-batch-failure.mjs) · [恢复计划](../06-workbench/server/local-restore-plan.mjs) · [四场景对账入口](../06-workbench/test/helpers/check-storage-recovery.mjs)
+
 - 审计 / 锁：[local-audit.mjs](../06-workbench/server/local-audit.mjs) 的 `serializeAuditResult`；[local-audit-operation.mjs](../06-workbench/server/local-audit-operation.mjs)；[local-write-lock.mjs](../06-workbench/server/local-write-lock.mjs) 的 `acquireWriteResources`、`withDomainWrite`。
 - 批处理：[local-batch-runner.mjs](../06-workbench/server/local-batch-runner.mjs) 的 `createAndRun`、`resumeJob`；备份恢复：[local-backup.mjs](../06-workbench/server/local-backup.mjs) 的 `activateRestoreTarget`；[local-restore-control.mjs](../06-workbench/server/local-restore-control.mjs) 的 `inspectRestoreControl`。
+- 批量报表整套查询与回退：本机 CLI 用 `reports-current --data-dir <目录> --account-set-id <账套ID> --period <YYYY-MM>` 取回当前版本和文件，`reports-rollback` 额外要求提供该版本的 `--job-key`。[版本选择与回退](../06-workbench/server/local-batch-report-versions.mjs) · [跨进程功能测试](../06-workbench/test/local-batch-report-versions.test.mjs)
 - 命令行入口（CLI）：[local-audit](../06-workbench/scripts/local-audit.mjs)、[local-batch](../06-workbench/scripts/local-batch.mjs)、[local-backup](../06-workbench/scripts/local-backup.mjs)。测试：[local-audit](../06-workbench/test/local-audit.test.mjs)、[local-write-lock](../06-workbench/test/local-write-lock.test.mjs)、[local-batch-domain](../06-workbench/test/local-batch-domain.test.mjs)、[local-backup](../06-workbench/test/local-backup.test.mjs)、[local-restore-domain](../06-workbench/test/local-restore-domain.test.mjs)。
 
 <a id="model-output-boundary"></a>

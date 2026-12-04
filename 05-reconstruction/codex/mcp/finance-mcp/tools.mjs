@@ -8,10 +8,10 @@
  * 可用状态分三档：
  *   - available   ：本地后端已实现，可真实完成业务；
  *   - limited     ：可调用但行为受限（例如 update_plan 只回显、不持久化）；
- *   - unavailable ：本地未实现，调用必须返回 isError，绝不伪装成功。
+ *   - unavailable ：当前宿主未开放，按名调用时返回 isError。
  */
 import { TAX_TOOLS } from "./tax-tools.mjs";
-import {PAGE_LIMIT} from '../../../../06-workbench/server/query-view-contract.mjs';
+import { PAGE_LIMIT, loadFinanceMcpCatalog } from '../../../../06-workbench/server/finance-mcp-facade.mjs';
 const queryPage = {
   limit:{type:'integer',minimum:1,maximum:PAGE_LIMIT,description:'每页条数，默认 10。'},
   offset:{type:'integer',minimum:0,description:'使用回执的 nextOffset。'},
@@ -22,8 +22,7 @@ const accountFilters = {
   codePrefix:{type:'string',minLength:1,maxLength:120,description:'按科目编码前缀筛选。'},
 };
 import { DIRECT_TOOLS } from './direct-tools.mjs';
-import { BUSINESS_EVIDENCE_SCHEMA } from '../../../../06-workbench/server/business-evidence.mjs';
-import { hasDomainManagedSources } from '../../../../06-workbench/server/finance-call-chain.mjs';
+const { BUSINESS_EVIDENCE_SCHEMA, hasDomainManagedSources } = await loadFinanceMcpCatalog();
 export class ToolCallError extends Error {
   constructor(code, message, details = null) {
     super(message || code);
@@ -77,14 +76,15 @@ const available = (name, description, inputSchema, origin = "upstream") =>
   ({ name, description, inputSchema, status: "available", origin });
 const limited = (name, description, inputSchema, origin = "upstream") =>
   ({ name, description, inputSchema, status: "limited", origin });
-const unavailable = (name, description, origin = "upstream") =>
-  ({ name, description, inputSchema: obj({}), status: "unavailable", origin });
+const unavailable = (name, description, inputSchema = obj({}), origin = "upstream") =>
+  ({ name, description, inputSchema, status: "unavailable", origin });
 
 const bankDraftSchema = auxObject({
   accountSetId: { type: "integer", minimum: 1 },
   draftRef: { type: "string", pattern: "^bankdraft_[a-f0-9]{48}$", description: "本机银行模块为指定账套和当前操作签发的银行草稿引用。写操作须经本机确认。" },
 }, ["accountSetId", "draftRef"]);
-const bankTool = (name, description) => available(name, `${description}需提供本机银行草稿 draftRef。`, bankDraftSchema, "local");
+// 15 个银行草稿工具保留原参数合同，暂不向宿主开放。
+const bankTool = (name, description) => unavailable(name, `${description}需提供本机银行草稿 draftRef。`, bankDraftSchema, "local");
 
 /** 后端已实现（含本轮正式注册的 4 个扩展工具与 11 个新增管理工具）。 */
 const BACKEND_TOOLS = [

@@ -1,0 +1,111 @@
+{
+  "baselineCommit": "32e9292aea13cee0e805a0fd09692dfe3c1920e2",
+  "platform": "Windows",
+  "node": "24.15.0",
+  "npm": "11.12.1",
+  "commands": {
+    "npm test": {
+      "exit": 1,
+      "suites": 155,
+      "passed": 103,
+      "failed": 52,
+      "failedSuites": [
+        "query-catalog-discovery",
+        "tax-period-rental",
+        "guards",
+        "derived",
+        "import-strict",
+        "smoke",
+        "contract",
+        "workflow",
+        "import-incremental",
+        "import-incremental-http",
+        "import-incremental-mcp",
+        "accounting-period-http",
+        "accounting-period-mcp",
+        "local-backup",
+        "report-office-export",
+        "report-office-http",
+        "finance-model-http",
+        "local-batch-persistence",
+        "local-batch-cli",
+        "bank-reconciliation",
+        "bank-reconcile-cli",
+        "local-bank-backup-integration",
+        "accounting-standards",
+        "accounting-standards-migration",
+        "enterprise-identity",
+        "enterprise-identity-http",
+        "enterprise-identity-mcp",
+        "accounting-standards-http",
+        "accounting-standards-mcp",
+        "auxiliary-storage",
+        "auxiliary-accounting",
+        "auxiliary-cli",
+        "auxiliary-core-integration",
+        "auxiliary-backup-integration",
+        "auxiliary-bank-integration",
+        "auxiliary-import",
+        "auxiliary-http",
+        "auxiliary-model-boundary",
+        "auxiliary-mcp",
+        "local-bank-aux-integration",
+        "bank-http",
+        "bank-ui-contract",
+        "bank-mcp",
+        "local-batch-install",
+        "local-audit-domain",
+        "local-audit-http",
+        "local-audit-mcp",
+        "local-batch-domain",
+        "local-write-lock",
+        "local-batch-entry-lock",
+        "seed-demo-lock",
+        "local-restore-path-binding"
+      ]
+    },
+    "npm run check:claude-direct": {
+      "exit": 0,
+      "claude": "2.1.309 (Claude Code)",
+      "direct": 70,
+      "native": 70,
+      "marketplace": 70,
+      "modelInvoked": false
+    },
+    "npm run test:smoke": {
+      "exit": 1,
+      "passed": 15,
+      "total": 28,
+      "failedCases": [
+        "创建并过账销售凭证",
+        "创建费用凭证并过账",
+        "试算平衡：期末借 = 期末贷",
+        "利润表：净利润 = 收入 − 费用",
+        "P1 计提后利润表含折旧费用（净利 7050）",
+        "P1 计提后资产负债表仍平衡",
+        "P1 现金流量表：与货币资金变动勾稽",
+        "P1 结转损益：生成结转凭证并年度结转 3103→3104",
+        "P1 结转凭证不计入利润表（净利润仍 7050）",
+        "P1 结转后损益类科目余额归零，未分配利润 = 7050",
+        "Agent 工具：finance_query 出利润表",
+        "导入：正式导入并落库（含新增科目/期初/凭证）",
+        "导入：导入后报表正确（平衡 / 净利 -300）"
+      ]
+    },
+    "npm run test:office-export": {
+      "exit": 1,
+      "stage": "测试准备凭证，尚未生成 Office 导出件",
+      "errors": [
+        "posting_needs_review",
+        "source_evidence_missing",
+        "voucher_date_missing"
+      ]
+    }
+  },
+  "logSha256": {
+    "npm-test.log": "18a3fabc23270937bd8fb0b7b670066c29638fa0a2ad98201060c9dda03e390d",
+    "claude-direct.log": "9b2af8440e638acabe30328ef7367789adc81cc2787a2359046f303c7fe7bacc",
+    "smoke.log": "51284e301e03809b0189287a60d2e6f6675b7b67832c70051b70b42597e4716a",
+    "office-export.log": "099a82de1f62c87e522bbbe9b2e8b2b1908d78588c73e373a39a78b9df5a3e40"
+  }
+}
