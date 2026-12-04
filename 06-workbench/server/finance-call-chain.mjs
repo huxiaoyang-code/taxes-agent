@@ -170,21 +170,23 @@ export async function withFinanceCall(options, fn) {
       state:/^[a-f0-9]{64}$/.test(source.sha256??source.digest??'')?'observed':'unverified',sha256:source.sha256??source.digest??null,
       ...(source.bytes!==undefined?{bytes:source.bytes}:{}),observedAt:source.observedAt,observationStage:'native_loaded'}));
     const baselines=[...sources,...loadedSources],after=await sourceState(baselines);
-    const status = error ? 'failed' : ['failed','unknown','rejected'].includes(value?.status) ? value.status : value?.isError===true||value?.ok===false||value?.success===false ? 'failed' : 'returned';
-    const businessOutcome=error?'failed':value?.ok===false||value?.success===false||value?.isError===true?'failed':value?.status??'not_asserted';
+    const writeUnknown=[error?.failure?.writeOutcome,error?.writeOutcome,value?.writeOutcome].includes('unknown');
+    const status = writeUnknown ? 'unknown' : error ? 'failed' : ['failed','unknown','rejected'].includes(value?.status) ? value.status : value?.isError===true||value?.ok===false||value?.success===false ? 'failed' : 'returned';
+    const businessOutcome=writeUnknown?'unknown':error?'failed':value?.ok===false||value?.success===false||value?.isError===true?'failed':value?.status??'not_asserted';
     const metadata=reference.metadata,ruleVersion=metadata.ruleVersion??value?.ruleVersion??value?.rules?.ruleVersion??value?.actualImpact?.domain?.ruleVersion??null;
     const codeDigest=metadata.codeDigest??value?.codeDigest??value?.actualImpact?.domain?.codeDigest??null;
     const nativeOperationId=metadata.nativeOperationId??value?.operationId??value?.receipt?.operationId??null;
     await save(join(directory,'end.json'), {version:'finance-call-record/1', callId, beginSha256:beginRef.sha256,
       finishedAt:new Date().toISOString(), durationMs:Math.round((performance.now()-start)*1000)/1000,
       status,businessOutcome,executionCompleted:completed,output,loadedSources,sourcesAfter:after,metadata,
+      ...(writeUnknown && {writeOutcome:'unknown'}),
       sourceChanges:baselines.filter((row,index)=>row.sha256!==after[index].sha256 || row.state!==after[index].state).map(row=>({path:row.path,locator:row.locator,fromStage:row.observationStage??'call_start',toStage:'call_end'})),
       scope:metadata.scope??initialScope,scopeState:Object.hasOwn(metadata,'scope')&&Object.keys(metadata.scope??{}).length?'observed':Object.keys(initialScope??{}).length?'provided':'unknown',
       ruleVersion:snapshot(ruleVersion),ruleVersionState:ruleVersion===null?'unknown':'observed',codeDigest:snapshot(codeDigest),codeVersionState:codeDigest===null?'unknown':'observed',
       catalogDigest:metadata.catalogDigest??value?.rules?.catalogDigest??null,
       nativeOperationId,
       nativeOperationMeaning:'操作身份只用于关联原生审计；存在ID不证明业务已经执行或成功。'});
-    transportTrace?.finished({callId,nativeOperationId,status});
+    transportTrace?.finished({callId,nativeOperationId,status,writeOutcome:writeUnknown?'unknown':undefined});
   } catch (recordError) {
     const failure = Object.assign(Error('finance_call_recording_failed'), {code:'finance_call_recording_failed', callId, recordPath:directory,
       executionCompleted:completed, retryable:false, writeOutcome:'unknown', cause:recordError, originalError:error});

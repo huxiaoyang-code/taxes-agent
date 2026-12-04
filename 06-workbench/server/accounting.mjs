@@ -2656,14 +2656,22 @@ function coerceText(raw) {
   return { ok: false, error: `文本类型非法：${fmtRaw(raw)}` };
 }
 
-function headerMap(rows, synonyms, positions) {
+function headerMap(rows, slot, positions) {
+  const synonyms = CSV_COLS[slot];
   const first = (rows[0] || []).map(normKey);
   const idx = {}; let matched = 0;
   for (const key of Object.keys(synonyms)) {
     const i = first.findIndex((h) => synonyms[key].includes(h));
     if (i >= 0) { idx[key] = i; matched++; }
   }
-  if (matched >= 2) return { idx, start: 1 };
+  if (matched >= 2) {
+    const fields = slot === 'accounts'
+      ? idx.name !== undefined
+      : (idx.debit !== undefined || idx.credit !== undefined) && (slot !== 'vouchers' || idx.period !== undefined);
+    // 跨槽表头可能与本槽共享科目和金额列。表头必须具备本槽最少字段才能当作空表或带数据表处理。
+    if (idx.code === undefined || !fields) throw new LegacyImportInputError('legacy_import_csv_invalid',slot);
+    return { idx, start: 1 };
+  }
   const pos = {}; Object.keys(synonyms).forEach((k, n) => { pos[k] = positions[n]; });
   return { idx: pos, start: 0 };
 }
@@ -2716,7 +2724,7 @@ export function parseImportTexts(texts = {}, metaOverride = {}) {
   }
   if (texts.accounts != null) {
     const rows = readLegacyImportCsv(texts.accounts,'accounts');
-    const { idx, start } = headerMap(rows, CSV_COLS.accounts, [0, 1, 2, 3]);
+    const { idx, start } = headerMap(rows, 'accounts', [0, 1, 2, 3]);
     for (let i = start; i < rows.length; i++) {
       const row = rows[i];
       payload.accounts.push({
@@ -2728,7 +2736,7 @@ export function parseImportTexts(texts = {}, metaOverride = {}) {
   }
   if (texts.openings != null) {
     const rows = readLegacyImportCsv(texts.openings,'openings');
-    const { idx, start } = headerMap(rows, CSV_COLS.openings, [0, 1, 2]);
+    const { idx, start } = headerMap(rows, 'openings', [0, 1, 2]);
     for (let i = start; i < rows.length; i++) {
       const row = rows[i];
       // 保留原始金额文本，由 validateImportPayload / importAccountSet 统一严格校验，避免静默归 0。
@@ -2740,7 +2748,7 @@ export function parseImportTexts(texts = {}, metaOverride = {}) {
   }
   if (texts.vouchers != null) {
     const rows = readLegacyImportCsv(texts.vouchers,'vouchers');
-    const { idx, start } = headerMap(rows, CSV_COLS.vouchers, [0, 1, 2, 3, 4, 5, 6, 7]);
+    const { idx, start } = headerMap(rows, 'vouchers', [0, 1, 2, 3, 4, 5, 6, 7]);
     const groups = new Map();
     for (let i = start; i < rows.length; i++) {
       const row = rows[i];

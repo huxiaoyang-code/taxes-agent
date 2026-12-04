@@ -289,7 +289,6 @@ async function callTool(name, args = {}, executionOptions={}) {
       try {
         payload.texts = readPathTexts(args);
         delete payload.paths;
-        delete payload.paths;
       } catch (error) {
         if (error instanceof ToolCallError) throw error;
         if (error?.code === 'source_read_plan_import_unavailable' || error?.code === 'legacy_import_csv_invalid') {
@@ -441,8 +440,6 @@ rl.on("line", async (line) => {
   }
   if (method === "notifications/initialized") { traceRequest?.(method, id)?.initialized(); return; }
   if (method?.startsWith("notifications/")) return;
-  if (method === "ping") return ok(id, {});
-  if (method === "tools/list") return ok(id, { tools: LISTED_TOOLS.map(listedTool) });
   if (method === "tools/call") {
     const trace = traceRequest?.(method, id, TOOL_BY_NAME.has(params?.name) ? params.name : undefined, params?.arguments?.operationId);
     let callReference,memoryRefresh;
@@ -475,6 +472,14 @@ rl.on("line", async (line) => {
       trace?.handled();
     }
   }
+  const trace=traceRequest?.(method,id);
+  try { return callProtocolRpc(id,method,params); }
+  finally { trace?.handled(); }
+});
+
+function callProtocolRpc(id,method,params) {
+  if (method === "ping") return ok(id, {});
+  if (method === "tools/list") return ok(id, { tools: LISTED_TOOLS.map(listedTool) });
   if (method === "resources/list") {
     try {
       return ok(id, { resources: (focusedSkills ? primaryResources : listSkillFiles()).map((uri) => ({
@@ -494,7 +499,7 @@ rl.on("line", async (line) => {
   }
   if (method === "prompts/list") return ok(id, { prompts: [] });
   if (id !== undefined) return err(id, -32601, "method_not_found");
-});
+}
 
 if (process.env.FINANCE_MCP_DEBUG) {
   console.error("finance-mcp backend:", JSON.stringify(backendInfo()));

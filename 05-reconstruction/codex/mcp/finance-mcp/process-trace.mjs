@@ -7,12 +7,14 @@ const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const callRef = /^\d{8}T\d{9}Z_[a-f0-9-]{36}$/;
 const toolName = /^[a-z][a-z0-9_]{0,95}$/;
 const hosts = new Set(['claude-code', 'pi', 'dsh', 'zcode', 'quarter']);
-const phases = new Set(['handshake', 'tool', 'call_recorded', 'call_finished', 'handler_finished', 'response_queued', 'initialized']);
-const methods = new Set(['initialize', 'notifications/initialized', 'tools/call']);
+const phases = new Set(['handshake', 'rpc', 'tool', 'call_recorded', 'call_finished', 'handler_finished', 'response_queued', 'initialized']);
+const handshakes = new Set(['initialize', 'notifications/initialized']);
+const methods = new Set([...handshakes, 'tools/call', 'ping', 'tools/list', 'resources/list', 'resources/read', 'prompts/list']);
 const callStates = new Set(['returned', 'failed', 'unknown', 'rejected', 'tool_error']);
 const stderrCategories = new Set(['none', 'node_fatal_error', 'node_module_not_found', 'host_binding_error', 'other']);
 const safeUuid = value => typeof value === 'string' && uuid.test(value) ? value : null;
 const now = () => new Date().toISOString();
+const stageOf = method => handshakes.has(method) ? 'handshake' : method === 'tools/call' ? 'tool' : 'rpc';
 
 function ordinaryDirectories(path) {
   for (let current = path; ; current = dirname(current)) {
@@ -96,15 +98,16 @@ export function createRequestTrace(env = process.env) {
   event({phase:'server_ready'});
   let sequence = 0;
   return (method, id, knownTool, proposedOperationId) => {
+    if (!methods.has(method)) return null;
     const seq = ++sequence;
     const identity = {seq, requestId:requestId(id), method, ...(knownTool ? {tool:knownTool} : {})};
-    const stage = method === 'initialize' || method === 'notifications/initialized' ? 'handshake' : 'tool';
-    event({...identity, phase:stage, operationId:auditOperationId(proposedOperationId)});
+    event({...identity, phase:stageOf(method), ...(method === 'tools/call' && {operationId:auditOperationId(proposedOperationId)})});
     return {
       sessionId,
       requestId:identity.requestId,
       linked:callId=>event({...identity, phase:'call_recorded', callId}),
-      finished:({callId, nativeOperationId, status})=>event({...identity, phase:'call_finished', callId, nativeOperationId:auditOperationId(nativeOperationId), callStatus:status}),
+      finished:({callId, nativeOperationId, status, writeOutcome})=>event({...identity, phase:'call_finished', callId,
+        nativeOperationId:auditOperationId(nativeOperationId), callStatus:status, ...(writeOutcome === 'unknown' && {writeOutcome})}),
       responded:()=>event({...identity, phase:'response_queued'}),
       initialized:()=>event({...identity, phase:'initialized'}),
       handled:()=>event({...identity, phase:'handler_finished'}),
@@ -125,7 +128,7 @@ function readRequests(directory) {
     if (value?.phase === 'server_ready') { lastPhase = 'server_ready'; continue; }
     if (!Number.isSafeInteger(value?.seq) || !phases.has(value.phase) || !methods.has(value.method) || !Number.isFinite(Date.parse(value.time))) continue;
     lastPhase = value.phase;
-    lastStage = value.method === 'tools/call' ? 'tool' : 'handshake';
+    lastStage = stageOf(value.method);
     const prior = requests.get(value.seq);
     const id = value.requestId;
     requests.set(value.seq, {
@@ -137,6 +140,7 @@ function readRequests(directory) {
       ...('operationId' in value && {requestedOperationId:recordedIdentifier(value.operationId)}),
       ...('nativeOperationId' in value && {nativeOperationId:recordedIdentifier(value.nativeOperationId)}),
       ...(callStates.has(value.callStatus) && {callStatus:value.callStatus}),
+      ...(value.writeOutcome === 'unknown' && {writeOutcome:value.writeOutcome}),
     });
   }
   return {lastPhase, lastStage, requests:[...requests.values()].reverse()};
