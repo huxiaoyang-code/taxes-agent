@@ -5,6 +5,7 @@ import { pathToFileURL } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import { createPairFixture, readJson, writeJson } from './helpers/offline-vat-pair-fixture.mjs';
+import { assertVatCodeBinding } from './helpers/offline-vat-code-binding.mjs';
 import { openOfflineVatPairContext as rawOpen, assertOfflineVatPairContextCurrent as current, closeOfflineVatPairContext as close } from '../server/offline-vat-pair-context.mjs';
 import { openVatInputPairFiles, assertVatInputPairCurrent } from '../server/offline-vat-input.mjs';
 import { openReadonlyLedgerSource, captureLedgerSnapshotPair, validateLedgerSnapshotPair } from '../server/offline-ledger-snapshot.mjs';
@@ -33,7 +34,8 @@ try {
     assert.deepEqual([15,16,22].map(r=>row(d.priorComputation,r).value),['12215.73','8143.82','4071.91']);
     assert.equal(d.priorComputation.calculationReady,true); assert.deepEqual(d.priorComputation.issues,[]);
     assert.equal(d.binding.relationship,'same_held_readonly_source_same_capture');assert.equal(d.binding.accountSetId,f.id);assert.equal(d.binding.databaseInstanceId,f.instanceId);
-    assert.equal(d.binding.prior.scope.period,'2026-Q1');assert.equal(d.binding.target.scope.period,'2026-Q2');assert.equal(d.codeBinding.files.length,32);
+    assert.equal(d.binding.prior.scope.period,'2026-Q1');assert.equal(d.binding.target.scope.period,'2026-Q2');
+    assertVatCodeBinding(d.codeBinding,'pair');
     assert.equal(d.targetDiagnostics.calculationImplemented,false);assert.equal(d.targetDiagnostics.reconciled.length,1);assert.equal(d.targetDiagnostics.reconciled[0].date,'2026-04-17');
     assert.deepEqual(d.targetDiagnostics.reconciled[0].entries.map(e=>[e.accountCode,e.debitMinor,e.creditMinor]),[['1122','61956127','0'],['5001','0','61342700'],['2221','0','613427']]);
     assert.deepEqual(d.targetDiagnostics.issues,[]);assert.deepEqual(d.targetDiagnostics.legacyHistoryIssues.map(i=>i.field),['opening','history']);assert.equal(d.targetDiagnostics.priorEvidenceProvided,true);assert.equal(d.targetDiagnostics.actualQ1Recomputed,true);assert.equal(d.targetDiagnostics.historyReadinessIntegration,'not_implemented');assert.ok(d.targetDiagnostics.legacyHistoryIssues.every(i=>i.audience==='operator_engineering'&&i.customerActionRequired===false));assert.ok(d.targetDiagnostics.engineeringIssues.every(i=>i.customerActionRequired===false));assert.equal(d.targetDiagnostics.history.priorVoucherIds.length,1);

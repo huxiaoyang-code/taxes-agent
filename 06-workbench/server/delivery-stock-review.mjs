@@ -131,6 +131,10 @@ function priceDetail(row,col) {
   const digits=Math.min(24,Math.max(actual,Math.min(2,places??2)));
   return {state:'value',value,step:scale/10n**BigInt(digits)};
 }
+// 单价取位和金额取分各产生至多半个最小单位，票面及库存都比较全精度乘积。
+function priceMatchesAmount(price, qty, amount) {
+  return price.state === 'value' && abs(price.value*qty - amount*scale)*2n <= abs(qty)*price.step + centScale*scale;
+}
 function checkPrices(item,issue,source=false) {
   for(const group of source?['opening']:['opening','closing']) {
     const price=item[group+'Price'], qty=item[group+'Qty'], amount=item[group+'Amount'];
@@ -141,9 +145,7 @@ function checkPrices(item,issue,source=false) {
       continue;
     }
     if(qty===0n)continue;
-    // 单价取位和金额取分各产生至多半个最小单位，比较全精度乘积。
-    const diff=abs(price.value*qty-amount*scale);
-    if(diff*2n>abs(qty)*price.step+centScale*scale)issue('inventory_price_amount_mismatch','accountant',at,
+    if(!priceMatchesAmount(price,qty,amount))issue('inventory_price_amount_mismatch','accountant',at,
       '数量乘单价与金额之差超过单价显示取位和金额取分可解释的范围',display(price.value),display(amount*scale/qty));
   }
 }
@@ -481,6 +483,7 @@ export function reviewInventory({files=[],sources=[],inventoryMinor=null,period}
   const ledger=inventoryMinor && typeof inventoryMinor==='object' ? inventoryMinor : {closing:inventoryMinor};
   const amounts={opening:sum('openingAmount'),debit:sum('purchaseAmount')+sum('estimateAmount'),credit:sum('saleAmount'),closing:sum('closingAmount')};
   reviewStockInvoiceLinks({files,sources,items:review.items,listSheets:file=>loadSheetList(file,()=>{},'invoice'),decimal,display,issue,coverage,period,periodChecks,
+    invoicePriceMatches:(row,col,qty,amount)=>priceMatchesAmount(priceDetail(row,col),qty,amount),
     purchasePostings:ledger.purchasePostings,purchaseBuyer:ledger.purchaseBuyer,expensePostings:ledger.expensePostings});
   const explained=explainOpening(ledger,amounts,coverage,issues);
   const openingBridge=coverage.openingReconciliation;

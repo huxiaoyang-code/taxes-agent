@@ -4,8 +4,9 @@ import {readFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {isDeepStrictEqual,parseArgs} from 'node:util';
 import {createHash} from 'node:crypto';
+import {withoutSuspendedBankTools} from './refactor-baseline-bank-tools.mjs';
 
-const {values} = parseArgs({options:{baseline:{type:'string'},candidate:{type:'string'}}});
+const {values} = parseArgs({options:{baseline:{type:'string'},candidate:{type:'string'},'disabled-bank-mcp':{type:'boolean'}}});
 assert.ok(values.baseline && values.candidate,'请指定 --baseline 和 --candidate 两份日志目录');
 const golden = JSON.parse(readFileSync(new URL('../fixtures/refactor-baseline/historical-tests.json',import.meta.url)));
 const commands = golden.commands, before = {}, after = {}, exits = {}, logs = {};
@@ -96,8 +97,11 @@ const smokeCases = [...smokeText.matchAll(/^\s*✗ ([^\r\n]+)\r?$/gm)].map(m=>m[
 const smoke = {passed:Number(counts[1]),total:Number(counts[2]),failedCases:smokeCases,newFailures:additions(smokeCases,smokeExpected.failedCases)};
 const claudeResult = text => JSON.parse(text.split(/\r?\n/).find(s=>s.startsWith('{"status"')));
 const discovery = claudeResult(after['claude-direct.log']), oldDiscovery = claudeResult(before['claude-direct.log']);
+assert.equal(oldDiscovery.names.length,commands['npm run check:claude-direct'].direct);
+const expectedNames = values['disabled-bank-mcp'] ? withoutSuspendedBankTools(oldDiscovery.names) : oldDiscovery.names;
 const claude = {status:discovery.status,direct:discovery.directCount,native:discovery.nativeCount,marketplace:discovery.marketplace.toolCount,
-  namesIdentical:JSON.stringify(discovery.names)===JSON.stringify(oldDiscovery.names),modelInvoked:discovery.modelInvoked};
+  namesIdentical:JSON.stringify(discovery.names)===JSON.stringify(expectedNames),modelInvoked:discovery.modelInvoked};
+if (values['disabled-bank-mcp']) claude.removedFromBaseline = oldDiscovery.names.filter(name=>!expectedNames.includes(name));
 const officeText = after['office-export.log'], officeExpected = commands['npm run test:office-export'];
 const office = {exit:exits['office-export.log'],errors:[...new Set([...officeText.matchAll(/^\s*code: '([^']+)'/gm)].map(m=>m[1]))].sort(),
   duringVoucherPreparation:/at createVoucherBody \(/.test(officeText)};
@@ -105,7 +109,7 @@ const passed = !full.newFailedSuites.length && !full.missingSuites.length && !fu
   exits['npm-test.log']===(failedSuites.length?1:0) && smoke.total===smokeExpected.total && smoke.total-smoke.passed===smoke.failedCases.length &&
   !smoke.newFailures.length && exits['smoke.log']===(smoke.failedCases.length?1:0) &&
   exits['claude-direct.log']===0 && claude.status==='passed' && claude.namesIdentical && !claude.modelInvoked &&
-  [claude.direct,claude.native,claude.marketplace].every(count=>count===commands['npm run check:claude-direct'].direct) &&
+  [claude.direct,claude.native,claude.marketplace].every(count=>count===expectedNames.length) &&
   (office.exit===0 || office.exit===officeExpected.exit && office.duringVoucherPreparation && JSON.stringify(office.errors)===JSON.stringify(officeExpected.errors));
 console.log(JSON.stringify({baseline:golden.baselineCommit,passed,exits,logs,full,smoke,claude,office},null,2));
 process.exitCode = passed ? 0 : 1;

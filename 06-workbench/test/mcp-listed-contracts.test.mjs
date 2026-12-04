@@ -6,6 +6,7 @@ import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {McpStdioClient} from '../../05-reconstruction/codex/mcp/finance-mcp/mcp-stdio-client.mjs';
 import {directTools} from '../../05-reconstruction/codex/mcp/finance-mcp/direct-tool-catalog.mjs';
+import {TOOLS} from '../../05-reconstruction/codex/mcp/finance-mcp/tools.mjs';
 import {validateSchemaValue} from '../server/schema-validation.mjs';
 
 const server = fileURLToPath(new URL('../../05-reconstruction/codex/mcp/finance-mcp/server.mjs', import.meta.url));
@@ -70,14 +71,17 @@ async function verifyListedContracts(t, discovery) {
   t.after(() => client.close());
   await client.initialize('synthetic-host-contract');
   const published = (await client.rpc('tools/list')).result.tools;
-  await t.test('银行工具分别说明用途和本机草稿来源', () => {
-    const bank = published.filter(tool => tool.name.startsWith('bank_'));
+  await t.test('宿主目录停用十五项银行工具，原合同保留本机草稿来源', () => {
+    assert.deepEqual(published.filter(tool => tool.name.startsWith('bank_')), []);
+    const bank = TOOLS.filter(tool => tool.name.startsWith('bank_'));
+    assert.equal(bank.length, 15);
     assert.equal(new Set(bank.map(tool => tool.description)).size, bank.length);
     for (const tool of bank) {
+      assert.equal(tool.status, 'unavailable', tool.name);
       assert.ok(tool.inputSchema.required.includes('draftRef'), tool.name);
       assert.match(tool.inputSchema.properties.draftRef.description, /本机.*账套.*操作/, tool.name);
     }
-    // 检查披露中足以分辨六种相近意图的业务词，实际搜索排名另由宿主决定。
+    // 保留六种相近操作在原合同中的用途区分。
     for (const [intent, expected] of [
       [/列映射/, 'bank_import_preview'], [/写入银行模块/, 'bank_import'],
       [/匹配候选/, 'bank_candidates'], [/建立匹配/, 'bank_confirm'],

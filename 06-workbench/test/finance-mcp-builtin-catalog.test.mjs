@@ -138,6 +138,7 @@ test('内置目录由工作区和启动配置共同选择，自定义端点仍�
       writeBundle(old, buildConfig(old));
       const processOnly = {FINANCE_MODEL_BACKEND:'builtin'};
       await check(old, processOnly, 'absent');
+      await check(old, {...processOnly, FINANCE_API_TOKEN:acceptedToken}, 'accepted');
       bind(old);
       await check(old, processOnly, 'absent');
       await check(old, {...processOnly, FINANCE_API_TOKEN:acceptedToken}, 'accepted');

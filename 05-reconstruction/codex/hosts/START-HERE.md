@@ -23,6 +23,7 @@ node 06-workbench/scripts/finance-host-config.mjs --host pi --node '<node.exe绝
 ```
 
 - `--host` 可选 `pi`、`claude-code`、`dsh` 或 `zcode`。
+- 四宿主已暂停 15 个银行 MCP 工具。银行草稿由操作者在签发它的工作台办理。PDF、Excel 和照片等结单原件可用本机银行 CLI 预览并确认导入。[银行流水原件](../../../docs/AGENT-ARCHITECTURE.md#银行流水原件)
 - 为本项目内置工作台生成新工作区时，可加 `--model-backend builtin`。宿主从本机取得查询目录，工作台关闭时也能列出节点。其余未迁移工具仍使用指定的 `--api-base`。已有工作区及自定义后端沿用原目标。工作区元数据或宿主进程任一处配置了非空 `FINANCE_API_TOKEN` 时，查询目录也走原 HTTP 后端。请求只使用启动进程实际收到的令牌，鉴权结果由该后端返回。
 - `--source-root` 指定已有获准原件目录。Claude 正式更正委托允许从该目录查找和读取本期原件、交接表和登记簿。`--correction-original` 单独指定可以用来证明更正的原件。其他现场沿用已有的宿主文件权限。
 - 需要运行 Python 计算时，加 `--python '<python.exe绝对路径>'`；JavaScript 计算无需此项。

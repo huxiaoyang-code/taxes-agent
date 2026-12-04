@@ -10,13 +10,14 @@ import {unzipSync} from 'fflate';
 import {call,childEnv,details,makeInputs,payload,readAndPost,readJson,snapshot,withClient,withPayload,writeJson} from '../test/helpers/refactor-baseline-case.mjs';
 import {inspectPaper,sha,verifyPostingEvidence} from '../test/helpers/refactor-baseline-seal.mjs';
 import {reconcileFingerprintChanges} from '../test/helpers/refactor-baseline-fingerprints.mjs';
+import {suspendedBankTools,withoutSuspendedBankTools} from '../test/helpers/refactor-baseline-bank-tools.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = resolve(here,'../..');
 const workbench = join(root,'06-workbench');
 const helper = join(workbench,'test/helpers/refactor-baseline-case.mjs');
 const expected = readJson(join(workbench,'test/fixtures/refactor-baseline/expected.json'));
-const {values} = parseArgs({options:{candidate:{type:'string',default:'HEAD'},'same-seal-as':{type:'string'},'changed-seal-from':{type:'string'}}});
+const {values} = parseArgs({options:{candidate:{type:'string',default:'HEAD'},'same-seal-as':{type:'string'},'changed-seal-from':{type:'string'},'disabled-bank-mcp':{type:'boolean'}}});
 const changedSeal = values['changed-seal-from'] !== undefined;
 assert.ok(!(changedSeal && values['same-seal-as'] !== undefined),'上一环只能指定一种封条预期');
 const git = args => execFileSync('git',args,{cwd:root,maxBuffer:128*1024*1024});
@@ -95,7 +96,10 @@ async function exercise(repo,label,fixture) {
   const audit = join(live,'audit');
   const month = inspectPaper(repo,audit,raw.monthly);
   const year = inspectPaper(repo,audit,raw.annual,true);
-  assert.equal(raw.tools.length,expected.toolCount);
+  const reducedCount = expected.toolCount - suspendedBankTools.length;
+  if (values['disabled-bank-mcp'] && label === 'candidate') assert.equal(raw.tools.length,reducedCount);
+  else if (values['disabled-bank-mcp'] && label === 'previous') assert.ok([expected.toolCount,reducedCount].includes(raw.tools.length));
+  else assert.equal(raw.tools.length,expected.toolCount);
   assert.equal(month.codeDigest,year.codeDigest);
   assert.deepEqual(month.inventory,year.inventory);
   assert.equal(raw.monthly.vouchers.count,expected.monthVouchers);
@@ -141,9 +145,19 @@ function difference(a,b) {
 }
 function compare(a,b,label) {
   const result = {};
-  for (const key of ['summary','papers','sqlite','tools','annualPages','page','receipt','localValue']) result[key] = difference(a[key],b[key]);
+  let expectedList = a.tools;
+  if (values['disabled-bank-mcp'] && ['candidate','previousToCandidate'].includes(label)) {
+    const tools = withoutSuspendedBankTools(a.tools.result.tools,{alreadyDisabledAllowed:label === 'previousToCandidate'});
+    expectedList = {...a.tools,result:{...a.tools.result,tools}};
+    report.bankToolAvailability ??= {};
+    report.bankToolAvailability[label] = {before:a.tools.result.tools.length,after:b.tools.result.tools.length,
+      removed:a.tools.result.tools.filter(tool=>!tools.includes(tool)).map(tool=>tool.name),rawDifference:difference(a.tools,b.tools)};
+  }
+  for (const key of ['summary','papers','sqlite','tools','annualPages','page','receipt','localValue']) {
+    result[key] = difference(key === 'tools' ? expectedList : a[key],b[key]);
+  }
   if (a.codeDigest === b.codeDigest) {
-    result.rawSummaries = difference(a.wire,b.wire);
+    result.rawSummaries = difference({...a.wire,list:expectedList},b.wire);
     result.rawPaperHashes = difference(a.paperHashes,b.paperHashes);
   }
   report.comparisons[label] = result;

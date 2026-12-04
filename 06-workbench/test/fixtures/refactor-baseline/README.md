@@ -7,9 +7,12 @@ node --test test/refactor-baseline-comparison.test.mjs
 node scripts/check-refactor-baseline.mjs
 node scripts/check-refactor-baseline.mjs --candidate <commit>
 node scripts/check-refactor-baseline.mjs --candidate HEAD --same-seal-as <上一环提交>
+node scripts/check-refactor-baseline.mjs --candidate HEAD --same-seal-as <上一环提交> --disabled-bank-mcp
 ```
 
 标准答案来自 [expected.json](expected.json) 固定的主线提交和 26 份合成输入。默认候选是当前 `HEAD`。每轮从同一份合成种子库开始，固定合成进程的日期、审计耗时和 UUID，使凭证编号、调用引用及审计记录可逐项比较。
+
+验收暂停银行 MCP 后的候选，功能对账与旧测试比较命令都加 `--disabled-bank-mcp`。原始清单仍有 70 项，候选须恰好移除[指定的 15 个名称](../../helpers/refactor-baseline-bank-tools.mjs)。其余工具的顺序、参数和返回数据逐项核对。功能报告的 `bankToolAvailability` 保留原始目录差异。
 
 对于应当沿用上一环底稿封条的改造，`--same-seal-as` 会在固定基线验收完成后，另用同一份资料和种子库重放上一环。两环须有相同封条、摘要、原始底稿哈希和 SQLite 全表数据。新进程还须按上一环签发的月度和年度引用读回完全相同的响应。
 
