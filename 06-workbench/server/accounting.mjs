@@ -2665,6 +2665,13 @@ function headerMap(rows, slot, positions) {
     if (i >= 0) { idx[key] = i; matched++; }
   }
   if (matched >= 2) {
+    if (slot === 'openings') {
+      const voucherColumn = key => first.some(label => CSV_COLS.vouchers[key].includes(label));
+      // 期初表也可带会计期间。另有凭证字，或同时具有日期和凭证号，才足以识别凭证表。
+      if (voucherColumn('period') && (voucherColumn('word') || (voucherColumn('date') && voucherColumn('number')))) {
+        throw new LegacyImportInputError('legacy_import_csv_invalid',slot);
+      }
+    }
     const fields = slot === 'accounts'
       ? idx.name !== undefined
       : (idx.debit !== undefined || idx.credit !== undefined) && (slot !== 'vouchers' || idx.period !== undefined);

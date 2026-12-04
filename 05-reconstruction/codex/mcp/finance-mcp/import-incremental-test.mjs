@@ -408,9 +408,12 @@ test('旧账预检及正式导入校验 CSV 文件名、内容和槽位，保留
     const wrongExtension = join(directory, 'openings.txt');
     const unknownMeta = join(directory, 'unknown-meta.csv');
     const openingHeader = join(directory, 'opening-header.csv');
+    const voucherRows = join(directory, 'voucher-rows.csv');
     writeFileSync(wrongExtension, rows);
     writeFileSync(unknownMeta, '键,值\r\n未识别字段,PRIVATE_CONTENT\r\n');
     writeFileSync(openingHeader, 'code,debit,credit\r\n');
+    writeFileSync(voucherRows, 'period,date,word,number,summary,code,debit,credit\r\n'+
+      '2026-01,2026-01-09,记,1,合成验证,1002,20,0\r\n2026-01,2026-01-09,记,1,合成验证,3001,0,20\r\n');
     const planPaths = [original, renamed];
     if (process.platform === 'win32') planPaths.push(original.slice(0, -4) + 'JSON');
     const enterprise = identityFixture();
@@ -431,6 +434,7 @@ test('旧账预检及正式导入校验 CSV 文件名、内容和槽位，保留
             [{paths:{openings:wrongExtension}}, 'legacy_import_csv_invalid'],
             [{paths:{meta:unknownMeta,openings}}, 'legacy_import_csv_invalid'],
             [{paths:{vouchers:openingHeader}}, 'legacy_import_csv_invalid'],
+            [{paths:{openings:voucherRows}}, 'legacy_import_csv_invalid'],
             [{texts:{accounts:'code,category,direction\r\n'}}, 'legacy_import_csv_invalid'],
             [{texts:{meta:'',openings:rows}}, 'legacy_import_csv_invalid'],
             [{texts:{meta:'账套名称,"PRIVATE_CONTENT'}}, 'legacy_import_csv_invalid'],
@@ -451,6 +455,7 @@ test('旧账预检及正式导入校验 CSV 文件名、内容和槽位，保留
       }
       await ok(client, 'legacy_book_import', {...legacy, encoding:'utf-16le',
         files:{meta:Buffer.from('name,"合成 ""引号"" 公司"\r\nstart_period,2026-01\r\n','utf16le').toString('base64')}});
+      await ok(client, 'legacy_book_import', {...legacy, texts:{openings:'period,code,debit,credit\r\n2026-01,1002,20,0\r\n2026-01,3001,0,20\r\n'}});
       assert.deepEqual(counts(), [0,0,0]);
       await ok(client, 'legacy_book_import', {...legacy, dryRun:false, paths:{openings},texts:{vouchers:'period,code,debit,credit\r\n'}});
       assert.deepEqual(counts(), [1,2,0]);
