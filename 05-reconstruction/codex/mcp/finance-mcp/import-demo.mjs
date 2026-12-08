@@ -2,7 +2,7 @@
 /**
  * 旧账导入演示。通过 stdio 调用 legacy_book_import，先预检，再写入演示账套。
  * FINANCE_API_BASE 须指向测试工作台。分别在两个终端运行工作台和本脚本。
- * 默认读取仓库内的合成 CSV。从仓库根运行：
+ * 在仓库根运行下面的命令可读取随包的合成 CSV。
  *   node 05-reconstruction/codex/mcp/finance-mcp/import-demo.mjs
  * 如需替换合成文件，用 --paths=<账套信息>,<科目>,<期初余额>,<凭证分录> 传入四个 CSV 的绝对路径。
  */

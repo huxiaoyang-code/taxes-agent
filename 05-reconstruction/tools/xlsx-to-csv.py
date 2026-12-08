@@ -102,7 +102,7 @@ def main() -> int:
         print("请用 --map 指定，例如：--map openings=科目余额表 --map vouchers=凭证分录")
     else:
         print("\n4 张 CSV 就绪。下一步：")
-        print(f"  用 legacy_book_import 预检，paths 分别填写以下目录中 4 个 CSV 的绝对路径：{args.out.resolve()}")
+        print(f"  用 legacy_book_import 预检。paths 分别填写 {args.out.resolve()} 下 4 个 CSV 的绝对路径。")
     return 0
 
 
