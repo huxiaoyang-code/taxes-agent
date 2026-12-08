@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """xlsx-to-csv.py — 把旧账 Excel 转成「导入旧账」需要的 CSV。
 
-本地复刻用：线上有数云的旧账由 Agent 解析；本地由本脚本先把 Excel 摊平成 CSV，
-再让 Codex 调用 finance MCP 的 legacy_book_import（或直接走工作台「↓ 导入账套」）。
+从本机 .xlsx 提取账套信息、科目、期初余额和历史凭证分录，保留各工作表的数据供核对。
+转换后的 CSV 可交给财税 MCP 的 legacy_book_import 预检，或在本机工作台导入账套。
 
 用法：
   python 05-reconstruction/tools/xlsx-to-csv.py 旧账.xlsx -o out/            # 每个 sheet → out/<sheet>.csv
@@ -102,8 +102,7 @@ def main() -> int:
         print("请用 --map 指定，例如：--map openings=科目余额表 --map vouchers=凭证分录")
     else:
         print("\n4 张 CSV 就绪。下一步：")
-        print(f"  python 05-reconstruction/codex/mcp/finance-mcp/smoke-test.mjs  # 可选")
-        print(f"  在 Codex 里：导入旧账（paths 指向 {args.out}）")
+        print(f"  用 legacy_book_import 预检。paths 分别填写 {args.out.resolve()} 下 4 个 CSV 的绝对路径。")
     return 0
 
 

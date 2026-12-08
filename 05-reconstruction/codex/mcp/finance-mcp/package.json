@@ -3,7 +3,7 @@
   "version": "0.2.0",
   "private": true,
   "type": "module",
-  "description": "财税工作台 MCP Server（有数云 /work 业务域复刻）",
+  "description": "中国财税 Agent 的 direct MCP 服务，使用 stdio 发现和调用本机财税工具",
   "main": "server.mjs",
   "scripts": {
     "start": "node server.mjs",

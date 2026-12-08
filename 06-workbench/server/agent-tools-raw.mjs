@@ -199,8 +199,8 @@ function requireEntries(args = {}) {
 }
 
 // ------------------------------------------------------------------ 查询能力
-// 只登记「本地真的实现」的 nodeId；未登记的一律 not_implemented。
-// 可用性分类（原站 21 项中哪 11 项不可用）由 MCP 层依据原站 catalog 判定。
+// QUERY 登记实际执行的本机查询。未找到执行分支时，financeQuery 返回 not_implemented。
+// QUERY_UNIMPLEMENTED 为已知的待实现节点提供固定提示。
 function accountsForQuery(setId, options = {}) {
   if (options.view === undefined) return A.listAccounts(setId);
   if (options.view !== 'index') throw new ToolError('query_page_invalid');
@@ -244,7 +244,7 @@ const QUERY = dict({
     period: true,
     run: (setId, a) => ({ periods: A.listPeriods(setId), trial_balance: A.trialBalance(setId, a.period) }),
   },
-  // ---- 本地扩展（不在原站契约内，单独标注 origin=local，不冒充原站证据）----
+  // ---- 使用 origin=local 的扩展查询节点 ----
   "report.trial_balance": { period: true, local: true, run: (setId, a) => A.trialBalance(setId, a.period) },
   "ledger.general": {
     period: true,
@@ -269,7 +269,7 @@ const QUERY_LABELS = dict({
   "ledger.general": "查询科目明细账（本地扩展）",
 });
 
-// 收录于原站契约、但本地无数据源的查询能力：明确返回 not_implemented。
+// 保留兼容的 nodeId，查询时返回未实现状态。
 const QUERY_UNIMPLEMENTED = new Set([
   "enterprise_account.bank",
   "enterprise_account.business",
@@ -296,7 +296,7 @@ function financeQuery(args = {}) {
       label: (own(QUERY_LABELS, nodeId) && QUERY_LABELS[nodeId]) || "查询财务数据",
       not_implemented: true,
       hint: QUERY_UNIMPLEMENTED.has(nodeId)
-        ? "该能力属于原站契约，但本地没有对应数据源（发票/银行/税务/辅助核算未接入）"
+        ? "该查询节点缺少对应的数据源或查询实现，请通过 finance_query_catalog 查看可用节点。"
         : `本地未实现查询能力：${nodeId}`,
     };
   }
@@ -313,7 +313,7 @@ function financeQuery(args = {}) {
 }
 
 // ------------------------------------------------------------------ 未实现占位
-// 保留工具名以兼容原站契约，但结果必须真实：绝不伪装成功。
+// 保留工具名和明确的未实现原因，供兼容调用读取。
 const NOT_IMPLEMENTED = dict({
   invoice_collect: "发票采集需要对接税局/第三方发票数据源，本地未接入",
   invoice_file: "发票原件获取需要发票数据源，本地未接入",
@@ -453,7 +453,7 @@ const HANDLERS = dict({
     capabilities: Object.keys(QUERY),
     local_extensions: Object.keys(QUERY).filter((id) => QUERY[id].local),
     subagents: SUBAGENTS,
-    note: "此处仅列本地已实现能力；原站完整契约见 MCP 的 finance_query_catalog.items",
+    note: "此处列出本机已实现的查询节点。MCP 调用可通过 finance_query_catalog 回执的 catalog 字段查看可用及未实现节点。",
   }),
 
   finance_query: (args) => financeQuery(args),

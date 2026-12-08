@@ -1,5 +1,7 @@
 # 代码索引
 
+按业务定位现行 direct 入口、实现、工具合同与合成测试。仓库目录职责见[架构地图](architecture-map.md)。
+
 原件字段的[本机读取命令](../06-workbench/server/source-read.mjs)和[坐标计划校验](../06-workbench/server/source-read-plan.mjs)供银行、发票和增值税申报表共用。格式与实际业务入口见[原件读取调用链](AGENT-ARCHITECTURE.md#从原件定位业务字段)。
 
 金额尺度在本机按原件声明复核。共用测试同时覆盖万元、分、外币、商品单位和元的小数精度。各领域再核对对应的主体、期间和金额列。[金额单位对照测试](../06-workbench/test/source-money-unit.test.mjs)
@@ -12,7 +14,7 @@
 | 旧账 CSV | [MCP 路径校验](../05-reconstruction/codex/mcp/finance-mcp/server-runtime.mjs)、[CSV 内容校验](../06-workbench/server/legacy-import-csv.mjs)、[资料槽解析](../06-workbench/server/accounting.mjs) | [预检、正式导入与 SQLite 终态](../05-reconstruction/codex/mcp/finance-mcp/import-incremental-test.mjs) |
 | 交付账簿 | [签出暂存、清单登记与验包](../06-workbench/server/delivery-release.mjs) | [普通只读开库、旧包复用和损坏阻断](../06-workbench/test/delivery-release.test.mjs) |
 
-在生成工作区时选择内置后端后，宿主查询目录经内部门面调用[本机目录执行](../06-workbench/server/finance-builtin-query-catalog.mjs)。[四宿主启动说明](../05-reconstruction/codex/hosts/START-HERE.md) · [目录路由回归](../06-workbench/test/finance-mcp-builtin-catalog.test.mjs)
+显式选择内置后端且启动配置、账库、会话匹配并无令牌时，`finance_query_catalog` 经内部门面进入本机目录执行。默认配置按工作台 HTTP 取得目录。[本机目录实现](../06-workbench/server/finance-builtin-query-catalog.mjs) · [四宿主启动说明](../05-reconstruction/codex/hosts/START-HERE.md) · [目录路由回归](../06-workbench/test/finance-mcp-builtin-catalog.test.mjs)
 
 MCP 运行源码进入工作台的唯一导入目标是[内部门面](../06-workbench/server/finance-mcp-facade.mjs)。它提供[信封校验](../06-workbench/server/finance-model-envelope.mjs)，按需加载[目录合同](../06-workbench/server/finance-mcp-catalog.mjs)及[服务分派所用的绑定](../06-workbench/server/finance-mcp-service.mjs)。在 `06-workbench/tools/dependency-cycles` 安装开发依赖后，运行 `npm run check:mcp-boundary`，同时检查零环、MCP 深层导入和工作台服务对 MCP 的反向导入。[门禁实现](../06-workbench/tools/dependency-cycles/check.mjs)
 
@@ -38,7 +40,7 @@ MCP 运行源码进入工作台的唯一导入目标是[内部门面](../06-work
 
 一般纳税人原表支持有主体、期间、栏次、项目和一般项目本月数的原始 CSV，以及可定位到相同表头的文本 PDF。PDF 读取用宿主配置的 Python 或系统 Python 3.11+ 及 pdfplumber。无法解析、即征即退另有发生等情形保留待核。已受理的原表、交付底稿与会计账载值分别取数。[字段复核测试](../06-workbench/test/delivery-vat-review.test.mjs)
 
-工具列举及调用见 [MCP 服务](../05-reconstruction/codex/mcp/finance-mcp/server.mjs)。六项分支合同由 [stdio 正反例](../06-workbench/test/mcp-listed-contracts.test.mjs) 检查。发布前在 `06-workbench` 运行 `npm run check:claude-direct -- --claude-cli "<已安装 Claude Code 的可执行文件或 JS 入口绝对路径>"`，用宿主的 `mcp_status` 对照 direct 工具全名。[宿主检查脚本](../06-workbench/scripts/claude-direct-discovery.mjs)
+工具列举及调用见 [MCP 运行时](../05-reconstruction/codex/mcp/finance-mcp/server-runtime.mjs)。六项分支合同由 [stdio 正反例](../06-workbench/test/mcp-listed-contracts.test.mjs) 检查。发布前在 `06-workbench` 运行 `npm run check:claude-direct -- --claude-cli "<已安装 Claude Code 的可执行文件或 JS 入口绝对路径>"`，用宿主的 `mcp_status` 对照 direct 工具全名。[宿主检查脚本](../06-workbench/scripts/claude-direct-discovery.mjs)
 
 会计交接由 [vat-period-handoff.mjs](../06-workbench/server/vat-period-handoff.mjs) 汇集原件、官文、税额与两套方案，[账簿读取](../06-workbench/server/vat-handoff-books-worker.mjs) 取已过账凭证、银行匹配和四张报表。交接回读、变更和独立文件校验见 [stdio 验收](../06-workbench/test/vat-handoff-mcp.test.mjs)。
 
@@ -60,7 +62,7 @@ MCP 运行源码进入工作台的唯一导入目标是[内部门面](../06-work
 - 整期入口：[tax-period/SKILL.md](../plugins/finance/skills/tax-period/SKILL.md)，按实际产物选五阶段并复用既有专项技能；合法方案、租赁口径和税后现金参考在同目录 references。单项任务不强制整期流程。
 - [共享宿主路由](../05-reconstruction/codex/hosts/shared/task-routing.mjs)用于 Pi 启动提示、Claude CLAUDE.md、ZCode AGENTS.md 和 dsh 启动包装。direct MCP 在 `initialize` 的 `instructions` 中提供同一整期路由，供按[示例](../05-reconstruction/codex/config.toml)注册的 Codex 等客户端接收。
 - 企业方法记忆：`06-workbench/server/business-memory-storage.mjs`（不可变版本/案例、组件迁移、只读/备份恢复、整账级联）、`business-memory-bootstrap.mjs`（初始化及live只读来源观察）、`business-memory-contracts.mjs`（objectScope/JSON匹配及参数合同）、`business-memory.mjs`（摘要/方法/案例/候选/按版本执行、对象匹配及有效区间）、`06-workbench/scripts/review-business-method.mjs`（本机TTY选择，展示受影响版本，不接受模型自批）。direct MCP工具名与实际合同见 `direct-tools.mjs`，企业scope由 `direct-finance-target.mjs` 从实际DB推导。
-- 企业历史自动接续：`05-reconstruction/codex/mcp/finance-mcp/server.mjs` 的 `executeRecordedTool` 核已绑定普通计算scope、原生写成功同步，以及完整计算/方法执行记录落盘后的后台同步；`06-workbench/server/finance-direct-method-result.mjs` 保留原生VAT/季度等安全业务结果/产物。读取的cache差异不当作业务失效，跨获准来源/记录根保留不可访问旧依据，known changed/missing仍阻断。
+- [MCP 运行时](../05-reconstruction/codex/mcp/finance-mcp/server-runtime.mjs)的 `executeRecordedTool` 核对计算与账套绑定，在原生写入确认、计算或方法执行记录落盘后更新对应记录。增值税与季度复核的方法回执保留业务摘要与产物引用。旧依据超出获准目录时标记为不可访问，已知原件变化或缺失时阻止继续按旧依据执行。[方法结果投影](../06-workbench/server/finance-direct-method-result.mjs)
 - 方法适用/取数边界：`business-memory.mjs` 的 `matchingState` 不忽略额外自由scope/conditions，`parametersFor` 固定constant保存值，`bindNativeObjectSources` 仅为原生summary originals分支绑定已匹配路径/SHA/原件ID；其他native business_object明确not_supported。`finance-calculation.mjs` 按后端expectedSourceVersions核实际snapshot，版本不符不向子脚本放行；方法记录保留matchedSources，计算记录保留methodSourceVersionChecks，后置变化/未知副作用核原执行。资产/结转方法的结构化account_set与解释notes见bootstrap。
 - [宿主会话入口](../05-reconstruction/codex/hosts/shared/business-session.mjs)选择启动器。[账套绑定](../05-reconstruction/codex/hosts/shared/business-session-binding.mjs)校验实际账库、账套、本期，绑定中的 `memoryPath` 由账库文件、实例和账套确定。Claude [启动器](../05-reconstruction/codex/hosts/claude-code/launcher.mjs) 传原生 `autoMemoryDirectory`，[hook](../05-reconstruction/codex/hosts/claude-code/business-memory-hook.mjs) 仅管理会话身份绑定。Pi、dsh、ZCode 使用各自的文件工具。
 - 按需方法与案例：[业务参考](../plugins/finance/skills/shared/references/business-memory.md)；[business-memory-acceptance.mjs](../06-workbench/scripts/business-memory-acceptance.mjs) 验证已选方法接续。
@@ -80,7 +82,7 @@ MCP 运行源码进入工作台的唯一导入目标是[内部门面](../06-work
 ## 按调用链阅读
 
 - [四宿主配置与启动](../05-reconstruction/codex/hosts/START-HERE.md)绑定本机账套、账期、记忆文件和自动记录目录。
-- [MCP stdio 入口](../05-reconstruction/codex/mcp/finance-mcp/server.mjs)发现并分派工具。原生写账与报表经本机 HTTP，其他 direct 计算与复核按工具合同调用对应领域模块。
+- [MCP stdio 入口](../05-reconstruction/codex/mcp/finance-mcp/server.mjs)启动[运行时](../05-reconstruction/codex/mcp/finance-mcp/server-runtime.mjs)。底稿、税费与复核经内部门面调用[本机分派](../06-workbench/server/direct-finance.mjs)。`voucher_create`、`voucher_post` 与 `finance_query` 走[工作台模型接口](../06-workbench/server/server.mjs)，工作台接到请求后调用原生会计。`voucher_correct` 依照已绑定的授权范围由本机更正模块执行。
 
 ## 服务与网页入口
 
@@ -188,7 +190,7 @@ MCP 运行源码进入工作台的唯一导入目标是[内部门面](../06-work
 ## direct 工具、Skill 与宿主接入
 
 - [工具目录](../05-reconstruction/codex/mcp/finance-mcp/direct-tool-catalog.mjs)定义 direct 可见、可调用的工具。新工作区通过 `finance_query` 发现科目明细账。已有 `ledger_query` 继续按原合同执行。
-- [业务工具合同](../05-reconstruction/codex/mcp/finance-mcp/direct-tools.mjs)、[模型工具合同](../05-reconstruction/codex/mcp/finance-mcp/tools.mjs)、[字段校验](../06-workbench/server/schema-validation.mjs)和 [HTTP 适配](../05-reconstruction/codex/mcp/finance-mcp/backend.mjs)分工。真实入口见 [stdio 正反例](../06-workbench/test/mcp-listed-contracts.test.mjs)和[四宿主测试](../06-workbench/test/finance-host-config.test.mjs)。
+- [工具总表](../05-reconstruction/codex/mcp/finance-mcp/tools.mjs)包含供 direct 选取的可用项及兼容声明。[本机业务合同](../05-reconstruction/codex/mcp/finance-mcp/direct-tools.mjs)与[字段校验](../06-workbench/server/schema-validation.mjs)定义输入结构，[后端适配](../05-reconstruction/codex/mcp/finance-mcp/backend.mjs)统一检查 HTTP 和内置查询目录的模型信封。真实入口见 [stdio 正反例](../06-workbench/test/mcp-listed-contracts.test.mjs)和[四宿主测试](../06-workbench/test/finance-host-config.test.mjs)。
 - `skills_read` 和 `resources/read` 共同使用[随包清单](../06-workbench/server/finance-skill-assets.mjs)。[财税 Skill](../plugins/finance/README.md)提供业务任务入口，支持通过登记的旧资源名继续读包内参考。
 - 工程与验收依据见[Agent 工程规范](AGENT-TOOL-DESIGN.md)，跨模块引用见[direct 依赖体检](REPOSITORY-DEPENDENCIES.md)。
 - [合成旧账示例](../05-reconstruction/examples/legacy-book/)与[转换工具](../05-reconstruction/tools/xlsx-to-csv.py)支持迁入历史账务。

@@ -3,7 +3,7 @@
   "version": "0.4.0",
   "private": true,
   "type": "module",
-  "description": "记账 + 报表工作台（有数云财税工作台业务域复刻 MVP）",
+  "description": "中国财税 Agent 的本机工作台，提供账套、会计核算、银行对账、税费测算与报表服务",
   "engines": {
     "node": ">=22.5.0"
   },

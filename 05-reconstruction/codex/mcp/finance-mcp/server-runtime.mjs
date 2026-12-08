@@ -1,15 +1,12 @@
 #!/usr/bin/env node
 /**
- * finance-mcp — 财税工作台 MCP Server（stdio）
+ * 中国财税 Agent 的 direct stdio 服务，由 server.mjs 拉起。
  *
- * 工具契约见 tools.mjs；默认 direct 工具面直接调用业务，自动记录每次调用：
- *   - skills_list / skills_read：本进程读取本机 Skill 资源；
- *   - finance_* 新业务工具：直接复用固定核算模块，输出模型受限摘要和本机人读底稿；
- *   - 其他工具：经 backend.mjs 转发 HTTP，普通财务工具走模型摘要通道，税务/目录走既有通道。
- * 原则：工具描述与调用结果必须真实——未实现的工具返回 isError，绝不伪装成功。
- *
- * 运行：node server.mjs   （由 Codex config.toml 以 stdio 方式拉起）
- * 后端：FINANCE_API_BASE，默认 http://127.0.0.1:8787
+ * direct-tool-catalog.mjs 选择可发现、可调用的工具。每次 tools/call 通过
+ * withFinanceCall 记录输入与结果，执行前校验工具合同和会话绑定。
+ * 技能从随包资源读取。DIRECT_TOOL_NAMES 经工作台内部门面调用本机业务。
+ * 启用内置后端且工作区匹配时，finance_query_catalog 在本进程执行。
+ * 其余可调用的账务工具经 backend.mjs 请求 FINANCE_API_BASE 的模型投影接口。
  */
 import { createInterface } from "node:readline";
 import { readFileSync, existsSync, openSync, closeSync, fstatSync, lstatSync, readSync, realpathSync, constants } from "node:fs";
@@ -37,7 +34,7 @@ const {
   needsBoundQuery, retainDirectMethodProjection,
 } = await loadFinanceMcpService();
 
-// 已生成的工作区仍可显式断言 direct。旧配置留在独立仓库。
+// 当前服务接受 direct。未设置 profile 时也使用该工具面。
 if ((process.env.FINANCE_MCP_PROFILE ?? 'direct') !== 'direct') {
   throw new Error('finance_mcp_profile_invalid: use the direct host configuration');
 }
@@ -65,7 +62,7 @@ function sameHostPath(configured, actual) {
   }
 }
 
-// 启动配置与工作区同时选中内置执行才启用。旧工作区、自定义端点和鉴权沿用原调用。
+// 内置查询目录要求进程与工作区都选中 builtin，且后端地址、账库、会话一致，未配置令牌。
 async function workspaceUsesBuiltinBackend(env) {
   if (env.FINANCE_MODEL_BACKEND !== 'builtin' || !env.FINANCE_API_BASE || env.FINANCE_API_TOKEN) return false;
   if (!isAbsolute(env.FINANCE_BUSINESS_SESSION ?? '') || !isAbsolute(env.FINANCE_DATABASE_PATH ?? '')) return false;
@@ -101,7 +98,7 @@ const catalogView = {canonicalQueryCatalog: process.env.FINANCE_QUERY_DISCOVERY 
 const CALLABLE_TOOL_NAMES = new Set(directTools.filter(availableForRole).map(t => t.name));
 
 // Claude Code 会过滤根带组合关键字的工具。恒真的 if 使 then 中的原约束仍对整个参数对象生效。
-// 只调整 tools/list 的展示；tools/call 和嵌套原生调用继续按 TOOL_BY_NAME 的原合同校验。
+// tools/list 调整 schema 的表达形式，tools/call 及嵌套调用按 TOOL_BY_NAME 校验。
 function listedTool({name, description, inputSchema, annotations}) {
   if(reviewOnly&&name==='finance_period_review'){
     description='用 delivery.reviewVersion 复算指定送审版，{delivery:{}} 核最近送审版。返回 package 且 outstanding=0 即结束并交会计。仅 blocked 时按队列中的 issue 取证，按 role 接返工。';
@@ -222,7 +219,7 @@ function preflightTool(name,args={}) {
   if (!CALLABLE_TOOL_NAMES.has(name)) throw new ToolCallError('tool_not_available', 'tool_not_available');
   if(reviewOnly&&name==='finance_period_review'&&!args?.delivery)throw new ToolCallError('invalid_arguments','invalid_arguments');
 
-  // schema 前置拒绝：只回字段名 / 枚举常量，不四显调用参数值。
+  // 参数校验失败时仅返回合同字段和固定诊断。
   const problems = validateArgs(spec.inputSchema, args);
   const domainProblems=hasDomainManagedSources(name)||name==='finance_rules'?validateSchemaValue(spec.inputSchema,args):undefined;
   if (problems.length||domainProblems?.length) {
@@ -271,7 +268,7 @@ async function callTool(name, args = {}, executionOptions={}) {
     const location = skillLocation(args.resource);
     return {resource:args.resource, ...(location.resolvedResource && {resolvedResource:location.resolvedResource}), markdown:readSkill(location)};
   }
-  // ---- legacy_book_import：本机路径读盘 + 默认预检 ----
+  // 按本机绑定核对账务查询的范围，再准备待分派参数。
   const payload = { ...args };
   const scopedView = needsBoundQuery(name,args);
   if (scopedView || (name === 'finance_query' && args.nodeId === 'voucher.detail')) {
@@ -284,6 +281,7 @@ async function callTool(name, args = {}, executionOptions={}) {
       executionOptions = {...executionOptions,expectedScope:binding.scope};
     }
   }
+  // 路径形式的旧账输入由 MCP 读取 CSV，两种导入均默认预检。
   if (name === "legacy_book_import" || name === "book_import_incremental") {
     if (args.paths && typeof args.paths === "object") {
       try {
@@ -302,7 +300,7 @@ async function callTool(name, args = {}, executionOptions={}) {
     payload.dryRun = args.dryRun === false ? false : true;
   }
 
-  // 普通财务工具 → 固定模型通道（返回已校验信封）；税务 / 目录 → 既有原始通道。
+  // 正式更正现场的账务查询和写入随请求核对工作台的实际账套身份。
   if (process.env.FINANCE_CORRECTION_SOURCE_DIGEST
       && MODEL_PLAIN_TOOL_NAMES.includes(name) && payload.accountSetId !== undefined) {
     const binding = resolveBusinessSessionBinding();
@@ -320,7 +318,7 @@ async function callTool(name, args = {}, executionOptions={}) {
   if (result && typeof result === "object" && result.not_implemented === true) {
     throw new ToolCallError("not_implemented", "not_implemented", { tool: spec.name });
   }
-  // HTTP 已校验完整运行时目录。按本工作区的发现设置生成实际记录和返回的目录。
+  // 内置和 HTTP 的目录均已通过信封校验，再按工作区的发现设置生成回执。
   if (name === "finance_query_catalog" && catalogView.canonicalQueryCatalog && result.ok && result.catalog) {
     return {
       ...result,

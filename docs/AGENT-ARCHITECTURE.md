@@ -1,10 +1,29 @@
 # 中国财税 Agent：直接业务调用与自动记录
 
-既有业务 Skill 采用 Anthropic 官方插件的任务说明、输入资料、处理步骤、检查清单与输出格式；账套口径由各宿主读写同一份本机 Markdown。中国税会算法、账库与调用记录属于本项目后端实现；上游方法不是中国税法依据或准确率背书。
+本项目面向在本机为多家企业工作的单个操作者，每家企业使用独立账套。本机工作台实现会计、税费、报表和 SQLite 账库。中文 Skill 引导 Agent 选用业务工具，借鉴 Anthropic 插件的任务和交付组织方式。税费适用性按实际规则、期间和业务资料核对。[技能来源与许可](../plugins/finance/SOURCES.md)
 
 正式做账现场可在生成宿主时委托普通凭证自主更正。[自主更正](../plugins/finance/skills/reconciliation/references/voucher-correction.md)将委托时选定的原件、实际绑定账套和账期带入本机校验。成功回执及账簿读回支持接续重算；只读核对和报表测算仍可独立使用。
 
 ## 正常调用链
+
+四种宿主管理本机文件权限，并通过 `server.mjs` 启动 direct stdio 服务。`server-runtime.mjs` 从实际开放清单构造 `tools/list`，在 `tools/call` 校验入参和账套绑定，并用 `withFinanceCall` 保存调用和结果。[stdio 运行时](../05-reconstruction/codex/mcp/finance-mcp/server-runtime.mjs) · [调用记录](../06-workbench/server/finance-call-chain.mjs)
+
+账前核对、税费底稿、专项计算、期间复核和已授权的普通凭证更正经 `finance-mcp-facade.mjs` 调用本机业务模块。`finance_query_catalog` 在明确选用内置后端、账库和会话匹配且无令牌时在同进程执行。其余经工作台查询账簿、校验凭证或执行写账的工具走 `/agent/model-tools/`，MCP 校验其投影信封。工作台页面使用自己的 HTTP 路由。[内部门面](../06-workbench/server/finance-mcp-facade.mjs) · [内置查询目录](../06-workbench/server/finance-builtin-query-catalog.mjs) · [HTTP 适配](../05-reconstruction/codex/mcp/finance-mcp/backend.mjs)
+
+```mermaid
+flowchart TD
+  U[业务目标与获准原件] --> A[Pi / Claude Code / dsh / ZCode]
+  S[按需加载中文 Skill] --> A
+  A --> M[direct MCP stdio]
+  M --> F[工作台内部门面]
+  F --> B[本机底稿、税费、计算与复核]
+  F --> C[符合条件时读取内置查询目录]
+  M --> H[工作台 HTTP 模型接口]
+  H --> N[凭证、账簿及报表查询]
+  B --> D[本机账库与业务底稿]
+  N --> D
+  M --> R[本机调用记录与产物索引]
+```
 
 四宿主的 15 个银行 MCP 工具已暂停。按旧名调用返回 `tool_not_available`。工作台签发的银行 `draftRef` 由该工作台验证和消费。本机银行 CLI 支持结单文件预览与确认导入，工作台可按流水编号核对结果。[银行工具登记](../05-reconstruction/codex/mcp/finance-mcp/tools.mjs) · [银行 CLI](../06-workbench/scripts/bank-reconcile.mjs)
 
@@ -76,7 +95,7 @@ node scripts/bank-reconcile.mjs import-preview --db 'D:/账务/workbench.db' --a
 
 `.xlsx` 使用工作台自带的 JavaScript 依赖。`.xls` 需要本机 Python 与 `xlrd`，PDF 和图片使用本机 Python、`pdfplumber`、`pypdfium2` 和 Pillow。照片及扫描页还需可用的本机 OCR 语言包。可用 `FINANCE_PYTHON_PATH` 指定已安装依赖的 Python。
 
-MCP 通过工作台内部门面取得工具合同与业务分派。显式选择内置后端的宿主在本机执行 `finance_query_catalog`，复用工作台的目录投影并记录操作号。Web 继续从自己的 HTTP 入口提供服务。其余未迁移工具和自定义后端保留原通道。旧信封入口和业务记忆共用校验实现，写后刷新仍由成功的原生写入触发。[内部门面](../06-workbench/server/finance-mcp-facade.mjs) · [目录执行](../06-workbench/server/finance-builtin-query-catalog.mjs) · [后端适配器](../05-reconstruction/codex/mcp/finance-mcp/backend.mjs)
+### 整期交付
 
 已绑定整期工作区用 `finance_period_review({delivery:{}})` 一次送审。服务从 SQLite 一致性快照读取已过账分录、库存和税费，重开 `outputs/` 并核授权原件。版本随账库、文件和规则变化。返工按角色与同类诊断归集，首屏有界，按版本、问题及偏移取证，重提自动复验。连续两次返工没有新依据且证据仍相同的项目转负责人。通过三项检查后在 `reviewed/<version>/` 原子发布可打开的本机复核包；账务签认由会计完成。
 
@@ -88,23 +107,6 @@ MCP 通过工作台内部门面取得工具合同与业务分派。显式选择�
 
 MCP 的 `tools/list` 将根层的组合约束放入恒真条件的 `then` 中。Claude Code 2.1.309 因此可以发现含分支的工具，客户端也可校验原有的分支必填、互斥条件及取值范围。`tools/call` 按对应 profile、原始输入合同和账套委托执行。[MCP 工具协议](https://modelcontextprotocol.io/specification/2025-06-18/server/tools) · [JSON Schema 条件校验](https://json-schema.org/understanding-json-schema/reference/conditionals)
 
-```mermaid
-flowchart TD
-  U[业务目标与获准原件] --> A[Pi / Claude Code / dsh / ZCode]
-  S[按需加载中国化 Skill] --> A
-  A --> M[原生 MCP：具体业务工具与输入合同]
-  A --> C[宿主已授权文件及脚本能力]
-  C --> O[本机整理件及原件引用]
-  O --> M
-  M --> G[通用脚本实际执行与自动记录]
-  G --> P[独立派生账表和计算记录索引]
-  M --> B[本机会计、税费、报表与对账模块]
-  B --> D[账库与完整业务底稿]
-  M --> R[自动保存调用输入、结果、错误与证据索引]
-  D --> V[账本金额、凭证计算、规则依据]
-  R -.异常按需深查.-> V
-```
-
 Agent 根据目标自主调查与选择工具；后台没有为它建立新的来源登记、事实登记、请求事实或任务 DAG。一次只读核对不要求先完成整套记账流程。正式写入继续调用原生会计能力，并保留人审、期间、防重复和结果未知时核查原操作等已有控制。
 
 新生成的四宿主工作区通过 `finance_query` 的 `ledger.general` 查询科目明细账。旧工作区仍列出 `ledger_query`，保存的旧调用和会计方法沿用原有的参数、作用域校验和回执。
@@ -114,8 +116,8 @@ Agent 根据目标自主调查与选择工具；后台没有为它建立新的�
 | 入口 | 实现 | 职责 |
 |---|---|---|
 | Skill 与宿主 | `plugins/finance/skills/`、`05-reconstruction/codex/hosts/`、Pi `finance-direct.ts` | 业务方法与按需披露，选择计算载体与业务方法，明确规则来源和适用性 |
-| 财税 MCP | `mcp/finance-mcp/server.mjs`、`direct-tools.mjs`、`direct-tool-catalog.mjs` | 默认 direct 工具面、输入校验、真实模块分派、模型投影 |
-| 原生业务 | `06-workbench/server/direct-finance.mjs`、`agency-business.mjs`、`accounting.mjs` | 已支持的底稿/税费/凭证/账簿/报表计算与受控写入 |
+| 财税 MCP | [`05-reconstruction/codex/mcp/finance-mcp/`](../05-reconstruction/codex/mcp/finance-mcp/) | stdio 启动、工具发现、参数校验、调用记录与模型回执 |
+| 本机业务 | [`finance-mcp-facade.mjs`](../06-workbench/server/finance-mcp-facade.mjs)、[`direct-finance.mjs`](../06-workbench/server/direct-finance.mjs)、[`accounting.mjs`](../06-workbench/server/accounting.mjs) | 提供业务接线、底稿与税费计算、凭证和账簿、报表与受控写入 |
 
 工作台原有 `agent-tools.mjs` 入口从 `agent-tools-raw.mjs` 导出原生工具。模型调用按需加载 `finance-model-entry.mjs`，该入口复用原生执行，签发、读取与撤销本机引用共用同一进程内的引用池。
 

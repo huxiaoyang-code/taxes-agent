@@ -1,17 +1,12 @@
 /**
- * backend.mjs — 财税工具的后端适配器
+ * 为 direct 适配内置查询目录与工作台 HTTP 接口。
  *
- * 两条固定通道（LOCAL-08）：
- *   - 普通财务工具：`POST {FINANCE_API_BASE}/agent/model-tools/{toolName}`，只接受模型投影信封；
- *   - 税务 / 目录工具：`POST {FINANCE_API_BASE}/agent/tools/{toolName}`，既有输入 / 输出 / 错误不变。
+ * MODEL_PLAIN_TOOL_NAMES 通过 POST /agent/model-tools/{toolName} 获取模型投影信封。
+ * 内置 finance_query_catalog 复用同一信封校验。传输或信封校验失败直接返回模型通道错误。
+ * /agent/tools/{toolName} 是本机兼容接口，可返回原生结果。
  *
- * 普通财务工具**不允许**在参数错误、HTTP 失败或响应不符合信封时回退到 `/agent/tools/*`：
- * 那条本机兼容通道会返回业务原文，回退即等于绕过输出边界。
- *
- * 环境变量：
- *   FINANCE_API_BASE        后端地址，默认 http://127.0.0.1:8787
- *   FINANCE_API_TOKEN       可选 Bearer Token
- *   FINANCE_API_TIMEOUT_MS  单次请求超时，默认 15000
+ * FINANCE_API_BASE 默认 http://127.0.0.1:8787，可选 FINANCE_API_TOKEN。
+ * FINANCE_API_TIMEOUT_MS 默认 15000 毫秒。特定税务兼容请求使用各自的超时。
  */
 import {
   parseModelEnvelope,
@@ -80,7 +75,7 @@ export async function callBuiltinQueryCatalog(args, options) {
   try {
     result = await callBuiltinFinanceQueryCatalog(args, options);
   } catch {
-    // 旧路将工作台的身份拒绝和内部错误投影为同一固定码。
+    // 与 HTTP 模型通道一致，身份拒绝和内部异常使用同一个固定失败码。
     throw modelFailure('backend_http_error', false);
   }
   return checkedModelResult('finance_query_catalog', args, validateModelEnvelope(result), false);
@@ -113,7 +108,7 @@ export async function callBackend(name, args, catalog, options={}) {
       method: "POST",
       headers: {
         "content-type": "application/json",
-        // 仅本机方法执行器注入实际现库身份；不从模型参数推导此凭据/范围。
+        // 仅转发运行时已核实的账库、企业和账套范围。
         ...(modelMode&&options.expectedScope?{
           'X-Workbench-Expected-Database-Instance':encodeURIComponent(options.expectedScope.databaseInstanceId),
           'X-Workbench-Expected-Enterprise-Key':encodeURIComponent(options.expectedScope.enterpriseKey),

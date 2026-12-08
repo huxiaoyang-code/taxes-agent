@@ -1,14 +1,7 @@
 /**
- * tools.mjs — finance-mcp 的工具契约（名称、描述、参数 schema、真实可用状态）
- *
- * 这里同时承担两件事：
- *   1) 向 MCP 客户端公布工具清单与 JSON Schema；
- *   2) 对入参做最小运行时校验，避免把明显无效的调用转发给后端。
- *
- * 可用状态分三档：
- *   - available   ：本地后端已实现，可真实完成业务；
- *   - limited     ：可调用但行为受限（例如 update_plan 只回显、不持久化）；
- *   - unavailable ：当前宿主未开放，按名调用时返回 isError。
+ * 财税工具的总契约和参数初验。direct-tool-catalog.mjs 在总表中选取实际开放的工具。
+ * available 表示本机有对应的处理入口，执行仍取决于实现、资料和授权。
+ * limited 用于行为受限的旧入口，unavailable 用于保留名称的未实现功能。
  */
 import { TAX_TOOLS } from "./tax-tools.mjs";
 import { PAGE_LIMIT, loadFinanceMcpCatalog } from '../../../../06-workbench/server/finance-mcp-facade.mjs';
@@ -243,7 +236,7 @@ const BACKEND_TOOLS = [
     obj({ accountSetId: ACCOUNT_SET_ID, code: { type: "string", description: "科目编码" }, period: PERIOD },
       ["accountSetId", "code", "period"]), "local"),
 
-  // ---- 后端已有、本轮正式注册（本地扩展，非原站契约工具）----
+  // ---- 本机工作台的扩展工具 ----
   available("asset_list", "列出固定资产/无形资产卡片及已计提金额（含补项期初累计、可计提额、剩余额与未入账登记状态）。",
     obj({ accountSetId: ACCOUNT_SET_ID }, ["accountSetId"]), "local"),
   available("asset_create", "新增固定资产/无形资产卡片。可显式登记 acquired_period（取得/入账期间，不臆造日期）、opening_accumulated（历史期初累计）、ledger_status=pending_purchase_voucher + ledger_note（本机“尚未入固定资产账”显式登记）。新增卡片会改变受影响期间的核对 / 计提事实：已封账期间、或后续已过账普通损益结转时明确拒绝并给撤销顺序（asset_card_affects_closed_period / later_profit_carryforward_depends_on_period）。pending_purchase_voucher **不是**原值差异豁免：登记后仍要求总账原值一致，且不得计提。",
@@ -278,12 +271,12 @@ const BACKEND_TOOLS = [
   available("carry_forward_profit", "按持久 profile 角色结转本期损益（小企3103、企业4103）；yearEnd=true 时结转到未分配利润（小企3104、企业4104）。普通结转读取截至本期的累计损益余额，因此更晚期间已有已过账结转时，前期写入会被拒绝（later_profit_carryforward_depends_on_period），需按倒序撤销后重做。",
     obj({ accountSetId: ACCOUNT_SET_ID, period: PERIOD, yearEnd: { type: "boolean" } }, ["accountSetId", "period"]), "local"),
 
-  // ---- 兼容入口：行为受限，但不谎报 ----
+  // ---- 仅回状态的计划兼容入口 ----
   limited("update_plan", "更新处理计划。本地分支不持久化，模型通道只回状态与条数（不回显计划文本），返回 persisted=false。",
     obj({ plan: { type: "array", description: "计划步骤数组（只计条数，不回显内容）" } })),
 ];
 
-/** 原站契约内、本地未实现的工具：保留名称，调用返回 isError。 */
+/** 保留的兼容工具名。当前列表标为 unavailable，未进入 direct 工具面。 */
 const PLACEHOLDER_TOOLS = [
   ["invoice_collect", "采集发票（未实现：需对接发票数据源）"],
   ["invoice_file", "获取发票原件（未实现：需对接发票数据源）"],
@@ -364,7 +357,7 @@ const CATALOG_TOOLS = [
     "列出结果分类枚举与分类规则（供 Agent 解释结论口径）。", obj({}), "local"),
 ];
 
-/** 纯本地工具（不经后端）。 */
+/** 财务查询目录与随包业务技能的工具声明。 */
 const LOCAL_TOOLS = [
   available("finance_query_catalog", "列出可用、未实现及本地扩展的财务查询 nodeId 与计数。查询已过账凭证用 voucher.generated.list。", obj({}), "local"),
   available("skills_list", "按业务查技能名称、适用场景和资源路径。新版 direct 首次只列业务入口；需要查辅助参考、模板或旧名称时选完整目录。", obj({
@@ -375,9 +368,9 @@ const LOCAL_TOOLS = [
 ];
 
 /**
- * LOCAL-08：普通财务工具固定走模型投影通道（`POST /agent/model-tools/<name>`）。
- * 这里是与 `06-workbench/server/finance-model-adapter.mjs` 交叉核对的 MCP 侧登记表；
- * 税务 / 目录工具与 skills 资源工具**不在**此列，仍走既有 `/agent/tools/*` 或本地资源读取。
+ * 以下工具使用模型投影信封，与工作台 finance-model-adapter.mjs 的合同对应。
+ * finance_query_catalog 可走内置后端，其余已开放的条目走 /agent/model-tools/<name>。
+ * 实际可发现和可调用的条目由 direct-tool-catalog.mjs 筛选。
  */
 export const MODEL_PLAIN_TOOL_NAMES = Object.freeze([
   "bank_accounts", "bank_import_preview", "bank_batches", "bank_transactions", "bank_ambiguities", "bank_candidates", "bank_matches", "bank_status", "bank_audit", "bank_account_register", "bank_import", "bank_ambiguity_resolve", "bank_confirm", "bank_cancel", "bank_reconcile",
@@ -417,16 +410,16 @@ export const TOOLS = [...DIRECT_TOOLS, ...LOCAL_TOOLS, ...CATALOG_TOOLS, ...BACK
   .map(t=>!hasDomainManagedSources(t.name)&&(MODEL_PLAIN_TOOL_SET.has(t.name)||DIRECT_TOOLS.some(d=>d.name===t.name))?({...t,inputSchema:{...t.inputSchema,properties:{...t.inputSchema.properties,businessEvidence:{...BUSINESS_EVIDENCE_SCHEMA,description:'业务原件字段如何成为本次参数：中文表头/位置、处理方法与规则选择。调用前自动实读留证，不是事后审计日志。'}}}}):t);
 export const TOOL_BY_NAME = new Map(TOOLS.map((t) => [t.name, t]));
 
-/** 本地自己处理、不转发后端的工具（仅资源类；普通财务工具已固定走模型通道）。 */
+/** 由 MCP 进程读取随包资源的工具。 */
 export const LOCAL_ONLY = new Set(["skills_list", "skills_read"]);
 
-/** 目录工具必须走后端（server/agent-tools.mjs 的执行层），这里显式登记以禁止本地伪实现。 */
+/** 工作台税务接口资料目录的兼容工具名。 */
 export const CATALOG_TOOL_NAMES = CATALOG_TOOLS.map((t) => t.name);
 
 // ---------------------------------------------------------------- 查询能力可用性
 /**
- * 原站 21 项查询能力的本地真实状态。
- * 未列出的 nodeId（且不在 LOCAL_QUERY 中）一律视为“未知能力”，报错而不是静默。
+ * 既有查询节点的兼容状态。queryStatus 为表中节点保留 origin=upstream，
+ * 本地扩展节点沿用 origin=local，未登记的 nodeId 返回 null。
  */
 const UNIMPLEMENTED_QUERIES = {
   "enterprise_account.bank": "银行账户数据源未接入",
@@ -453,7 +446,7 @@ const IMPLEMENTED_QUERIES = {
   "report.cash_flow_statement": { requiresPeriod: true },
   "period_end.summary": { requiresPeriod: true },
 };
-/** 本地扩展的查询能力：单列，不混入原站证据。 */
+/** 追加的本机查询节点，使用 origin=local。 */
 export const LOCAL_QUERIES = {
   "report.trial_balance": { label: "查询试算平衡", requiresPeriod: true },
   "ledger.general": { label: "查询科目明细账", requiresPeriod: true, requiresCode: true },

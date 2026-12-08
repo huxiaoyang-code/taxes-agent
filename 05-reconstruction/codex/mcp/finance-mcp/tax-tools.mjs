@@ -1,13 +1,7 @@
 /**
- * tax-tools.mjs — 全国电子税务局适配层的 MCP 工具契约
- *
- * 第一期只预留接口：这些工具在后端注册表（06-workbench/server/agent-tools.mjs）里已经实现，
- * 但默认没有任何地区适配器被注册，因此登录类调用会返回结构化「未接入」错误，
- * 不会伪造会话或返回假数据。专用浏览器工具可打开官方登录窗口并发起固定只读请求，
- * 但只返回结构摘要，不代表已验证业务适配器。
- *
- * 契约状态用 available（本地已实现该接口），origin 用 local（本地扩展，不在原站 catalog 内）。
- * 「是否已接入某地区」由 tax_regions / tax_capabilities 的真实返回值表达，不写死在这里。
+ * 本机工作台的税务适配工具契约。direct 的发现和调用范围由 direct-tool-catalog.mjs 决定。
+ * 区域接入和授权状态根据 tax_regions、tax_capabilities 及实际会话回执确认。
+ * 专用浏览器提供人工登录窗口与只读结构诊断。可用的本机处理函数以工作台注册表为准。
  */
 
 const obj = (properties, required = []) => ({ type: "object", properties, required });
