@@ -2,7 +2,7 @@ import { loadFinanceMcpCatalog } from '../../../../06-workbench/server/finance-m
 const {
   MATERIAL_PROPERTIES, MATERIAL_CHOICE, FINANCE_RULES_INPUT_SCHEMA, FINANCE_SUMMARY_INPUT_SCHEMA,
   CALCULATION_SCHEMA, PREBOOK_TOOL_SCHEMA, FINANCE_PERIOD_REVIEW_SCHEMA, BUSINESS_MEMORY_SCHEMAS,
-  BUSINESS_BASELINE_SCHEMAS, VAT_HANDOFF_SCHEMA, VAT_PLANNING_SCHEMA, VOUCHER_CORRECTION_SCHEMA,
+  BUSINESS_BASELINE_SCHEMAS, VAT_HANDOFF_SCHEMA, VAT_PLANNING_SCHEMA, VOUCHER_CORRECTION_SCHEMA, REPORT_TRACE_SCHEMA,
 } = await loadFinanceMcpCatalog();
 const str={type:'string',minLength:1};
 const spec=(name,description,properties={},required=[],extra={})=>({name,description,status:'available',origin:'local',inputSchema:{type:'object',additionalProperties:false,properties,required,...extra},annotations:{readOnlyHint:true,destructiveHint:false,openWorldHint:false,idempotentHint:true}});
@@ -25,6 +25,7 @@ export const DIRECT_TOOLS=[
  {...spec('finance_prebook_review','按 Agent 已整理的观察核对上期账与本期采购、库存、进销项和资金，生成老板问询及交接资料。覆盖两类纳税人的普通增值税条件试算。finance_record_contract(recordType=prebook) 提供 inputPath 和可选 repliesPath 对应的本机 JSON 合同。两份文件放在 FINANCE_AUDIT_DIR/agent-materials。'),inputSchema:PREBOOK_TOOL_SCHEMA},
  {name:'finance_calculation_run',description:'执行获授权的本机 Python 或 JavaScript 计算，记录实际脚本、输入快照、输出及失败。sources 各项用获准 path。script 接收输入 JSON 路径（Python sys.argv[1]、JavaScript process.argv[2]），其中含 parameters、sources[].snapshotPath、outputDir。结果写 outputDir。脚本按当前用户权限执行，原件、账库和凭据按已有授权管理。可选 reviewCard 渲染 quarter-ledger/v1 中文卡片。',status:'available',origin:'local',inputSchema:CALCULATION_SCHEMA,annotations:{readOnlyHint:false,destructiveHint:true,openWorldHint:true,idempotentHint:false}},
  spec('finance_workpaper_details','凭底稿引用从本机审计记录跨会话分页读取固定业务投影：逐笔凭证草稿、库存层和退货成本。校验原件、工件版本及目标账套，不读取任意文件，不自动记账。',{target:MATERIAL_PROPERTIES.target,artifactRef:str,section:{enum:['vouchers','inventory','return_costs']},offset:{type:'integer',minimum:0},limit:{type:'integer',minimum:1,maximum:50}},['target','artifactRef','section']),
+ {...spec('finance_report_trace','查询已生成财务报表金额或指定凭证分录字段。action=cell 给账套、月份、表式 kind、行 row、列 column，沿版本和 nextOffset 分页；季度用 edition=quarterly，明细月份列用 YYYY-MM。action=voucher_field 给凭证ID，或给字号及可选月份，再指定 lineNo、field。两种查询均可一步传 depth=explain、verify 或 recalculate，并保留历史缺件。'),inputSchema:REPORT_TRACE_SCHEMA},
  spec('finance_quarter_review','从实际账库同一只读快照生成中文完整季度账表及参数复核报告，包含科目余额、利润、资产负债、现金流和原件表头映射；不记账、不认定人工批准。',{target:{type:'object',additionalProperties:false,required:['accountSetId','period'],properties:{accountSetId:{type:'integer',minimum:1},period:{type:'string',pattern:'^202[67]-(03|06|09|12)$'}}}},['target']),
  { ...spec('finance_tax_summary_calculate','依据精确来源绑定的税务汇总数据进行独立条件试算；先用finance_record_contract(recordType=tax_summary)读取支持分支和字段。不证明完整账务、资格真实性或申报完成。'),inputSchema:FINANCE_SUMMARY_INPUT_SCHEMA },
  spec('finance_record_contract','按需查看业务输入合同。recordType=baseline 或 prebook 提供 Agent 本机观察的接收合同，tax_summary 提供税务汇总合同。其余原生类型披露字段与规则。示例仅说明字段形状。',{recordType:{type:'string',pattern:'^[a-z][a-z0-9_]{0,79}$'}}),

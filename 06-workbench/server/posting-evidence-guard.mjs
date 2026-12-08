@@ -10,6 +10,8 @@ import {auditCanonicalDigest,auditResultDigest} from './local-audit.mjs';
 import { captureBusinessEvidence } from './business-evidence.mjs';
 import { currentRequestMetadata, currentDomainOperationMetadata, operationErrorEvidence, markOperationOutcomeUnknown } from './local-audit-coordinator.mjs';
 
+import { saveTraceVoucherBasis } from './report-trace-basis.mjs';
+
 const active = new AsyncLocalStorage(), failures = new WeakMap(), databaseFiles = new WeakMap();
 export function registerPostingDatabase(db){if(!databaseFiles.has(db))databaseFiles.set(db,db.prepare('PRAGMA database_list').all().find(r=>r.name==='main')?.file);}
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -144,6 +146,14 @@ export function inspectPosting(db,setId,v,{formal=false,voucherId,derived=null}=
   const postingEvidenceDigest=captured?.mappings?.length?hash(captured):null;
   return {status:issues.length&&!approval?'needs_review':'checked',attemptId:attempt.id,issues,postingEvidenceDigest,...(approval?{approval}:{})};
 }
+// 随实际成功写入索引已采用的证据。失败、审批待办及幂等重放均不会创建分录依据。
+export function recordPostingTrace(db, setId, voucherId, stage, sourceRoot = process.env.FINANCE_SOURCE_ROOT) {
+  const attempt = active.getStore();
+  saveTraceVoucherBasis(db, setId, voucherId, attempt?.captured, {
+    stage, sourceRoot, attemptId: attempt?.id, operation: currentDomainOperationMetadata(db),
+  });
+}
+
 export function withPostingAttempt(db,setId,action,input,fn) {
   if(active.getStore())return fn();
   let attempt;

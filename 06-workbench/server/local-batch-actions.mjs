@@ -733,7 +733,7 @@ export function executeCloseStage(ctx) {
 
 // ---------------------------------------------------------------- reports（DTO 快照）
 /**
- * 在**一个只读事务**内为某 item + period 生成全部请求的 DTO / CSV，并绑定当时业务证据 hash，
+ * 在同一账簿事务内为一个账套的指定月份生成全部请求的 DTO / CSV，保存追溯快照并绑定业务证据摘要。
  * 立即释放事务。渲染（XLSX / PDF）随后在 worker 线程完成，主线程不持有数据库写事务。
  */
 export function buildReportSnapshots({ item, period, reports }) {
@@ -747,7 +747,13 @@ export function buildReportSnapshots({ item, period, reports }) {
     for (const report of reports) {
       const options = { kind: report.kind, period, format: "csv" };
       if (report.kind === "ledger") options.code = report.code;
-      const built = buildReportExport(setId, options);
+      const saved = getSnapshot(db, { itemId: item.id, period, kind: report.kind });
+      const priorVersion = saved ? safeParse(saved.dto_json).traceVersion : undefined;
+      const replay = saved?.business_hash === businessHash
+        ? buildReportExport(setId, options, { capture: false, version: priorVersion, traceInFile: false }) : null;
+      const sameSnapshot = replay && sha256(JSON.stringify(replay.report)) === saved.dto_hash && sha256(replay.body) === saved.csv_hash;
+      // 原件损坏之后的同一报表阶段可按同版重渲染；新生成的随机版号不能使回执过期。
+      const built = sameSnapshot ? replay : buildReportExport(setId, options, { traceInFile: false });
       if(built.report.reportStatus?.status==='incomplete')throw domainError('report_incomplete');
       const dtoJson = JSON.stringify(built.report);
       list.push({
@@ -1049,7 +1055,7 @@ export function verifyRestoreReportRebuild({item,stage}) {
   const inputs=verifyReportInputEvidence({item,period:stage.period});if(!inputs.ok)return inputs;
   const source=verifyReportSourceEvidence({item,period:stage.period});if(!source.ok)return source;
   const options={kind:spec.kind,period:stage.period,format:'csv'};if(spec.kind==='ledger')options.code=spec.code;
-  const current=buildReportExport(item.account_set_id,options);
+  const current=buildReportExport(item.account_set_id,options,{capture:false,version:safeParse(snapshot.dto_json).traceVersion,traceInFile:false});
   if(reportBusinessDigest(db,item.account_set_id,stage.period)!==snapshot.business_hash||sha256(JSON.stringify(current.report))!==snapshot.dto_hash||sha256(current.body)!==snapshot.csv_hash)return {ok:false,reason:'restore_report_evidence_changed'};
   effectiveOutputRoot(db,rows.job);return {ok:true};
  }catch{return {ok:false,reason:'restore_report_evidence_changed'};}

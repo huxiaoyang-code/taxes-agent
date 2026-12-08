@@ -733,7 +733,7 @@ async function renderAndPublish({ task, job, lock, jobResources, attempt, instan
     contentType = "text/csv; charset=utf-8";
     renderStarted = performance.timeOrigin + performance.now();
   } else {
-    const dto = JSON.parse(snapshot.dto_json);
+    const { traceVersion, ...dto } = JSON.parse(snapshot.dto_json);
     const rendered = await pool.run({ dto, format: spec.format });
     bytes = rendered.buffer;
     workerThreadId = rendered.threadId;

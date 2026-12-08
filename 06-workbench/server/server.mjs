@@ -8,6 +8,7 @@ import { extname, join, dirname, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import * as A from "./accounting.mjs";
 import { getImportBatch, importIncremental } from "./import-incremental.mjs";
+import { serveReportTrace } from './report-trace-http.mjs';
 import { buildOfficeExport } from "./report-office-export.mjs";
 import { listTaxReportTemplates, assessTaxReportReadiness, buildTaxReportExport } from "./tax-report-format.mjs";
 import { listAccountingProfiles } from "./accounting-profiles.mjs";
@@ -89,6 +90,7 @@ const AUX_IMPORT_CODES = new Set("aux_import_busy aux_import_failed account_set_
 async function api(req, res, url, m) {
   const p = url.pathname;
   let match;
+  if (serveReportTrace({ req, res, url, db, sendJson: json, attachmentName })) return;
 
   if (p === "/api/business-baseline/materials") {
     if(m!=="POST")return json(res,405,{error:'method_not_allowed'});
@@ -175,7 +177,9 @@ async function api(req, res, url, m) {
   if ((match = p.match(/^\/api\/account-sets\/(\d+)\/vouchers$/))) {
     const id = +match[1];
     if (m === "GET") return json(res, 200, A.listVouchers(id, { period: url.searchParams.get("period") || undefined,
-      status: url.searchParams.get("status") || undefined }));
+      status: url.searchParams.get("status") || undefined,
+      limit: url.searchParams.has('limit') ? Number(url.searchParams.get('limit')) : undefined,
+      offset: url.searchParams.has('offset') ? Number(url.searchParams.get('offset')) : undefined }));
     if (m === "POST") return json(res, 201, A.createVoucher(id, await readBody(req)));
   }
   if ((match = p.match(/^\/api\/account-sets\/(\d+)\/vouchers\/(\d+)(?:\/(post|unpost))?$/))) {

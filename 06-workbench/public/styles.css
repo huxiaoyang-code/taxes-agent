@@ -57,5 +57,22 @@ dialog h3{margin:0 0 12px}
 dialog .row{margin-bottom:10px}
 @media print{.topbar,.tabs,.row,button{display:none!important}.card{border:0}}
 
+.trace-amount{border:0;background:transparent;color:var(--brand);font:inherit;text-decoration:underline;text-underline-offset:3px;padding:.25rem .4rem}
+.trace-amount:hover{background:#e8f1ff}
+.trace-dialog{width:min(910px,calc(100vw - 2rem));min-width:0;max-height:88vh;box-sizing:border-box}
+.trace-head{display:flex;justify-content:space-between;align-items:start;gap:1rem}
+.trace-summary{display:grid;grid-template-columns:repeat(auto-fit,minmax(8rem,1fr));gap:.55rem;margin:1rem 0}
+.trace-summary div{background:#f5f7fa;border-radius:.35rem;padding:.55rem}
+.trace-summary dt{color:var(--muted);font-size:.85rem}
+.trace-summary dd{margin:.2rem 0 0;font-weight:650;font-variant-numeric:tabular-nums}
+.trace-table{overflow:auto}
+.trace-table td:last-child{white-space:normal;min-width:15rem}
+.trace-source{display:block;text-align:left;margin:.2rem 0;white-space:normal}
+.trace-visual{position:relative;display:inline-block;max-width:100%;margin:.25rem 0}
+.trace-visual img{display:block;max-width:100%;max-height:55vh}
+.trace-visual span{position:absolute;border:2px solid var(--brand);pointer-events:none}
+.trace-dialog code,.trace-wrap{overflow-wrap:anywhere;white-space:normal}
+@media print{.trace-amount{display:block!important;color:inherit;text-decoration:none}}
+
 /* 本机银行输入及原始结果仅留在本页面内。 */
 #tab-bank textarea{display:block;width:100%;box-sizing:border-box;font-family:monospace;margin:.5rem 0 1rem} .bank-output{white-space:pre-wrap;overflow-wrap:anywhere;max-height:30rem;overflow:auto} #tab-bank details{margin:1rem 0} #tab-bank table{margin:.75rem 0} #tab-bank input{max-width:16rem}

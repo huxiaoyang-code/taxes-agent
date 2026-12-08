@@ -91,7 +91,7 @@ if(process.env.FINANCE_AUDIT_MODE==='bound_account'&&process.env.FINANCE_BUSINES
 const reviewOnly=process.env.FINANCE_DIRECT_ROLE==='delivery_reviewer';
 if(process.env.FINANCE_DIRECT_ROLE&&!reviewOnly)throw Error('finance_direct_role_invalid');
 if(reviewOnly&&!process.env.FINANCE_BUSINESS_SESSION)throw Error('finance_delivery_session_required');
-const reviewTools=new Set(['finance_period_review','finance_query','finance_query_catalog']);
+const reviewTools=new Set(['finance_period_review','finance_query','finance_query_catalog','finance_report_trace']);
 const availableForRole=tool=>!reviewOnly||reviewTools.has(tool.name);
 const LISTED_TOOLS = listDirectTools(process.env.FINANCE_QUERY_DISCOVERY).filter(availableForRole);
 const catalogView = {canonicalQueryCatalog: process.env.FINANCE_QUERY_DISCOVERY === 'canonical'};
@@ -258,7 +258,7 @@ async function callTool(name, args = {}, executionOptions={}) {
       if(name==='finance_prebook_review'&&error?.code==='finance_prebook_prepared_input_invalid')details=directSchemaDiagnostics(PREBOOK_INPUT_SCHEMA,error.details?.problems,'input');
       if(name==='finance_prebook_review'&&error?.code==='finance_prebook_prepared_reply_invalid')details=directSchemaDiagnostics(PREBOOK_REPLIES_SCHEMA,error.details?.problems,'replies');
       if(name!=='finance_tax_summary_calculate'&&error?.code==='finance_input_invalid')details=DIRECT_MATERIAL_DIAGNOSTIC_TOOLS.has(name)?directSchemaDiagnostics(spec.inputSchema,error.details?.problems):error.details;
-      throw new ToolCallError(DIRECT_MATERIAL_DIAGNOSTIC_TOOLS.has(name)?directErrorCode(error?.code):/^(finance|agency)_[a-z0-9_]+$/.test(error?.code)?error.code:'finance_direct_call_failed','finance_direct_call_failed',details);
+      throw new ToolCallError(DIRECT_MATERIAL_DIAGNOSTIC_TOOLS.has(name)?directErrorCode(error?.code):/^(finance|agency|report_trace)_[a-z0-9_]+$/.test(error?.code)||['voucher_not_found','account_set_not_found'].includes(error?.code)?error.code:'finance_direct_call_failed','finance_direct_call_failed',details);
     }
   }
 

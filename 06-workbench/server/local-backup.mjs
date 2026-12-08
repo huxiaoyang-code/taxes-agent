@@ -68,6 +68,7 @@ import {
   BUSINESS_MEMORY_COMPONENT, BUSINESS_MEMORY_TABLES, businessMemoryComponentContract,
   businessMemorySchemaFacts, inspectBusinessMemorySchema
 } from './business-memory-schema.mjs';
+import { REPORT_TRACE_COMPONENT, REPORT_TRACE_CONTRACT, inspectReportTraceSchema } from './report-trace-schema.mjs';
 import { DatabaseSync } from "node:sqlite";
 import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
@@ -859,6 +860,7 @@ function describeContent(conn, tables) {
  * 注册表里的 v1 契约才被当成受支持组件。
  */
 const COMPONENT_REGISTRY = Object.freeze({
+  [REPORT_TRACE_COMPONENT]: REPORT_TRACE_CONTRACT,
  get 'business-memory'(){return businessMemoryComponentContract(1)},
  'restore-control':Object.freeze({name:'restore-control',version:1,tables:RESTORE_CONTROL_TABLES,structure:RESTORE_CONTROL_SQL}),
   get 'local-batch'(){return Object.freeze({name:LOCAL_BATCH_COMPONENT,version:3,tables:LOCAL_BATCH_TABLES,structure:{versions:[1,2,3]}})},
@@ -1610,6 +1612,7 @@ function inspectStructure(conn, { notProductCode }) {
   const component = inspectComponent(conn, tables);
   const auxiliary = inspectAuxiliarySchema(conn, version);
   const memory = inspectBusinessMemorySchema(conn, version);
+  const reportTrace=inspectReportTraceSchema(conn,version);
   const audit=inspectAuditSchema(conn);
   const batch=inspectBatchSchema(conn);
   const control=inspectRestoreControl(conn);
@@ -1618,9 +1621,10 @@ function inspectStructure(conn, { notProductCode }) {
     : structure;
   const migrations = migrationRecordProblems(conn, version);
   const problems = [
-    ...structureProblems(conn, tables.filter(table => (!auxiliary.present || !AUX_TABLES.includes(table)) && !memory.present.includes(table) && !audit.present.includes(table) && !batch.present.includes(table) && !control.present.includes(table)), effectiveStructure),
+    ...structureProblems(conn, tables.filter(table => (!auxiliary.present || !AUX_TABLES.includes(table)) && !memory.present.includes(table) && !audit.present.includes(table) && !batch.present.includes(table) && !control.present.includes(table) && !reportTrace.present.includes(table)), effectiveStructure),
     ...auxiliary.problems,
     ...memory.problems,
+    ...(reportTrace.facts.length&&!reportTrace.ok?[{kind:'report_trace_structure_invalid'}]:[]),
     ...(control.state==='not_installed'||control.ok?[]:[{kind:'restore_control_invalid'}]),
     ...(audit.state==='not_installed'||audit.ok?[]:[{kind:'audit_structure_or_content_invalid'}]),
     ...(batch.state==='not_installed'||batch.ok?[]:[{kind:'batch_structure_or_content_invalid'}]),
@@ -1635,7 +1639,7 @@ function inspectStructure(conn, { notProductCode }) {
       problems: problems.slice(0, MAX_DETAIL_ITEMS),
     });
   }
-  return { version, tables, migrations: migrations.versions, component, auxiliary, memory, audit, batch, control };
+  return { version, tables, migrations: migrations.versions, component, auxiliary, memory, audit, batch, control, reportTrace };
 }
 
 /**
@@ -1678,6 +1682,12 @@ function inspectDatabase(conn, { notProductCode = "not_product_database" } = {})
     components.push({name:BUSINESS_MEMORY_COMPONENT,version:1,tables:[...tables],
       structureDigest:sha256Text(JSON.stringify(businessMemorySchemaFacts(conn))),
       contentDigest:componentContentDigest({tables},content),rows:tables.reduce((sum,t)=>sum+content.tables[t].rows,0)});
+  }
+  if (structure.reportTrace.ok) {
+    const {tables}=REPORT_TRACE_CONTRACT;
+    components.push({name:REPORT_TRACE_COMPONENT,version:1,tables:[...tables],
+      structureDigest:sha256Text(JSON.stringify(structure.reportTrace.facts)),
+      contentDigest:componentContentDigest({tables},content),rows:tables.reduce((n,t)=>n+content.tables[t].rows,0)});
   }
   if (structure.audit.ok) {
     const audit=structure.audit, tables=auditComponentContract(audit.version).tables;
@@ -2259,7 +2269,7 @@ export function assertInstallableComponentSet(manifest,target) {
   const contract=e.name===AUDIT_COMPONENT?auditComponentContract(e.version):e.name===LOCAL_BATCH_COMPONENT?batchComponentContract(e.version):e.name==='auxiliary'?auxiliaryComponentContract(e.version):COMPONENT_REGISTRY[e.name];
   if(e.version!==contract.version||JSON.stringify(e.tables)!==JSON.stringify(contract.tables))throw expected('component_unsupported');
  }
- if(entries.some(e=>['auxiliary',BUSINESS_MEMORY_COMPONENT].includes(e.name))&&manifest.structure?.schemaVersion!==5)throw expected('component_unsupported');
+ if(entries.some(e=>['auxiliary',BUSINESS_MEMORY_COMPONENT,REPORT_TRACE_COMPONENT].includes(e.name))&&manifest.structure?.schemaVersion!==5)throw expected('component_unsupported');
  return true;
 }
 // 恢复发布和业务数据库属于不同的事务领域。

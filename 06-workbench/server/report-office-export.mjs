@@ -179,6 +179,7 @@ export function buildReportDocument(report) {
     meta.push(["明细范围", "本科目及编码前缀下级；仅所选期间的已过账逐笔分录"]);
   }
 
+  if (report.traceVersion) meta.push(['追溯版本', report.traceVersion]);
   if (report.accountingContext) {
     const context = report.accountingContext;
     meta.push(["持久profile", context.profileId], ["科目版本", context.coaVersion], ["映射版本", context.reportMappingVersion], ["旧账兼容", yesNo(context.legacy)]);

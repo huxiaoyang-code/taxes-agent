@@ -187,7 +187,9 @@ function materialize(db, scope, version) {
     if (index < 0 || (businessHash !== undefined && businessHash !== proof.snapshot.business_hash)) throw batchError('report_set_archive_invalid');
     expected.splice(index, 1);
     businessHash = proof.snapshot.business_hash;
-    return verifyFile(root, artifact);
+    const file = verifyFile(root, artifact);
+    const {traceVersion}=JSON.parse(proof.snapshot.dto_json);
+    return traceVersion ? {...file,traceVersion} : file;
   });
   return { jobKey: job.job_key, itemKey: item.item_key, completedAt: version.completedAt, businessHash, files };
 }

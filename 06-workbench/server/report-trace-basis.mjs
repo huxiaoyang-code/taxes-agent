@@ -1,0 +1,200 @@
+
+import { createHash } from 'node:crypto';
+import { basename, dirname, isAbsolute, relative, resolve } from 'node:path';
+import { lstatSync, readFileSync, realpathSync } from 'node:fs';
+import { replayDerivedAmount, replayMappedMoney, replayProportionalAllocation } from './report-trace-allocation.mjs';
+import { formatCents, storedCents } from './money.mjs';
+
+export const EVIDENCE_LABELS = Object.freeze({
+  reviewable: '可复核', missing: '缺失', conflict: '冲突',
+  original_unavailable: '原版原件当前不可复核',
+});
+const digest = value => createHash('sha256').update(value).digest('hex');
+const within = (root, path) => {
+  const part = relative(root, path);
+  return Boolean(part && part !== '..' && !part.startsWith('../') && !part.startsWith('..\\') && !isAbsolute(part));
+};
+
+export function trustedSourceRootForTrace(db, setId, root) {
+  if (!root || !isAbsolute(root)) return null;
+  const full = resolve(root);
+  const count = db.prepare('SELECT COUNT(*) n FROM account_sets').get().n;
+  if (count === 1) return full;
+  const key = db.prepare('SELECT enterprise_key FROM import_enterprise_account_sets WHERE account_set_id=?').get(setId)?.enterprise_key;
+  if (!key || basename(key) !== key || key === '.' || key === '..') return null;
+  return basename(full) === key ? full : resolve(full, key);
+}
+
+export function traceSource(source, root) {
+  const { path, fileName, sha256, bytes, format, location, selectedValue, sheet, row, column, page, region,
+    calculation, observation, dependencies } = source;
+  const validPath = typeof path === 'string' && root && within(root, path) && /^[a-f0-9]{64}$/.test(sha256 ?? '');
+  if (!validPath && !calculation) return { location, unavailable: true };
+  return {
+    ...(validPath ? { path, fileName, sha256, bytes, format, originalId: digest(JSON.stringify([path, sha256])) } : {}),
+    location, selectedValue, sheet, row, column, page, region, observation, calculation,
+    ...(dependencies?.length ? { dependencies: dependencies.map(item => traceSource(item, root)) } : {}),
+  };
+}
+
+function originalSources(basis) {
+  const collect = source => [source, ...(source.dependencies ?? []).flatMap(collect)];
+  return [...(basis?.mappings ?? []), ...(basis?.cashFlowAllocations ?? [])].flatMap(mapping =>
+    [...(mapping.sources ?? []), ...(mapping.corroboration ?? [])].flatMap(collect));
+}
+
+export function saveTraceVoucherBasis(db, setId, voucherId, capture, { operation, attemptId, stage, sourceRoot }) {
+  const priorText = db.prepare('SELECT basis FROM report_trace_voucher_basis WHERE account_set_id=? AND voucher_id=?').get(setId, voucherId)?.basis;
+  const prior = priorText ? JSON.parse(priorText) : null;
+  const root = trustedSourceRootForTrace(db, setId, sourceRoot);
+  const keepSources = mapping => {
+    const { sources, corroboration, corroboratingSources, calculation, ...rest } = mapping;
+    const retained = sources.map(source => traceSource(source, root));
+    return { ...rest, sources: retained, corroboration: corroboration?.map(source => traceSource(source, root)),
+      calculation: retained.every(source => !source.unavailable) ? calculation : undefined };
+  };
+  const adopted = capture?.mappings ? {
+    mappings: capture.mappings.map(keepSources), rules: capture.rules, method: capture.method,
+    cashFlowAllocations: capture.cashFlowAllocations?.map(keepSources),
+  } : {};
+  const basis = {
+    ...adopted, derived: capture?.origin === 'internal_engine' ? capture.rule : null,
+    issue: capture?.captureError ?? null,
+    recorded: { ...prior?.recorded, [stage]: { operationId: operation?.operationId ?? null, attemptId } },
+  };
+  if (stage === 'unpost' && prior) {
+    Object.assign(basis, prior, { recorded: basis.recorded });
+  }
+  const retainPrior = stage === 'post' && !basis.mappings && prior?.mappings && !basis.derived;
+  if (retainPrior) {
+    basis.mappings = prior.mappings;
+    basis.rules = prior.rules;
+    basis.method = prior.method;
+    basis.cashFlowAllocations = prior.cashFlowAllocations;
+  }
+  db.prepare(`INSERT INTO report_trace_voucher_basis VALUES(?,?,?)
+    ON CONFLICT(account_set_id,voucher_id) DO UPDATE SET basis=excluded.basis`).run(setId, voucherId, JSON.stringify(basis));
+  db.prepare('DELETE FROM report_trace_originals WHERE account_set_id=? AND snapshot_id=0 AND voucher_id=?').run(setId, voucherId);
+  const link = db.prepare('INSERT OR IGNORE INTO report_trace_originals VALUES(?,0,?,?,?)');
+  for (const source of originalSources(basis).filter(source => source.originalId)) {
+    link.run(setId, source.originalId, voucherId, JSON.stringify(source));
+  }
+}
+
+export function saveTraceOpeningBasis(db, setId, code, capture, operation) {
+  if (!capture) {
+    db.prepare('DELETE FROM report_trace_opening_basis WHERE account_set_id=? AND code=?').run(setId, code);
+    return;
+  }
+  const link = db.prepare('INSERT OR REPLACE INTO report_trace_originals VALUES(?,0,?,0,?)');
+  for (const source of capture.sources.filter(item => item.originalId)) link.run(setId, source.originalId, JSON.stringify(source));
+  db.prepare(`INSERT INTO report_trace_opening_basis VALUES(?,?,?)
+    ON CONFLICT(account_set_id,code) DO UPDATE SET basis=excluded.basis`)
+    .run(setId, code, JSON.stringify({ ...capture, operationId: operation?.operationId ?? null }));
+}
+
+export function loadPinnedOriginal(source) {
+  try {
+    if (!source?.path || !isAbsolute(source.path) || !source.sha256) return null;
+    for (let p = source.path; ; p = dirname(p)) {
+      if (lstatSync(p).isSymbolicLink()) return null;
+      if (dirname(p) === p) break;
+    }
+    const st = lstatSync(source.path);
+    if (!st.isFile() || st.nlink !== 1 || st.size !== source.bytes || st.size > 20 * 1024 * 1024
+        || relative(realpathSync(source.path), source.path) !== '') return null;
+    const content = readFileSync(source.path);
+    return digest(content) === source.sha256 ? content : null;
+  } catch { return null; }
+}
+
+export function presentedSource(source, cache = new Map()) {
+  if (!source || source.unavailable) return { location: source?.location ?? null, status: 'missing' };
+  const dependencies = (source.dependencies ?? []).map(item => presentedSource(item, cache));
+  if (source.originalId && !cache.has(source.originalId)) cache.set(source.originalId, Boolean(loadPinnedOriginal(source)));
+  const status = (source.originalId && !cache.get(source.originalId)) || dependencies.some(item => item.status === 'original_unavailable')
+    ? 'original_unavailable' : dependencies.some(item => item.status === 'missing') ? 'missing' : 'reviewable';
+  return {
+    originalId: source.originalId, fileName: source.fileName, sha256: source.sha256, format: source.format,
+    location: source.location, sheet: source.sheet, row: source.row, column: source.column, page: source.page,
+    region: source.region, observation: source.observation, selectedValue: source.selectedValue,
+    calculation: source.calculation, dependencies, status,
+  };
+}
+
+export function summarizeEvidence(statuses) {
+  return ['conflict', 'original_unavailable', 'missing'].find(status => statuses.includes(status)) ?? 'reviewable';
+}
+
+export function mappingEvidence(mapping, cache) {
+  const sources = [...mapping.sources, ...(mapping.corroboration ?? [])].map(item => presentedSource(item, cache));
+  const status = mapping.valueMatched === false ? 'conflict' : summarizeEvidence(sources.map(s => s.status));
+  return { status: status === 'reviewable' && mapping.valueMatched !== true && mapping.transform !== 'selection' ? 'missing' : status, sources };
+}
+
+function mappingResult(mapping, actual) {
+  if (mapping.sources.some(source => source.unavailable)) return null;
+  const operands = mapping.sources.map(source => source.selectedValue);
+  const replay = mapping.transform === 'proportional-allocation'
+    ? (mapping.calculation && replayProportionalAllocation(operands, mapping.allocation))
+    : replayMappedMoney(mapping.transform, operands);
+  if (!replay) return null;
+  return { ...replay, originalResult: actual,
+    difference: actual == null ? null : formatCents(storedCents(replay.result) - storedCents(actual)) };
+}
+
+export function describeVoucherField({ voucher, entry, field, value, basis, deep, cache, auxiliaryBasis }) {
+  const entryFields = { account_code: 'code', account_name: 'code', code: 'code', summary: 'summary',
+    amount: entry?.credit && entry.credit !== '0.00' ? 'credit' : 'debit',
+    direction: entry?.credit && entry.credit !== '0.00' ? 'credit' : 'debit' };
+  const leaf = entryFields[field] ?? field;
+  const pointer = ['voucher_date', 'word', 'number', 'period', 'status', 'kind', 'voucher_summary', 'created_at'].includes(field)
+    ? '/' + (field === 'voucher_summary' ? 'summary' : field)
+    : '/entries/' + (entry.lineNo - 1) + '/' + leaf;
+  const mappings = basis?.mappings?.filter(mapping => mapping.inputPointer === pointer) ?? [];
+  const recorded = field === 'status' ? basis?.recorded?.[voucher.status === 'posted' ? 'post' : 'unpost'] ?? basis?.recorded?.create
+    : basis?.recorded?.correction ?? basis?.recorded?.create;
+  const unit = ['debit', 'credit', 'amount'].includes(field) ? 'CNY' : null;
+  const fixed = {
+    line_no: '按实际凭证分录顺序编号',
+    entry_id: '由账库分录记录分配',
+    number: '采用制证凭证字号',
+    status: '取该版实际凭证状态',
+    created_at: '取制证操作时间',
+    kind: '取实际凭证业务类型',
+    period: '取制证操作的会计期间',
+  };
+  const derivedAmount = unit && value != null && basis?.derived?.lines?.[entry.lineNo - 1];
+  const mapped = mappings.length === 1 ? mappings[0] : null;
+  const coverage = mapped ? mappingEvidence(mapped, cache) : { status: mappings.length > 1 ? 'conflict' : 'missing', sources: [] };
+  const reason = mapped?.reason ?? (field === 'auxiliary' ? auxiliaryBasis?.reason : null)
+    ?? (derivedAmount ? basis.derived.source : null)
+    ?? (basis?.derived && field === 'voucher_date' ? basis.derived.dateRule : null)
+    ?? fixed[field] ?? null;
+  const structural = Boolean(fixed[field] && recorded) || Boolean(derivedAmount)
+    || Boolean(basis?.derived && field === 'voucher_date') || Boolean(field === 'auxiliary' && auxiliaryBasis?.reason);
+  const status = structural ? 'reviewable' : coverage.status;
+  const sourceType = field === 'auxiliary' ? 'auxiliary_operation'
+    : derivedAmount || basis?.derived && field === 'voucher_date' ? 'derived'
+    : mapped?.transform === 'selection' ? 'recorded_judgment'
+    : mapped?.transform === 'identity' ? 'original_value'
+    : mapped ? 'derived' : fixed[field] ? 'system_operation' : 'voucher_input';
+  const actualAmount = entry?.[leaf];
+  const computation = mapped && unit && deep === 'recalculate' ? mappingResult(mapped, actualAmount)
+    : derivedAmount && deep === 'recalculate' ? replayDerivedAmount(derivedAmount) : null;
+  const derivedCalculation = derivedAmount ? { ...derivedAmount, originalResult: value, ...computation,
+    difference: computation?.result == null || value == null ? null : formatCents(storedCents(computation.result) - storedCents(value)) } : null;
+  return {
+    field, value, unit, status, sourceType, reason, sources: coverage.sources,
+    operation: field === 'auxiliary' ? auxiliaryBasis?.operation ?? null : recorded ?? null,
+    gaps: [...(status !== 'reviewable' ? [status] : []), ...(!reason && ['summary', 'voucher_summary', 'account_code','code','account_name'].includes(field) ? ['historical_reason_missing'] : [])],
+    ...(mapped?.calculation && !deep ? { allocation: { original: mapped.calculation.original, adopted: mapped.calculation.result } } : {}),
+    ...(derivedAmount && !deep ? { allocation: { original: derivedAmount.original, adopted: value } } : {}),
+    ...(deep ? {
+      method: basis?.method ?? basis?.derived?.code ?? null,
+      rules: basis?.rules ?? [],
+      transform: mapped?.transform ?? null,
+      calculation: derivedCalculation ?? computation ?? (mapped ? { formula: '取凭证实际采用的字段', originalResult: value } : null),
+    } : {}),
+  };
+}

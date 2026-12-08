@@ -7,27 +7,36 @@ export const SMALL_CASH_FLOW_ITEMS=[
  ['短期投资、长期债券投资和长期股权投资支付的现金','out','investing'],['购建固定资产、无形资产和其他非流动资产支付的现金','out','investing'],['投资活动产生的现金流量净额','total','investing'],
  ['取得借款收到的现金','in','financing'],['吸收投资者投资收到的现金','in','financing'],['偿还借款本金支付的现金','out','financing'],['偿还借款利息支付的现金','out','financing'],['分配利润支付的现金','out','financing'],['筹资活动产生的现金流量净额','total','financing'],['现金净增加额','net'],['期初现金余额','begin'],['期末现金余额','end']
 ];
-const cashCode=code=>/^100[12](?:\d*)$/.test(String(code));
+export const isQuarterCashAccount=code=>/^100[12](?:\d*)$/.test(String(code));
 const sum=(rows,key)=>rows.reduce((n,r)=>n+storedCents(r[key]??0),0n);
 const money=centsToNumber;
 export function buildQuarterCashFlow(snapshot,evidenceGroups){
  const periods=snapshot.periods,items=new Map(SMALL_CASH_FLOW_ITEMS.filter(x=>['in','out'].includes(x[1])).map(x=>[x[0],x]));
  const byVoucher=new Map();for(const group of evidenceGroups){if(!group.accepted||!Number.isSafeInteger(group.voucherId)||!group.evidence.cashFlowAllocations?.length)continue;const rows=byVoucher.get(group.voucherId)??[];rows.push(group);byVoucher.set(group.voucherId,rows);}
+ const vouchersByPeriod=new Map(periods.map(period=>[period,new Map()]));
+ for(const entry of snapshot.entries){
+  if(entry.status!=='posted')continue;
+  const byId=vouchersByPeriod.get(entry.period);if(!byId)continue;
+  if(!byId.has(entry.voucher_id))byId.set(entry.voucher_id,[]);
+  byId.get(entry.voucher_id).push(entry);
+ }
  const months=periods.map(period=>{
   const month=snapshot.months.find(m=>m.period===period);if(month.missing)return {period,missing:true};
-  const trial=month.reports['trial-balance'].data.lines,begin=sum(trial.filter(r=>cashCode(r.code)),'opening_debit')-sum(trial.filter(r=>cashCode(r.code)),'opening_credit'),end=sum(trial.filter(r=>cashCode(r.code)),'closing_debit')-sum(trial.filter(r=>cashCode(r.code)),'closing_credit');
+  const trial=month.reports['trial-balance'].data.lines,begin=sum(trial.filter(r=>isQuarterCashAccount(r.code)),'opening_debit')-sum(trial.filter(r=>isQuarterCashAccount(r.code)),'opening_credit'),end=sum(trial.filter(r=>isQuarterCashAccount(r.code)),'closing_debit')-sum(trial.filter(r=>isQuarterCashAccount(r.code)),'closing_credit');
   const values=new Map([...items.keys()].map(k=>[k,0n])),transactions=[],unknown=[];let internal=0n;
-  const ids=[...new Set(snapshot.entries.filter(e=>e.period===period&&e.status==='posted').map(e=>e.voucher_id))];
-  for(const id of ids){const entries=snapshot.entries.filter(e=>e.voucher_id===id),cash=entries.filter(e=>cashCode(e.code));if(!cash.length)continue;const incoming=sum(cash,'debit'),outgoing=sum(cash,'credit');
+  for(const [id,entries] of vouchersByPeriod.get(period)){const cash=entries.filter(e=>isQuarterCashAccount(e.code));if(!cash.length)continue;const incoming=sum(cash,'debit'),outgoing=sum(cash,'credit');
    if(entries.some(e=>storedCents(e.debit)<0n||storedCents(e.credit)<0n)){unknown.push({voucherId:id,date:entries[0].voucher_date,summary:entries[0].voucher_summary,incoming:money(incoming),outgoing:money(outgoing),reason:'红字表示原方向冲销，须按真实收付款证据另核分类，不能按绝对值猜测收付。'});continue;}
-   if(entries.every(e=>cashCode(e.code))&&incoming===outgoing){internal+=incoming;transactions.push({voucherId:id,date:entries[0].voucher_date,summary:entries[0].voucher_summary,item:'现金账户内部划转（不计入现金流量）',incoming:money(incoming),outgoing:money(outgoing),status:'internal'});continue;}
+   if(entries.every(e=>isQuarterCashAccount(e.code))&&incoming===outgoing){internal+=incoming;transactions.push({voucherId:id,date:entries[0].voucher_date,summary:entries[0].voucher_summary,item:'现金账户内部划转（不计入现金流量）',incoming:money(incoming),outgoing:money(outgoing),status:'internal'});continue;}
    const groups=byVoucher.get(id)??[],unique=new Map(groups.map(g=>[JSON.stringify(g.evidence.cashFlowAllocations),g]));let reason=null,group;
    if(unique.size!==1)reason=unique.size?'同一凭证存在相互冲突的现金流分类':'缺少与本凭证绑定的原件及现金流项目选择';else group=[...unique.values()][0];
    const allocations=group?.evidence.cashFlowAllocations??[];let assignedIn=0n,assignedOut=0n;
    const seen=new Set();for(const a of allocations){const item=items.get(a.item),sourceKey=JSON.stringify(a.sources.map(s=>[s.sha256,s.location]));if(!item||!a.valueMatched||seen.has(sourceKey))reason='现金流项目、原值或分配来源无效或重复';seen.add(sourceKey);if(item?.[1]==='in')assignedIn+=storedCents(a.amount);if(item?.[1]==='out')assignedOut+=storedCents(a.amount);}
    if(!reason&&(assignedIn!==incoming||assignedOut!==outgoing))reason='分类分配合计与凭证实际收付金额不一致';
    if(reason){unknown.push({voucherId:id,date:entries[0].voucher_date,summary:entries[0].voucher_summary,incoming:money(incoming),outgoing:money(outgoing),reason});continue;}
-   for(const a of allocations){values.set(a.item,values.get(a.item)+storedCents(a.amount));transactions.push({voucherId:id,date:entries[0].voucher_date,summary:entries[0].voucher_summary,item:a.item,amount:a.amount,direction:items.get(a.item)[1],reason:a.reason,sources:a.sources,origin:'agent_selection_with_source',callId:group.callId,status:'classified'});}
+   for(const a of allocations){values.set(a.item,values.get(a.item)+storedCents(a.amount));transactions.push({voucherId:id,date:entries[0].voucher_date,summary:entries[0].voucher_summary,item:a.item,amount:a.amount,direction:items.get(a.item)[1],reason:a.reason,sources:a.sources,origin:'agent_selection_with_source',callId:group.callId,status:'classified',
+    cashEntries:cash.filter(entry=>storedCents(entry[items.get(a.item)[1]==='in'?'debit':'credit'])!==0n)
+      .map(entry=>({entryId:entry.id,lineNo:entry.line_no,code:entry.code})),
+    original:(items.get(a.item)[1]==='in'?incoming:outgoing).toString()});}
   }
   const totals=Object.fromEntries(['operating','investing','financing'].map(category=>[category,[...items.values()].filter(x=>x[2]===category).reduce((n,x)=>n+(x[1]==='in'?1n:-1n)*values.get(x[0]),0n)])),net=Object.values(totals).reduce((n,v)=>n+v,0n),unknownIn=sum(unknown,'incoming'),unknownOut=sum(unknown,'outgoing');
   return {period,rows:SMALL_CASH_FLOW_ITEMS.map(([label,kind,category],i)=>({line:i+1,label,value:money(kind==='total'?totals[category]:kind==='net'?net:kind==='begin'?begin:kind==='end'?end:values.get(label))})),transactions,unknown,unknownIncoming:money(unknownIn),unknownOutgoing:money(unknownOut),internalTransfers:money(internal),begin:money(begin),end:money(end),classifiedNet:money(net),cashChange:money(end-begin),classificationDifference:money(end-begin-net),ledgerDifference:money(end-begin-net-unknownIn+unknownOut),complete:unknown.length===0,classificationReviewed:false};

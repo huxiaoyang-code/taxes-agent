@@ -49,7 +49,7 @@ export function resolveBusinessSessionBinding(options={}){
 export function assertBusinessSessionToolTarget(name,args,options={}){
  const sessionPath=options.sessionPath??process.env.FINANCE_BUSINESS_SESSION;
  if(!sessionPath||!existsSync(sessionPath)){
-  if(process.env.FINANCE_REQUIRE_BOUND_READS==='1'&&['finance_query','account_list'].includes(name))fail('finance_memory_session_required');
+  if(process.env.FINANCE_REQUIRE_BOUND_READS==='1'&&['finance_query','account_list','finance_report_trace'].includes(name))fail('finance_memory_session_required');
   return;
  }
  if(['account_context','finance_query_catalog','skills_list','skills_read','finance_rules','finance_record_contract'].includes(name))return;
