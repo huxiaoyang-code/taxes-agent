@@ -8,7 +8,7 @@
 
 四种宿主管理本机文件权限，并通过 `server.mjs` 启动 direct stdio 服务。`server-runtime.mjs` 从实际开放清单构造 `tools/list`，在 `tools/call` 校验入参和账套绑定，并用 `withFinanceCall` 保存调用和结果。[stdio 运行时](../05-reconstruction/codex/mcp/finance-mcp/server-runtime.mjs) · [调用记录](../06-workbench/server/finance-call-chain.mjs)
 
-账前核对、税费底稿、专项计算和期间复核经 `finance-mcp-facade.mjs` 调用本机业务模块。`finance_query_catalog` 在明确选用内置后端、账库和会话匹配且无令牌时在同进程执行。其余经工作台查询账簿、校验凭证或执行写账的工具走 `/agent/model-tools/`，MCP 校验其投影信封。工作台页面使用自己的 HTTP 路由。[内部门面](../06-workbench/server/finance-mcp-facade.mjs) · [内置查询目录](../06-workbench/server/finance-builtin-query-catalog.mjs) · [HTTP 适配](../05-reconstruction/codex/mcp/finance-mcp/backend.mjs)
+账前核对、税费底稿、专项计算、期间复核和已授权的普通凭证更正经 `finance-mcp-facade.mjs` 调用本机业务模块。`finance_query_catalog` 在明确选用内置后端、账库和会话匹配且无令牌时在同进程执行。其余经工作台查询账簿、校验凭证或执行写账的工具走 `/agent/model-tools/`，MCP 校验其投影信封。工作台页面使用自己的 HTTP 路由。[内部门面](../06-workbench/server/finance-mcp-facade.mjs) · [内置查询目录](../06-workbench/server/finance-builtin-query-catalog.mjs) · [HTTP 适配](../05-reconstruction/codex/mcp/finance-mcp/backend.mjs)
 
 ```mermaid
 flowchart TD
