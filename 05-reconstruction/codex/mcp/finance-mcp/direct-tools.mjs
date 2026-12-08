@@ -6,6 +6,7 @@ const {
 } = await loadFinanceMcpCatalog();
 const str={type:'string',minLength:1};
 const spec=(name,description,properties={},required=[],extra={})=>({name,description,status:'available',origin:'local',inputSchema:{type:'object',additionalProperties:false,properties,required,...extra},annotations:{readOnlyHint:true,destructiveHint:false,openWorldHint:false,idempotentHint:true}});
+// 这些合同用于 MCP 发现，并由 direct-finance.mjs 分派到本机业务实现。
 export const DIRECT_TOOLS=[
  {...spec('voucher_correct','已委托的当前账期内更正本 Agent 已过账的普通凭证。先按原凭证所记业务核对原件，日期含义不同先解释，确认同一业务事实记错后再 apply。inspect 读回旧凭证指纹，apply 提交原件证明和改正分录，一次留痕完成。通过读回指纹和分录核实结果。'),inputSchema:VOUCHER_CORRECTION_SCHEMA,
    annotations:{readOnlyHint:false,destructiveHint:true,openWorldHint:false,idempotentHint:true}},

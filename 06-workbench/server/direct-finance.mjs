@@ -1,5 +1,6 @@
+// 将 direct 业务工具分派给本机底稿、计算、复核和账套方法模块。
+// 需要账套的分支核对实际账库与期间，业务模块负责生成底稿或保存证据。
 import {baselineMaterialContract} from './business-baseline-contracts.mjs';
-// 直接业务适配复用原生核算模块与实际账套。
 import { mkdirSync, writeFileSync, readFileSync, realpathSync, lstatSync } from 'node:fs';
 import { resolve, dirname, join, isAbsolute } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';

@@ -1,16 +1,10 @@
 #!/usr/bin/env node
 /**
- * import-demo.mjs — 本地复现「导入旧账」的端到端演示（不经过 Codex，直接打 MCP）。
- *
- * 作用：验证 工作台 + finance-mcp + legacy_book_import 三者打通；
- *       也是 Codex 内部实际会走的调用路径（tools/call legacy_book_import）。
- *
- * 运行：
- *   1) 先启动工作台：cd 06-workbench && npm start
- *   2) node import-demo.mjs                         # 用内置示例账套
- *      node import-demo.mjs --paths D:/旧账/meta.csv,...  # 自定义
- *
- * 环境变量：FINANCE_API_BASE（默认 http://127.0.0.1:8787）
+ * 旧账导入演示。通过 stdio 调用 legacy_book_import，先预检，再写入演示账套。
+ * FINANCE_API_BASE 须指向测试工作台。分别在两个终端运行工作台和本脚本。
+ * 默认读取仓库内的合成 CSV。从仓库根运行：
+ *   node 05-reconstruction/codex/mcp/finance-mcp/import-demo.mjs
+ * 如需替换合成文件，用 --paths=<账套信息>,<科目>,<期初余额>,<凭证分录> 传入四个 CSV 的绝对路径。
  */
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";

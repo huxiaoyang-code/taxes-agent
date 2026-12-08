@@ -24,6 +24,7 @@ const KINDS_TITLE = {
 const MONEY_FIELDS = ["opening_debit", "opening_credit", "period_debit", "period_credit", "ytd_debit", "ytd_credit", "closing_debit", "closing_credit"];
 const XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
 const PDF_MIME = "application/pdf";
+const REPORT_AUTHOR = "中国财税 Agent";
 const PDF_FONT_ENV = "REPORT_PDF_FONT";
 const PDF_FONT_FAMILY_ENV = "REPORT_PDF_FONT_FAMILY";
 const MONEY_FORMAT = "#,##0.00";
@@ -470,8 +471,8 @@ function fitRowHeight(worksheet, rowNumber, lines) {
 export async function buildReportXlsx(report, document = buildReportDocument(report)) {
   const model = document;
   const workbook = new ExcelJS.Workbook();
-  workbook.creator = "有数云财税工作台";
-  workbook.company = "有数云财税工作台";
+  workbook.creator = REPORT_AUTHOR;
+  workbook.company = REPORT_AUTHOR;
   workbook.title = `${model.title} ${model.period}`;
   workbook.subject = "内部报表 · 非税局申报文件";
   workbook.created = new Date();
@@ -737,9 +738,9 @@ async function renderPdf(model, candidate) {
     font: "",
     info: {
       Title: `${model.title} ${model.period}`,
-      Author: "有数云财税工作台",
+      Author: REPORT_AUTHOR,
       Subject: "内部报表 · 非税局申报文件",
-      Creator: "有数云财税工作台 report-office-export",
+      Creator: `${REPORT_AUTHOR} report-office-export`,
     },
   });
   const alias = "reportChinese";

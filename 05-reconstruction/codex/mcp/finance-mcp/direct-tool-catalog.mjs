@@ -1,6 +1,7 @@
 import { TOOLS, MODEL_PLAIN_TOOL_NAMES } from './tools.mjs';
 import { DIRECT_TOOL_NAMES } from './direct-tools.mjs';
 
+// direct 只公布并接受清单中已开放的工具，不能从全量契约推断可用范围。
 const names = new Set([...MODEL_PLAIN_TOOL_NAMES, ...DIRECT_TOOL_NAMES, 'skills_list', 'skills_read', 'finance_query_catalog']);
 export const directTools = Object.freeze(TOOLS.filter(tool => names.has(tool.name) && tool.status === 'available'));
 

@@ -1,6 +1,6 @@
 # 配置与启动财税 Agent
 
-通过 Pi、Claude Code、dsh 或 ZCode 交代财税任务，Agent 使用本机后端完成账前核对、做账、对账、税费计算和报表复核。四种应用共用同一套[业务技能](../../../plugins/finance/README.md)，按已有使用习惯[选择应用](README.md)即可。
+Pi、Claude Code、dsh 和 ZCode 共用同一个 direct MCP 服务和本机工作台。Agent 按任务加载中文业务 Skill，工作区绑定实际账库、账套、期间和获准资料。可从账前核对、凭证、对账、税费计算或报表复核开始。[宿主选择](README.md) · [业务技能](../../../plugins/finance/README.md)
 
 ## 1. 启动本机后端
 
@@ -24,7 +24,7 @@ node 06-workbench/scripts/finance-host-config.mjs --host pi --node '<node.exe绝
 
 - `--host` 可选 `pi`、`claude-code`、`dsh` 或 `zcode`。
 - 四宿主已暂停 15 个银行 MCP 工具。银行草稿由操作者在签发它的工作台办理。PDF、Excel 和照片等结单原件可用本机银行 CLI 预览并确认导入。[银行流水原件](../../../docs/AGENT-ARCHITECTURE.md#银行流水原件)
-- 为本项目内置工作台生成新工作区时，可加 `--model-backend builtin`。宿主从本机取得查询目录，工作台关闭时也能列出节点。其余未迁移工具仍使用指定的 `--api-base`。已有工作区及自定义后端沿用原目标。工作区元数据或宿主进程任一处配置了非空 `FINANCE_API_TOKEN` 时，查询目录也走原 HTTP 后端。请求只使用启动进程实际收到的令牌，鉴权结果由该后端返回。
+- 为本项目的工作台生成新工作区时，可加 `--model-backend builtin`。启动配置、会话、账库与工作区一致且均无令牌时，`finance_query_catalog` 可在 MCP 进程内返回查询目录。凭证、账簿等经 HTTP 的工具继续使用 `--api-base`。已有工作区、自定义后端，以及在工作区或进程设置了非空 `FINANCE_API_TOKEN` 的配置，仍从 HTTP 读取目录。请求携带启动进程实际收到的令牌。
 - `--source-root` 指定已有获准原件目录。Claude 正式更正委托允许从该目录查找和读取本期原件、交接表和登记簿。`--correction-original` 单独指定可以用来证明更正的原件。其他现场沿用已有的宿主文件权限。
 - 需要运行 Python 计算时，加 `--python '<python.exe绝对路径>'`；JavaScript 计算无需此项。
 - 完成账套绑定后，处理记录默认保存在 `<账库目录>/.finance-call-records/<账库文件名>/<实例编号>/<账套ID>`。同一账套的下月工作区可直接查回上月交接。未绑定的工作区使用本地 `finance-call-records`；若首次绑定前已在该目录留存资料，继续使用原址。整理件及回复写在实际记录目录的 `agent-materials`。

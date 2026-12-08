@@ -28,7 +28,7 @@ Thumbs.db
 .vscode/
 *.swp
 
-# ---- 逆向/浏览器临时产物 ----
+# ---- 本机工具与浏览器临时文件 ----
 .rea/
 chrome-profile/
 rea-chrome-*/

@@ -12,6 +12,7 @@
  */
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 
 import { COA } from "../server/coa.mjs";
 import {
@@ -138,6 +139,8 @@ test("legacy COA 与基线 coa.mjs 完整逐项等值（顺序 / 字段 / contra
 });
 
 test("profile / COA / roles / 来源全部深冻结且可序列化，返回对象不可被污染", () => {
+  const checkout = fileURLToPath(new URL("../../", import.meta.url)).replace(/[\\/]$/, "");
+  const serializedCheckout = JSON.stringify(checkout).slice(1, -1);
   for (const profileId of [LEGACY, SMALL, ENTERPRISE]) {
     const profile = getAccountingProfile(profileId);
     assertDeepFrozen(profile, profileId);
@@ -157,7 +160,7 @@ test("profile / COA / roles / 来源全部深冻结且可序列化，返回对�
     // 不暴露数据库 ID / 本机路径。
     const text = JSON.stringify(profile);
     assert.ok(!text.includes("account_set_id"), "描述不得含数据库字段名");
-    assert.ok(!text.includes("有数云fork"), "描述不得含本机路径");
+    assert.ok(!text.includes(serializedCheckout), "描述不得含本机检出路径");
   }
 });
 

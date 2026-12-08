@@ -145,13 +145,13 @@ try {
     assert.equal(new Set(names).size, names.length, "工具名不应重复");
   });
 
-  await test("本地扩展工具标 origin=local，原站契约工具仍为 upstream", async () => {
+  await test("本地扩展工具使用 origin=local，既有兼容工具保留 upstream", async () => {
     const byName = new Map(TOOLS.map((t) => [t.name, t]));
     for (const n of ["asset_list", "asset_create", "depreciation_run", "carry_forward_profit"]) {
       assert.equal(byName.get(n)?.origin, "local", `${n} 是本地扩展，必须 origin=local`);
     }
     for (const n of ["finance_query", "voucher_create", "legacy_book_import", "invoice_issue"]) {
-      assert.equal(byName.get(n)?.origin, "upstream", `${n} 属原站契约，应保持 origin=upstream`);
+      assert.equal(byName.get(n)?.origin, "upstream", `${n} 是既有兼容工具，应保持 origin=upstream`);
     }
   });
 
@@ -166,7 +166,7 @@ try {
     assert.equal(d.catalog.available.length, 12);
     assert.equal(d.catalog.unimplemented.length, 11);
     assert.deepEqual(d.catalog.localExtensions.sort(), ["ledger.general", "report.trial_balance"]);
-    assert.equal(Object.prototype.hasOwnProperty.call(d, "items"), false, "不再把原站 21 条原文返回模型");
+    assert.equal(Object.prototype.hasOwnProperty.call(d, "items"), false, "目录在信封的 catalog 字段中返回");
     assert.equal(Object.prototype.hasOwnProperty.call(d, "capabilities"), false);
   });
 
@@ -450,7 +450,7 @@ try {
     assert.equal(r.data.error.code, "model_node_unknown");
   });
 
-  await test("finance_query 原站未实现查询 → model_node_not_implemented", async () => {
+  await test("finance_query 已登记但未实现节点 → model_node_not_implemented", async () => {
     for (const nodeId of ["enterprise_account.bank", "invoice.detail", "fund.unbooked.list"]) {
       const r = await client.call("finance_query", { nodeId, accountSetId: setId, period: "2026-01" });
       assert.equal(r.isError, true, `${nodeId} 应失败`);
