@@ -7,6 +7,7 @@ export const SMALL_CASH_FLOW_ITEMS=[
  ['短期投资、长期债券投资和长期股权投资支付的现金','out','investing'],['购建固定资产、无形资产和其他非流动资产支付的现金','out','investing'],['投资活动产生的现金流量净额','total','investing'],
  ['取得借款收到的现金','in','financing'],['吸收投资者投资收到的现金','in','financing'],['偿还借款本金支付的现金','out','financing'],['偿还借款利息支付的现金','out','financing'],['分配利润支付的现金','out','financing'],['筹资活动产生的现金流量净额','total','financing'],['现金净增加额','net'],['期初现金余额','begin'],['期末现金余额','end']
 ];
+export const firstAvailableQuarterMonth = months => months.find(month => !month.missing);
 export const isQuarterCashAccount=code=>/^100[12](?:\d*)$/.test(String(code));
 const sum=(rows,key)=>rows.reduce((n,r)=>n+storedCents(r[key]??0),0n);
 const money=centsToNumber;
@@ -34,8 +35,10 @@ export function buildQuarterCashFlow(snapshot,evidenceGroups){
    if(!reason&&(assignedIn!==incoming||assignedOut!==outgoing))reason='分类分配合计与凭证实际收付金额不一致';
    if(reason){unknown.push({voucherId:id,date:entries[0].voucher_date,summary:entries[0].voucher_summary,incoming:money(incoming),outgoing:money(outgoing),reason});continue;}
    for(const a of allocations){values.set(a.item,values.get(a.item)+storedCents(a.amount));transactions.push({voucherId:id,date:entries[0].voucher_date,summary:entries[0].voucher_summary,item:a.item,amount:a.amount,direction:items.get(a.item)[1],reason:a.reason,sources:a.sources,origin:'agent_selection_with_source',callId:group.callId,status:'classified',
-    cashEntries:cash.filter(entry=>storedCents(entry[items.get(a.item)[1]==='in'?'debit':'credit'])!==0n)
-      .map(entry=>({entryId:entry.id,lineNo:entry.line_no,code:entry.code})),
+    cashEntries:cash.flatMap(entry=>{
+      const field=items.get(a.item)[1]==='in'?'debit':'credit', amount=storedCents(entry[field]);
+      return amount!==0n ? [{entryId:entry.id,lineNo:entry.line_no,code:entry.code,field,amountMinor:amount.toString()}] : [];
+    }),
     original:(items.get(a.item)[1]==='in'?incoming:outgoing).toString()});}
   }
   const totals=Object.fromEntries(['operating','investing','financing'].map(category=>[category,[...items.values()].filter(x=>x[2]===category).reduce((n,x)=>n+(x[1]==='in'?1n:-1n)*values.get(x[0]),0n)])),net=Object.values(totals).reduce((n,v)=>n+v,0n),unknownIn=sum(unknown,'incoming'),unknownOut=sum(unknown,'outgoing');

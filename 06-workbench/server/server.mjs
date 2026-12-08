@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import * as A from "./accounting.mjs";
 import { getImportBatch, importIncremental } from "./import-incremental.mjs";
 import { serveReportTrace } from './report-trace-http.mjs';
+import { withLegacyImportPathSources } from './legacy-import-trace.mjs';
 import { buildOfficeExport } from "./report-office-export.mjs";
 import { listTaxReportTemplates, assessTaxReportReadiness, buildTaxReportExport } from "./tax-report-format.mjs";
 import { listAccountingProfiles } from "./accounting-profiles.mjs";
@@ -418,6 +419,10 @@ async function api(req, res, url, m) {
     }
     try {
       if(name.startsWith('bank_')&&body?.draftRef){try{res.setHeader('X-Workbench-Operation-Id',bankLocalDrafts.operationIdFor(body.accountSetId,body.draftRef,name));}catch(error){if(!(error instanceof BankDraftError))throw error;}}
+      if (name === 'legacy_book_import' || name === 'book_import_incremental') {
+        const { legacyImportPathSources, ...args } = body;
+        return json(res, 200, await withLegacyImportPathSources(legacyImportPathSources, () => callAgentModelTool(name, args)));
+      }
       return json(res, 200, await callAgentModelTool(name, body));
     } catch {
       // 投影层之外的意外异常：固定码，绝不把 message / details / stack 带回模型通道。

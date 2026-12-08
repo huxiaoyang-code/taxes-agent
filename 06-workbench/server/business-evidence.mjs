@@ -76,16 +76,16 @@ export function captureEvidenceSource(source,{sourceRoot=process.env.FINANCE_SOU
   return {...base,format:'json',location:pointer||'根节点',selectedValue:selected,headers:[keys],rows:[{rowLabel:parentPointer||'根节点',values:keys.map(k=>parent&&typeof parent==='object'?parent[k]:parent)}]};
  }
  if(!Number.isSafeInteger(source.row)||source.column===undefined)fail('finance_evidence_table_location_required','读取表格原件必须指定实际行与列。');
- const headerRows=source.headerRows??[1];if(headerRows.some((n,i)=>n>=source.row||i>0&&n<=headerRows[i-1]))fail('finance_evidence_header_order','表头行必须按原顺序排列，并位于选定业务行之前。');let headers,record,index;
+ const headerRows=source.headerRows??[1];if(headerRows.some((n,i)=>n>=source.row||i>0&&n<=headerRows[i-1]))fail('finance_evidence_header_order','表头行必须按原顺序排列，并位于选定业务行之前。');let headers,record,index,sheetIndex;
  if(extension==='.csv'){
   const all=shared.csv??=parseEvidenceCsv(decode());headers=headerRows.map(n=>all[n-1]);record=all[source.row-1];
   if(headers.some(r=>!r)||!record||headerRows.includes(source.row))fail('finance_evidence_table_location_invalid','指定表头或业务数据行不存在。');index=columnIndex(headers,source.column);
  }else if(extension==='.xlsx'){
   if(headerRows.length!==1||!source.sheet||typeof source.column!=='string')fail('finance_evidence_xlsx_scope','工作簿读取需明确工作表、单行表头及唯一表头名称；复杂合并表头须先人工核对。');
-  const table=readInvoiceXlsx(bytes,{sheet:source.sheet,headerRow:headerRows[0],columns:{net:source.column}});headers=[table.headers];record=table.rows.find(r=>r.rowNumber===source.row)?.cells;index=table.index.get('net');
+  const table=readInvoiceXlsx(bytes,{sheet:source.sheet,headerRow:headerRows[0],columns:{net:source.column}});sheetIndex=table.sheetIndex;headers=[table.headers];record=table.rows.find(r=>r.rowNumber===source.row)?.cells;index=table.index.get('net');
  }else fail('finance_evidence_format_unsupported','目前原件结构读取支持中文表格文件、结构化资料和受支持的工作簿；其他格式不能伪称已提取。');
  if(!record||index<0||index>=record.length)fail('finance_evidence_table_location_invalid','指定的业务字段没有原始值。');
- return {...base,format:extension.slice(1),sheet:source.sheet??null,row:source.row,headerRows,location:`${source.sheet?source.sheet+'，':''}第${source.row}行，第${index+1}列`,column:index+1,selectedValue:record[index],headers,rows:[{rowLabel:`第${source.row}行`,values:record}]};
+ return {...base,format:extension.slice(1),sheet:source.sheet??null,sheetIndex,row:source.row,headerRows,location:`${source.sheet?source.sheet+'，':''}第${source.row}行，第${index+1}列`,column:index+1,selectedValue:record[index],headers,rows:[{rowLabel:`第${source.row}行`,values:record}]};
 }
 function decimal(value){
  const s=String(value);if(!/^-?\d+(\.\d{1,6})?$/.test(s))return null;const neg=s.startsWith('-'),[a,b='']=s.replace(/^-/,'').split('.');return {n:BigInt(a+b)*(neg?-1n:1n),scale:10n**BigInt(b.length)};

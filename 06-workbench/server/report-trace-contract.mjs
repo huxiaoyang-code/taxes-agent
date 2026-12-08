@@ -18,6 +18,7 @@ export const REPORT_TRACE_SCHEMA = {
     kind: { enum: ['balance-sheet', 'income-statement', 'cash-flow-statement'] },
     row: text, column: text,
     offset: { type: 'integer', minimum: 0 }, limit: { type: 'integer', minimum: 1, maximum: 25 },
+    view: { enum: ['all', 'gaps'], description: 'gaps 只列出本次检查窗口内已定位的缺口，继续用 nextOffset 检查。' },
     voucherId: id, word: { ...text, maxLength: 32 }, number: id, voucherPeriod: period,
     lineNo: id, field: { enum: TRACE_FIELDS },
   },
@@ -32,7 +33,7 @@ export const REPORT_TRACE_SCHEMA = {
       allOf: [
         { oneOf: [{ required: ['voucherId'], not: { anyOf: [{ required: ['word'] }, { required: ['number'] }] } },
           { required: ['word', 'number'], not: { required: ['voucherId'] } }] },
-        { not: { anyOf: ['edition','kind','row','column','limit','offset'].map(name => ({ required: [name] })) } },
+        { not: { anyOf: ['edition','kind','row','column','limit','offset','view'].map(name => ({ required: [name] })) } },
       ],
     },
   ],

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
 import { spawn } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
-import { mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -20,12 +20,13 @@ const { db } = await import('../server/db.mjs');
 const accounting = await import('../server/accounting.mjs');
 const { readTraceCell } = await import('../server/report-trace-query.mjs');
 const { buildQuarterReview } = await import('../server/quarter-review.mjs');
+const { resolveDirectFinanceTarget } = await import('../server/direct-finance-target.mjs');
 const { assertSupportedDatabaseConnection, createBackup, verifyBackup, SNAPSHOT_FILE } = await import('../server/local-backup.mjs');
 const { syntheticVoucherEvidence } = await import('./helpers/synthetic-posting-evidence.mjs');
 const month = '2026-01';
 const workbench = fileURLToPath(new URL('../server/server.mjs', import.meta.url));
 const mcpServer = fileURLToPath(new URL('../../05-reconstruction/codex/mcp/finance-mcp/server.mjs', import.meta.url));
-const set = key => accounting.createAccountSet({ name: key, start_period: month, enterprise: { enterpriseKey: key } }).id;
+const set = (key, start_period = month) => accounting.createAccountSet({ name: key, start_period, enterprise: { enterpriseKey: key } }).id;
 const scope = (id, token) => ({ accountSetId: id, ...token });
 
 function file(key, name, content) {
@@ -88,7 +89,7 @@ before(async () => {
   });
   mcp = new McpStdioClient(mcpServer, { cwd: root, env: { ...process.env,
     FINANCE_MCP_PROFILE: 'direct', FINANCE_QUERY_DISCOVERY: 'canonical',
-    FINANCE_API_BASE: 'http://127.0.0.1:9', FINANCE_BUSINESS_SESSION: '', FINANCE_REQUIRE_BOUND_READS: '0',
+    FINANCE_API_BASE: 'http://127.0.0.1:' + port, FINANCE_BUSINESS_SESSION: '', FINANCE_REQUIRE_BOUND_READS: '0',
   } }).start();
   await mcp.initialize('report-trace-test');
 });
@@ -121,6 +122,7 @@ const field = (id, args) => tool(scope(id, { action: 'voucher_field', lineNo: 1,
 const totals = (result, reportAmount, sum, difference) =>
   assert.deepEqual([result.reportAmount, result.sum, result.difference], [reportAmount, sum, difference]);
 const coordinates = result => result.sources.map(s => s.location);
+const entryIds = voucherId => db.prepare('SELECT id FROM voucher_entries WHERE voucher_id=? ORDER BY line_no').all(voucherId).map(row => row.id);
 const state = id => JSON.stringify(db.prepare('SELECT v.id,v.status,e.id,e.debit,e.credit FROM vouchers v JOIN voucher_entries e ON e.voucher_id=v.id WHERE v.account_set_id=? ORDER BY v.id,e.id').all(id));
 
 test('AC-01/02/05/06/07/08/09 工作台、真实 MCP、原件版本、分页与账套隔离', async () => {
@@ -405,6 +407,20 @@ test('派生凭证折旧尾差、损益结转和按字号跨月候选', async ()
   assert.equal(replay.calculation.result, '33.33');
   assert.equal(replay.calculation.remainder, '0.02');
   assert.equal(replay.calculation.remainderPart, 3);
+  const checkSides = async (voucher, version) => {
+    for (const entry of voucher.entries) {
+      for (const side of ['debit', 'credit']) {
+        const value = Number(entry[side]).toFixed(2), direction = entry.debit ? 'debit' : 'credit';
+        const replayed = await field(id, { voucherId: voucher.id, version, lineNo: entry.line_no, field: side, depth: 'recalculate' });
+        assert.deepEqual([replayed.value, replayed.calculation.originalResult, replayed.calculation.result, replayed.calculation.difference],
+          [value, value, value, '0.00']);
+        assert.equal(replayed.calculation.direction, direction);
+        assert.equal(replayed.calculation.field, side);
+        if (side !== direction) assert.equal(replayed.calculation.operands, undefined);
+      }
+    }
+  };
+  await checkSides(deprec);
   const turned = accounting.carryForwardProfit(id, month).voucher;
   const carried = await field(id, { voucherId: turned.id, lineNo: turned.entries.length, depth: 'recalculate' });
   assert.equal(carried.value, '286.67');
@@ -414,6 +430,14 @@ test('派生凭证折旧尾差、损益结转和按字号跨月候选', async ()
   const profit = await cell(id, { version: after, row: '净利润', column: '本期发生' });
   totals(profit, '286.67', '286.67', '0.00');
   assert.ok(profit.items.every(item => item.voucher.voucherId !== turned.id));
+  await checkSides(deprec, after);
+  await checkSides(turned, after);
+  journal(id, key, { from: '5001', to: '1002', amount: 11, period: '2026-12' });
+  const december = accounting.carryForwardProfit(id, '2026-12', { yearEnd: true });
+  assert.ok(december.yearEndVoucher);
+  const yearVersion = (await exportReport(id, 'balance-sheet', '2026-12')).traceVersion;
+  await checkSides(december.voucher, yearVersion);
+  await checkSides(december.yearEndVoucher, yearVersion);
 });
 
 test('历史兼容、企业及个体表式走实际出表口径', async () => {
@@ -442,4 +466,364 @@ test('历史兼容、企业及个体表式走实际出表口径', async () => {
         '123.45', '123.45', '0.00');
     }
   }
+});
+
+test('分页分别报告整格和当前范围，并能定位后页离线原件', async () => {
+  const key = 'TRACE-PAGES', id = set(key);
+  const post = (number, amount) => {
+    const date = '2026-01-20';
+    const path = file(key, number + '.json', { date, amount });
+    const voucher = accounting.createVoucher(id, { period: month, voucher_date: date, status: 'posted', number,
+      entries: [{ code: '5602', debit: amount }, { code: '1002', credit: amount }],
+      businessEvidence: { businessLabel: '合成管理费', method: '按原件金额入账', mappings: [
+        identity('/voucher_date', path, '/date'), identity('/entries/0/debit', path, '/amount'),
+        identity('/entries/1/credit', path, '/amount'),
+      ] } });
+    return { path, voucher };
+  };
+  const first = post(41, 12.34), second = post(42, 43.21);
+  const version = (await exportReport(id, 'income-statement')).traceVersion, beforeState = state(id);
+  renameSync(second.path, second.path + '.offline');
+  const selector = { version, limit: 1 };
+  const page1 = await cell(id, selector);
+  totals(page1, '55.55', '55.55', '0.00');
+  assert.equal(page1.evidenceStatus, 'unreviewed');
+  assert.equal(page1.pageEvidenceStatus, 'reviewable');
+  assert.deepEqual(page1.evidenceCoverage, { recordedMissing: 0, recheckedOnPage: 1, unchecked: 1 });
+  assert.equal(page1.items[0].voucher.voucherId, first.voucher.id);
+  assert.equal(page1.nextOffset, 1);
+  const checked = await cell(id, { ...selector, view: 'gaps' });
+  assert.equal(checked.items.length, 0);
+  const page2 = await tool({ action: 'cell', accountSetId: id, period: month, kind: 'income-statement',
+    row: 'administrative-expense', column: 'current', ...selector, view: 'gaps', offset: checked.nextOffset });
+  totals(page2, '55.55', '55.55', '0.00');
+  assert.equal(page2.evidenceStatus, 'original_unavailable');
+  assert.equal(page2.pageEvidenceStatus, 'original_unavailable');
+  assert.equal(page2.items[0].voucher.voucherId, second.voucher.id);
+  assert.equal(page2.items[0].amount, '43.21');
+  assert.equal(page2.items[0].sources[0].location, '/amount');
+  assert.equal(page2.items[0].sources[0].status, 'original_unavailable');
+  assert.equal(page2.nextOffset, null);
+  assert.equal(state(id), beforeState);
+
+  if (process.env.REPORT_TRACE_BROWSER) {
+    for (let i = 0; i < 24; i++) journal(id, key, { from: '1002', to: '5602', amount: 0.01, red: i % 2 === 0 });
+    // 让已离线的原件对应最后一条分录，本页和整格金额仍合计 55.55。
+    const off = post(90, 0.01);
+    journal(id, key, { from: '1002', to: '5602', amount: 0.01, red: true });
+    // 新报表前让第二条恢复，最后一页另一份原件失联。
+    renameSync(second.path + '.offline', second.path);
+    const browser = await openTraceBrowser(process.env.REPORT_TRACE_BROWSER, join(root, 'paging-browser'), 'http://127.0.0.1:' + port + '/');
+    try {
+      const observed = await browser.evaluate(`(async () => {
+        const wait=async fn=>{for(let i=0;i<200;i++){const found=fn();if(found)return found;await new Promise(r=>setTimeout(r,30))}throw Error(document.body.innerText.slice(-450))};
+        await wait(()=>document.querySelector('#accountSetSelect option[value="${id}"]'));
+        await loadSets(${id});
+        document.querySelector('#rKind').value='income-statement';
+        document.querySelector('#rPeriod').value='2026-01';
+        document.querySelector('#btnRunReport').click();
+        const click=await wait(()=>document.querySelector('button[aria-label="管理费用 本期发生 55.55"]'));
+        click.click();
+        const value=selector=>document.querySelector('dialog[open] '+selector)?.textContent;
+        await wait(()=>value('[data-trace-evidence]')==='尚未查完');
+        return [value('[data-trace-evidence]'),value('[data-trace-page-evidence]'),value('[data-trace-coverage]')];
+      })()`);
+      assert.deepEqual(observed, ['尚未查完', '可复核', '整格共 28 条，本页检查 25 条，其余 3 条未在本页检查。']);
+      renameSync(off.path, off.path + '.offline');
+      const secondPage = await browser.evaluate(`(async () => {
+        const find=selector=>document.querySelector('dialog[open] '+selector);
+        const wait=async fn=>{for(let i=0;i<200;i++){if(fn())return;await new Promise(r=>setTimeout(r,30))}throw Error(find('[data-trace-body]')?.innerText)};
+        find('[data-trace-mode]').click(); await wait(()=>find('[data-trace-mode]').textContent.includes('全部'));
+        find('[data-next]').click(); await wait(()=>find('[data-trace-evidence]').textContent==='原版原件当前不可复核');
+        return [find('[data-trace-page-evidence]').textContent,find('[data-trace-items]').textContent,
+          [...find('.trace-summary').querySelectorAll('dd')].slice(3,6).map(x=>x.textContent)];
+      })()`);
+      assert.equal(secondPage[0], '原版原件当前不可复核');
+      assert.match(secondPage[1], /记-90/);
+      assert.match(secondPage[1], /90\.json.*\/amount/);
+      assert.deepEqual(secondPage[2], ['55.55', '55.55', '0.00']);
+    } finally { await browser.close(); }
+  }
+});
+
+test('字段和规则原文仅在工作台可读，MCP 提供实际用途、分摊事实及精确引用', async () => {
+  const key = 'TRACE-PRIVATE-FIELD', id = set(key);
+  const summary = '行政甲物业费', reason = '已确认行政办公用途，按面积入管理费用';
+  const rule = { title: '合成内部财务规则甲', locator: '内部条文甲的第 2 项', reason: '当天已确认合同甲用于行政办公' };
+  const { input } = property(key, [60, 40], true);
+  const source = file(key, '用途说明.json', { use: '行政办公用房', [summary]: summary });
+  input.entries[0].summary = summary;
+  Object.assign(input.businessEvidence.mappings.at(-1), { reason, sources: [ref(source, '/use')] });
+  input.businessEvidence.mappings.push(identity('/entries/0/summary', source, '/' + summary));
+  input.businessEvidence.rules = [rule];
+  const voucher = accounting.createVoucher(id, { ...input, status: 'posted' });
+  const version = (await exportReport(id, 'income-statement')).traceVersion;
+  const selector = { voucherId: voucher.id, lineNo: 1, version };
+  const memo = await field(id, { ...selector, field: 'summary', depth: 'explain' });
+  const choice = await field(id, { ...selector, field: 'account_code', depth: 'explain' });
+  assert.equal(memo.value, null);
+  assert.equal(memo.calculation.originalResult, null);
+  assert.equal(memo.sources[0].location, null);
+  assert.ok(memo.sources[0].positionId);
+  assert.equal(choice.recordedBasis.adoptedValue, '5602');
+  assert.deepEqual(choice.recordedBasis.facts.map(fact => [fact.fact, fact.value, fact.source.location]),
+    [['recorded_use', '行政办公用房', '/use']]);
+  const allocation = choice.recordedBasis.relatedAllocation.calculation;
+  assert.deepEqual([allocation.original, allocation.basis, allocation.amounts, allocation.result],
+    ['1200.00', ['60', '40'], ['720.00', '480.00'], '720.00']);
+  assert.equal(choice.reasonStatus, 'local_review');
+  assert.match(choice.reason, /行政办公用房/);
+  assert.equal(choice.rules[0].reference, choice.localReview + '#trace-rule-1');
+  for (const secret of [summary, reason, rule.title, rule.locator, rule.reason, source]) {
+    assert.ok(!JSON.stringify([memo, choice]).includes(secret));
+  }
+  const memoLink = new URL(memo.localReview, 'http://127.0.0.1:' + port);
+  assert.deepEqual(Object.fromEntries(memoLink.searchParams), { trace: 'field', set: String(id),
+    voucher: String(voucher.id), line: '1', entry: String(entryIds(voucher.id)[0]), field: 'summary', version });
+  const endpoint = { ...selector, entryId: entryIds(voucher.id)[0] };
+  const local = await ok(http(id, 'report-trace/field', { ...endpoint, field: 'summary' }));
+  assert.equal(local.value, summary);
+  assert.equal(local.sources[0].location, '/' + summary);
+  const detail = await ok(http(id, 'report-trace/field', { ...endpoint, field: 'account_code' }));
+  assert.equal(detail.reason, reason);
+  assert.deepEqual(detail.rules.map(({ title, locator, reason }) => ({ title, locator, reason })), [rule]);
+  assert.equal((await http(id, 'report-trace/field', { ...endpoint, field: 'account_code', depth: 'recalculate' })).status, 400);
+  assert.equal((await http(id, 'report-trace/field', { ...endpoint, entryId: entryIds(voucher.id)[1], field: 'summary' })).status, 404);
+  assert.equal((await http(set('TRACE-PRIVATE-OTHER'), 'report-trace/field', { ...endpoint, field: 'summary' })).status, 404);
+  const external = await fetch('http://127.0.0.1:' + port + '/api/account-sets/' + id + '/report-trace/field?'
+    + new URLSearchParams({ ...endpoint, field: 'summary' }), { headers: { origin: 'https://example.invalid' } });
+  assert.equal(external.status, 403);
+
+  if (process.env.REPORT_TRACE_BROWSER) {
+    const browser = await openTraceBrowser(process.env.REPORT_TRACE_BROWSER, join(root, 'field-browser'),
+      new URL(choice.rules[0].reference, memoLink).href);
+    try {
+      const observed = await browser.evaluate(`(async () => {
+        for(let i=0;i<200;i++){
+          const dialog=document.querySelector('dialog[open]');
+          if(dialog?.querySelector('[data-trace-field-value]'))return [dialog.querySelector('[data-trace-field-value]').textContent,
+            dialog.querySelector('#trace-recorded-reason').textContent,dialog.querySelector('#trace-rule-1').textContent];
+          await new Promise(r=>setTimeout(r,30));
+        }
+        throw Error(document.body.innerText.slice(-350));
+      })()`);
+      assert.deepEqual(observed, ['5602', reason, [rule.title, rule.locator, rule.reason].join(' · ')]);
+    } finally { await browser.close(); }
+  }
+});
+
+test('MCP 旧账路径导入自动保存交接行和凭证字段，文本输入仍缺原件', async () => {
+  const key = 'TRACE-CSV-PATH';
+  const openings = '科目编码,借方,贷方\n1002,"2,345.67",0\n3001,0,"2,345.67"\n';
+  const vouchers = '期间,日期,凭证字,凭证号,摘要,科目编码,借方,贷方\n\n2026-01,2026-01-15,记,12,合成旧账收款,1002,123.45,0\n2026-01,2026-01-15,记,12,合成旧账收入,5001,0,123.45\n';
+  const path = file(key, 'openings.csv', openings), voucherPath = file(key, 'vouchers.csv', vouchers);
+  async function importBook(enterpriseKey, args, name = 'legacy_book_import') {
+    const response = await mcp.call(name, { dryRun: false, enterprise: { enterpriseKey }, profileId: 'small-2011-basic-v1',
+      meta: { name: enterpriseKey, accounting_standard: '小企业会计准则', start_period: month }, ...args });
+    assert.equal(response.isError, false, response.text);
+    const account = db.prepare('SELECT account_set_id FROM import_enterprise_account_sets WHERE enterprise_key=?').get(enterpriseKey);
+    assert.ok(account?.account_set_id, response.text);
+    return account.account_set_id;
+  }
+  const id = await importBook(key, { paths: { openings: path, vouchers: voucherPath } });
+  const version = (await exportReport(id, 'balance-sheet')).traceVersion;
+  const opening = await cell(id, { version, kind: 'balance-sheet', row: 'cash', column: 'opening' });
+  totals(opening, '2345.67', '2345.67', '0.00');
+  assert.equal(opening.evidenceStatus, 'reviewable');
+  assert.ok(opening.items[0].sources.some(s => s.row === 2 && s.column === 2 && s.selectedValue === '2,345.67'));
+  const voucher = db.prepare('SELECT id FROM vouchers WHERE account_set_id=? AND number=12').get(id);
+  const original = await field(id, { voucherId: voucher.id, field: 'debit', version, depth: 'recalculate' });
+  assert.equal(original.status, 'reviewable');
+  assert.deepEqual([original.value, original.calculation.result, original.calculation.difference], ['123.45','123.45','0.00']);
+  assert.deepEqual(original.sources[0].location, { row: 3, column: 7 });
+  const originalLink = await ok(http(id, 'report-trace/original', { version, originalId: original.sources[0].originalId }));
+  assert.deepEqual(originalLink.vouchers.map(v => v.voucherId), [voucher.id]);
+  const localSummary = await ok(http(id, 'report-trace/field', { version, voucherId: voucher.id, lineNo: 2, field: 'summary' }));
+  assert.equal(localSummary.value, '合成旧账收入');
+  assert.deepEqual(localSummary.sources.map(s => [s.row,s.column]), [[4,5]]);
+  assert.deepEqual((await field(id, { voucherId: voucher.id, field: 'voucher_date', version })).sources[0].location, { row: 3, column: 2 });
+
+  const textId = await importBook('TRACE-CSV-TEXT', { texts: { openings } });
+  const textReport = await exportReport(textId, 'balance-sheet');
+  const fromText = await cell(textId, { version: textReport.traceVersion, kind: 'balance-sheet', row: 'cash', column: 'opening' });
+  totals(fromText, '2345.67', '2345.67', '0.00');
+  assert.equal(fromText.evidenceStatus, 'missing');
+  assert.deepEqual(fromText.items[0].sources, []);
+
+  const incrementalKey = 'TRACE-CSV-INCREMENTAL';
+  const incrCsv = file(incrementalKey, '期初.csv', openings);
+  const incrId = await importBook(incrementalKey, { paths: { openings: incrCsv },
+    source: { system: 'trace-test', enterpriseKey: incrementalKey }, mode: 'create', batchId: 'trace-csv-openings' }, 'book_import_incremental');
+  const trace = (await exportReport(incrId, 'balance-sheet')).traceVersion;
+  const incr = await cell(incrId, { version: trace, kind: 'balance-sheet', row: 'cash', column: 'opening' });
+  assert.equal(incr.evidenceStatus, 'reviewable');
+  assert.deepEqual(incr.items[0].sources.map(s => [s.row, s.column]), [[2,2], [2,3], [2,1]]);
+});
+
+test('正式季度包采用首个实有月份，缺月期初、金额列与原版一致', async () => {
+  const end = '2026-03';
+  for (const [key, start, registered, expected] of [
+    ['TRACE-Q-LEADING', '2026-02', [end], [1000, null, 1000, 1000]],
+    ['TRACE-Q-MIDDLE', month, [end], [1000, 1000, null, 1000]],
+    ['TRACE-Q-TRAILING', month, ['2026-02'], [1000, 1000, 1000, null]],
+  ]) {
+    const id = set(key, start);
+    const original = file(key, '交接.json', { bank: 1000, capital: 1000 });
+    accounting.setOpeningBalances(id, [['1002','debit','/bank'], ['3001','credit','/capital']].map(([code, side, pointer]) => ({
+      code, [side]: 1000, businessEvidence: { businessLabel: '建账交接', method: '逐行取值',
+        mappings: [identity('/' + side, original, pointer)] },
+    })));
+    for (const p of registered) accounting.ensurePeriod(id, p);
+    const client = await quarterClient(id, end);
+    try {
+      const published = await quarterCall(client, 'finance_quarter_review', { target: { accountSetId: id, period: end } });
+      const bundle = JSON.parse(readFileSync(published.bundleRef, 'utf8'));
+      assert.deepEqual(bundle.sheets.find(s => s.name === '资产负债表').rows.find(r => r[0] === '货币资金').slice(1), expected);
+      const version = published.traceVersion, columns = ['opening', month, '2026-02', end], kind = 'balance-sheet';
+      const grid = await ok(http(id, 'report-trace/grid', { version }));
+      const cells = grid.sheets.find(s => s.kind === kind).rows.find(r => r.id === 'cash').cells;
+      for (const [i, column] of columns.entries()) {
+        const input = { version, edition: 'quarterly', period: end, row: 'cash', kind, column };
+        const workbench = await cell(id, input), model = await quarterCall(client, 'finance_report_trace', { action: 'cell', accountSetId: id, ...input });
+        const value = expected[i]?.toFixed(2) ?? null;
+        assert.equal(cells[column], value);
+        for (const result of [workbench, model]) {
+          totals(result, value, value, value == null ? null : '0.00');
+          assert.equal(result.evidenceStatus, value == null ? 'missing' : 'reviewable');
+          assert.equal(result.items[0]?.sources[0]?.location, value == null ? undefined : '/bank');
+        }
+      }
+      assert.equal((await cell(id, { version, period: end, kind, row: 'cash', column: 'opening' })).sourcePeriods[0].to,
+        start === month ? '2025-12' : '2026-01');
+      assert.equal(grid.sheets.find(s => s.kind === 'income-statement').rows[0].cells.quarter, null);
+      assert.equal(grid.sheets.find(s => s.kind === 'cash-flow-statement').rows[0].cells.quarter, null);
+    } finally { await client.close(); }
+  }
+});
+
+async function quarterClient(id, period) {
+  const { dbPath, scope } = resolveDirectFinanceTarget({ accountSetId: id, period });
+  const session = join(root, 'bound-' + id + '.json');
+  writeFileSync(session, JSON.stringify({ version: 'finance-business-session/1', databasePath: dbPath, scope, sourceRoot: originals }));
+  const client = new McpStdioClient(mcpServer, { cwd: root, env: { ...process.env,
+    FINANCE_MCP_PROFILE: 'direct', FINANCE_QUERY_DISCOVERY: 'canonical', FINANCE_REQUIRE_BOUND_READS: '1',
+    FINANCE_API_BASE: 'http://127.0.0.1:' + port, FINANCE_BUSINESS_SESSION: session, FINANCE_REPORT_DIR: join(root, 'reports'),
+  } }).start();
+  await client.initialize('report-trace-quarter-test');
+  return client;
+}
+async function quarterCall(client, name, args) {
+  const response = await client.call(name, args);
+  assert.equal(response.isError, false, response.text);
+  return response.data;
+}
+async function localWrite(id, path, method, body) {
+  const response = await fetch('http://127.0.0.1:' + port + '/api/account-sets/' + id + '/' + path, {
+    method, headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+  });
+  const data = await response.json();
+  assert.equal(response.status, method === 'POST' ? 201 : 200, JSON.stringify(data));
+  return data;
+}
+
+test('期初金额冲突、XLSX 两工作表定位和季度现金分录均可在两端核对', async () => {
+  const key = 'TRACE-OPENING-CASH-XLSX', id = set(key), period = '2026-03';
+  accounting.ensurePeriod(id, '2026-02');
+  const first = file(key, '期初交接.json', { account: '1002', debit: '999.00' });
+  const office = file(key, '报账.json', { date: '2026-03-16', total: 100 });
+  accounting.setOpeningBalances(id, [{ code: '1002', debit: 1000 }, { code: '3001', credit: 1000 }]);
+  const openingEvidence = mappings => ({ items: [{ code: '1002', debit: 1000,
+    businessEvidence: { businessLabel: '交接核对', method: '逐栏校验', mappings } }] });
+  const code = identity('/code', first, '/account'), debit = identity('/debit', first, '/debit');
+  await localWrite(id, 'opening-balances', 'PUT', openingEvidence([code]));
+  const codeVersion = (await exportReport(id, 'balance-sheet')).traceVersion;
+  const getOpening = version => cell(id, { version, kind: 'balance-sheet', row: 'cash', column: 'opening' });
+  const noAmount = await getOpening(codeVersion);
+  totals(noAmount, '1000.00', '1000.00', '0.00');
+  assert.equal(noAmount.evidenceStatus, 'missing');
+  assert.ok(noAmount.gaps.includes('opening_amount_evidence_missing'));
+  await localWrite(id, 'opening-balances', 'PUT', openingEvidence([code, debit]));
+  const version = (await exportReport(id, 'balance-sheet')).traceVersion;
+  const conflict = await getOpening(version);
+  totals(conflict, '1000.00', '1000.00', '0.00');
+  assert.equal(conflict.evidenceStatus, 'conflict');
+  assert.ok(conflict.gaps.includes('opening_evidence_conflict'));
+  assert.deepEqual(conflict.items[0].sources.map(s => [s.location,s.selectedValue,s.valueMatched]),
+    [['/account','1002',true],['/debit','999.00',false]]);
+  assert.equal((await getOpening(codeVersion)).evidenceStatus, 'missing');
+
+  const { default: ExcelJS } = await import('exceljs');
+  const book = new ExcelJS.Workbook(), workbook = join(originals, key, '双表同额.xlsx');
+  for (const name of ['合成办公室甲','合成办公室乙']) {
+    const sheet = book.addWorksheet(name);
+    sheet.addRows([['金额'], [50]]);
+  }
+  await book.xlsx.writeFile(workbook);
+  const split = await localWrite(id, 'vouchers', 'POST', {
+    period, voucher_date: '2026-03-16', number: 13, status: 'posted',
+    entries: [{ code: '5602', debit: 50 }, { code: '5602', debit: 50 }, { code: '1002', credit: 100 }],
+    businessEvidence: { businessLabel: '两个部门', method: '分别取同一列', mappings: [
+      identity('/voucher_date', office, '/date'), identity('/entries/2/credit', office, '/total'),
+      ...['合成办公室甲','合成办公室乙'].map((sheet, i) => ({
+        inputPointer: '/entries/' + i + '/debit', parameterLabel: '部门金额', transform: 'identity',
+        sources: [{ path: workbook, sheet, row: 2, column: '金额' }],
+      })),
+    ] },
+  });
+  const local = await ok(http(id, 'report-trace/voucher', { voucherId: split.id }));
+  assert.deepEqual(local.entries.slice(0,2).map(entry => entry.sources[0].sheet), ['合成办公室甲','合成办公室乙']);
+  const positioned = [];
+  for (const lineNo of [1, 2]) {
+    const result = await field(id, { voucherId: split.id, lineNo, field: 'debit', depth: 'verify' });
+    assert.equal(result.value, '50.00');
+    assert.deepEqual(result.sources[0].location, { sheetIndex: lineNo, row: 2, column: 1 });
+    assert.ok(!JSON.stringify(result).includes('合成办公室'));
+    positioned.push(result.sources[0]);
+  }
+  assert.equal(positioned[0].originalId, positioned[1].originalId);
+  assert.notEqual(positioned[0].positionId, positioned[1].positionId);
+
+  const receipt = async (number, allocations) => {
+    const path = file(key, '实收' + number + '.json', { date: '2026-03-15', cash: 400, bank: 600, total: 1000, a: 450, b: 550 });
+    return localWrite(id, 'vouchers', 'POST', { period, voucher_date: '2026-03-15', number, status: 'posted',
+      entries: [{ code: '1001', debit: 400 }, { code: '1002', debit: 600 }, { code: '5001', credit: 1000 }],
+      businessEvidence: { businessLabel: '两种收款方式', method: '按原件核实实收', mappings: [
+        identity('/voucher_date', path, '/date'), identity('/entries/0/debit', path, '/cash'),
+        identity('/entries/1/debit', path, '/bank'), identity('/entries/2/credit', path, '/total'),
+      ], cashFlowAllocations: allocations.map(([item, amount, pointer]) => ({
+        item, amount, sources: [ref(path, pointer)], reason: '按原件确认现金流用途',
+      })) } });
+  };
+  const sales = '销售产成品、商品、提供劳务收到的现金', voucher = await receipt(12, [[sales, 1000, '/total']]);
+  const client = await quarterClient(id, period);
+  try {
+    const query = { edition: 'quarterly', kind: 'cash-flow-statement', row: 'line:1', column: period, period };
+    const build = () => quarterCall(client, 'finance_quarter_review', { target: { accountSetId: id, period } });
+    const q = await build();
+    const input = { ...query, version: q.traceVersion };
+    const actual = await cell(id, input);
+    totals(actual, '1000.00', '1000.00', '0.00');
+    assert.deepEqual(actual.items.map(item => [item.voucher.voucherId, item.entryId, item.lineNo, item.pointer.field, item.amount, item.sources[0].location]), [
+      [voucher.id, entryIds(voucher.id)[0], 1, 'debit', '400.00', '/cash'],
+      [voucher.id, entryIds(voucher.id)[1], 2, 'debit', '600.00', '/bank'],
+    ]);
+    const model = await quarterCall(client, 'finance_report_trace', { action: 'cell', accountSetId: id, ...input, depth: 'explain' });
+    assert.deepEqual(model.items.map(item => [item.lineNo, item.amount]), [[1,'400.00'],[2,'600.00']]);
+    const missing = await cell(id, { ...input, row: 'line:6' });
+    totals(missing, '0.00', '0.00', '0.00');
+    assert.equal(missing.evidenceStatus, 'missing');
+    assert.equal(missing.pageEvidenceStatus, 'reviewable');
+    assert.ok(missing.gaps.includes('cash_flow_classification_missing'));
+    const uncertain = await receipt(14, [[sales, 450, '/a'], ['收到其他与经营活动有关的现金', 550, '/b']]);
+    const next = await build();
+    const mixed = await cell(id, { ...query, version: next.traceVersion });
+    totals(mixed, '1450.00', '1450.00', '0.00');
+    const support = mixed.items.filter(item => item.voucher.voucherId === uncertain.id);
+    assert.equal(support.length, 1);
+    assert.equal(support[0].pointer, null);
+    assert.equal(support[0].amount, '450.00');
+    assert.equal(support[0].attribution, 'unresolved');
+    assert.deepEqual(support[0].cashLines.map(line => [line.lineNo, line.field, line.amount]), [[1,'debit','400.00'],[2,'debit','600.00']]);
+    assert.ok(mixed.gaps.includes('cash_line_attribution_unresolved'));
+  } finally { await client.close(); }
 });

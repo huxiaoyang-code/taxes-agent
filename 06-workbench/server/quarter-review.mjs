@@ -8,7 +8,7 @@ import {createHash,randomUUID} from 'node:crypto';
 import {resolveDirectFinanceTarget} from './direct-finance-target.mjs';
 import {financeAuditDirectory,listFinanceCalls,readFinanceCall,annotateFinanceCall} from './finance-call-chain.mjs';
 import {DatabaseSync} from 'node:sqlite';
-import {buildQuarterCashFlow,isQuarterCashAccount,SMALL_CASH_FLOW_ITEMS} from './quarter-cash-flow.mjs';
+import {buildQuarterCashFlow,firstAvailableQuarterMonth,isQuarterCashAccount,SMALL_CASH_FLOW_ITEMS} from './quarter-cash-flow.mjs';
 import {finalizeTraceVersion,traceFlowRecorder,withReportTraceTransaction,yuan} from './report-trace-storage.mjs';
 import {quarterTraceSheets,weightsOf} from './report-trace-plans.mjs';
 import {traceSource,trustedSourceRootForTrace} from './report-trace-basis.mjs';
@@ -97,7 +97,7 @@ function makeSheets(snapshot,groups,cashFlow,checks,businessIssues){
   for(const [stage,table]of [['结转前（重建）',month.preClose],['结转后（当前账簿）',month.reports['trial-balance'].data]])balanceRows.push(...table.lines.map(r=>[month.period,stage,r.code,r.name,...balanceFields.map(k=>r[k])]));
  }
  add('科目余额表',['期间','结转状态','科目代码','科目名称','期初借方','期初贷方','本期借方','本期贷方','期末借方','期末贷方'],balanceRows,['text','text','text','text',...Array(6).fill('money')],['结转前为同一快照剔除本月已过账损益结转后的重建口径；未完成结转不会被当作已经结转。']);
- const periods=snapshot.periods,monthly=snapshot.months.filter(x=>!x.missing),first=monthly[0];
+ const periods=snapshot.periods,monthly=snapshot.months.filter(x=>!x.missing),first=firstAvailableQuarterMonth(snapshot.months);
  if(monthly.length===3){const tb=monthly.at(-1).reports['trial-balance'].data;
   balanceRows.push(...tb.lines.map((r,i)=>['季度','当前账簿',r.code,r.name,first.reports['trial-balance'].data.lines[i].opening_debit,first.reports['trial-balance'].data.lines[i].opening_credit,sum(monthly.map(x=>x.reports['trial-balance'].data.lines[i]),'period_debit'),sum(monthly.map(x=>x.reports['trial-balance'].data.lines[i]),'period_credit'),r.closing_debit,r.closing_credit]));
  }
@@ -150,11 +150,18 @@ function publishQuarterTrace(binding, bundle, trace, plans) {
   const lines=new Map(SMALL_CASH_FLOW_ITEMS.map(([label],i)=>[label,i+1]));
   for(const month of bundle.cashFlow.months)for(const t of month.transactions??[]){
    if(t.status!=='classified')continue;
-   const entries=t.cashEntries??[];
-   record('quarter:line:'+lines.get(t.item),month.period,{voucherId:t.voucherId,
-    entryId:entries.length===1?entries[0].entryId:null,amount:storedCents(t.amount),
-    basis:{reason:t.reason,direction:t.direction,original:yuan(t.original),cashEntries:entries,
-      lineNo:entries.length===1?entries[0].lineNo:null,sources:t.sources.map(source=>traceSource(source,root))}});
+   const entries=t.cashEntries, amount=storedCents(t.amount), rowKey='quarter:line:'+lines.get(t.item);
+   const sources=t.sources.map(source=>traceSource(source,root));
+   const basis={reason:t.reason,direction:t.direction,original:yuan(t.original),cashEntries:entries,sources};
+   // 只有分类覆盖该方向的全部收付款，才可按现金分录原金额逐笔归入。
+   const exact=amount===BigInt(t.original);
+   if(exact||entries.length===1){
+    for(const entry of entries)record(rowKey,month.period,{voucherId:t.voucherId,entryId:entry.entryId,
+      amount:exact?BigInt(entry.amountMinor):amount,
+      basis:{...basis,lineNo:entry.lineNo,field:entry.field,accountCode:entry.code,attribution:'identified'}});
+   }else{
+    record(rowKey,month.period,{voucherId:t.voucherId,amount,basis:{...basis,attribution:'unresolved'}});
+   }
   }
   const cashCodes=weightsOf(bundle.accounts.map(a=>a.code).filter(isQuarterCashAccount));
   finalizeTraceVersion(db,trace.id,quarterTraceSheets(bundle,plans,cashCodes));

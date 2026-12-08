@@ -42,6 +42,7 @@ import { auditCanonicalDigest,auditResultSnapshot,auditError } from "./local-aud
 import { parseAuxiliaryAppendix, processAuxiliaryAppendix } from "./auxiliary-import.mjs";
 import { assertAuxiliaryConnection, auxTransaction } from "./auxiliary-storage.mjs";
 import * as A from "./accounting.mjs";
+import { copyImportTrace } from './legacy-import-trace.mjs';
 import { canonicalEnterpriseKey, normalizeEnterpriseIdentity, requireSameEnterpriseIdentity } from "./enterprise-identity.mjs";
 import { resolveNewAccountingProfile } from "./accounting-profiles.mjs";
 import {
@@ -1093,7 +1094,7 @@ function runIncrementalImport(options = {}, {admissionOnly=false,staticOnly=fals
           },
         });
       }
-      const created = A.createVoucher(accountSetId, {
+      const created = A.createVoucher(accountSetId, copyImportTrace(v, {
         period: v.period,
         voucher_date: v.date,
         word: v.word,
@@ -1104,7 +1105,7 @@ function runIncrementalImport(options = {}, {admissionOnly=false,staticOnly=fals
         entries: v.entries,
         businessEvidence:v.businessEvidence,
         amountInputEntries:v.amountInputEntries,
-      });
+      }));
       insertVoucherSource(db, {
         sourceSystem: source.value.system,
         enterpriseKey,

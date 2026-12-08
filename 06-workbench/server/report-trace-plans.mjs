@@ -1,6 +1,6 @@
 
 import { STATEMENT_TITLES, minor } from './report-trace-storage.mjs';
-import { SMALL_CASH_FLOW_ITEMS } from './quarter-cash-flow.mjs';
+import { firstAvailableQuarterMonth, SMALL_CASH_FLOW_ITEMS } from './quarter-cash-flow.mjs';
 
 export function mergeAccountCoefficients(terms) {
   const result = new Map();
@@ -161,6 +161,7 @@ export function quarterTraceSheets(bundle, monthly, cashCodes) {
   const out = [];
   const monthSheets = kind => periods.map(period => monthly[period]?.find(sheet => sheet.kind === kind));
   const hasMissing = bundle.months.some(month => month.missing);
+  const openingIndex = periods.indexOf(firstAvailableQuarterMonth(bundle.months)?.period);
   for (const [kind, title] of Object.entries(STATEMENT_TITLES)) {
     const table = bundle.sheets.find(sheet => sheet.name === title);
     const base = monthSheets(kind);
@@ -180,7 +181,7 @@ export function quarterTraceSheets(bundle, monthly, cashCodes) {
           return [p, source ? { ...source, reportMinor: minor(original) } : unknownCell(p)];
         }));
         if (kind === 'balance-sheet') {
-          const source = monthlyRows[0]?.cells.opening;
+          const source = monthlyRows[openingIndex]?.cells.opening;
           cells.opening = source ? { ...source, reportMinor: minor(displayRow[1]) } : unknownCell(first);
         } else {
           const values = periods.map(p => cells[p]);

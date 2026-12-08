@@ -11,8 +11,9 @@ import { types as nodeTypes } from "node:util";
 // 金额规则（LOCAL-02）：所有金额以「整数分」计算（money.mjs），落库 / 出参统一两位小数；
 // 舍入唯一 ROUND_HALF_UP；合计在分上累加后再转换，禁止把两位小数用浮点求和。
 import { statementObserver, mergeAccountCoefficients, weightsOf } from './report-trace-plans.mjs';
-import { saveTraceOpeningBasis, traceSource, trustedSourceRootForTrace } from './report-trace-basis.mjs';
+import { captureOpeningTrace, saveTraceOpeningBasis, trustedSourceRootForTrace } from './report-trace-basis.mjs';
 import { captureBusinessEvidence } from './business-evidence.mjs';
+import { copyImportTrace, getImportTrace, importCsvField, readLegacyImportTraceFiles, setImportTrace } from './legacy-import-trace.mjs';
 import { db } from "./db.mjs";
 import { runDomainOperation, readDomainOperationBinding,runAuditedBatchStage,copyDomainRequest,currentRequestMetadata,currentDomainOperationMetadata } from "./local-audit-coordinator.mjs";
 import { withAuditSavepoint } from "./local-audit-storage.mjs";
@@ -406,14 +407,15 @@ function setOpeningBalancesBody(setId,items=[]) {
         del.run(setId, it.code);
         ins.run(setId, it.code, centsToNumber(it.debitCents), centsToNumber(it.creditCents));
       }
-      if (it.input.businessEvidence || !sameAmount) {
-        let capture;
+      const sourceRoot = () => trustedSourceRootForTrace(db, setId, process.env.FINANCE_SOURCE_ROOT);
+      const imported = getImportTrace(it.input, sourceRoot);
+      if (it.input.businessEvidence || imported || !sameAmount) {
+        const side = it.debitCents !== 0n ? 'debit' : 'credit';
+        let capture = imported && captureOpeningTrace(imported, sourceRoot(), side);
         if (it.input.businessEvidence) {
           try {
             const evidence = captureBusinessEvidence(it.input, it.input.businessEvidence);
-            const root = trustedSourceRootForTrace(db, setId, process.env.FINANCE_SOURCE_ROOT);
-            capture = { sources: evidence.mappings.filter(m => m.valueMatched && ['/debit', '/credit', '/code'].includes(m.inputPointer))
-              .flatMap(m => m.sources.map(s => traceSource(s, root))) };
+            capture = captureOpeningTrace(evidence, sourceRoot(), side);
           } catch (error) { capture = { sources: [], issue: error.code ?? 'source_unavailable' }; }
         }
         saveTraceOpeningBasis(db, setId, it.code, capture, currentDomainOperationMetadata(db));
@@ -602,7 +604,8 @@ const DERIVED_POSTING = Symbol('内部派生入账依据');
 function createVoucherBody(setId,v={},options={}) {
   return withPostingAttempt(db,setId,'voucher.create.internal',v,()=>{
     validateVoucherCreation(setId,v,options);
-    const guard=inspectPosting(db,setId,v,{formal:v.status==='posted',derived:options[DERIVED_POSTING]??null});
+    const imported = getImportTrace(v, () => trustedSourceRootForTrace(db, setId, process.env.FINANCE_SOURCE_ROOT));
+    const guard=inspectPosting(db,setId,v,{formal:v.status==='posted',derived:options[DERIVED_POSTING]??null,imported});
     const result=createVoucherStored(setId,v,options);
     recordPostingTrace(db, setId, result.id, 'create');
     if(guard.postingEvidenceDigest)result.postingEvidenceDigest=guard.postingEvidenceDigest;
@@ -1835,6 +1838,7 @@ function carryForwardProfitBody(setId, period, { yearEnd = false, retainHistory 
           kind: "carryforward", status: "posted", entries,
         },{[DERIVED_POSTING]:{code:"period_profit_carryforward",dateRule:"经校验期间的月末日",source:"本账套已过账损益科目余额",period:p,
           lines: entries.map((entry, index) => ({
+            direction: entry.debit ? 'debit' : 'credit',
             rule:'carryforward-natural-balance', formula:index<selectedBalances.length?'按科目实际净额作相反分录':'收入自然余额减费用自然余额',
             original:formatCents(storedCents(entry.debit || entry.credit)),
             operands:index<selectedBalances.length?[selectedBalances[index]]:selectedBalances,
@@ -1873,6 +1877,7 @@ function carryForwardProfitBody(setId, period, { yearEnd = false, retainHistory 
           kind: "carryforward", status: "posted", entries: es,
         },{[DERIVED_POSTING]:{code:"year_profit_carryforward",dateRule:"经校验期间的月末日",source:"本账套本年利润科目余额",period:p,
           lines:es.map((entry,index)=>({
+            direction: entry.debit ? 'debit' : 'credit',
             rule:'carryforward-natural-balance', formula:'结转本年利润科目自然余额',
             original:formatCents(storedCents(entry.debit || entry.credit)),
             operands:(index<lines.length?[lines[index]]:lines).map(line=>({code:line.code,
@@ -2229,7 +2234,7 @@ function generateDepreciationBody(setId, period) {
         formula:'原值减净残值，按寿命平均分期，不超过截至上期剩余额；余分归最后一期',
         rounding:'预计残值按分四舍五入，普通分期向下取整，最后一期补足',
       };
-      traceLines.push(basis,basis);
+      traceLines.push({ ...basis, direction: 'debit' }, { ...basis, direction: 'credit' });
       pending.push({ asset_id: c.id, amount });
     }
     // 先做完整阻断判定，再写入任何凭证 / run：部分卡应提与部分卡未入账混在一起时
@@ -2862,8 +2867,9 @@ const META_KEYS = {
 };
 
 /** 把 4 张 CSV 文本解析成导入 payload（不落库）。 */
-export function parseImportTexts(texts = {}, metaOverride = {}) {
+export function parseImportTexts(texts = {}, metaOverride = {}, encoding = 'utf-8') {
   assertLegacyImportSlots(texts);
+  const files = readLegacyImportTraceFiles(texts, encoding);
   const payload = { account_set: { ...metaOverride }, accounts: [], opening_balances: [], vouchers: [] };
   if (texts.meta != null) {
     let found = false;
@@ -2890,21 +2896,24 @@ export function parseImportTexts(texts = {}, metaOverride = {}) {
     }
   }
   if (texts.openings != null) {
-    const rows = readLegacyImportCsv(texts.openings,'openings');
+    const physicalLines = [];
+    const rows = readLegacyImportCsv(texts.openings,'openings',physicalLines);
     const { idx, start } = headerMap(rows, 'openings', [0, 1, 2]);
     for (let i = start; i < rows.length; i++) {
       const row = rows[i];
       // 保留原始金额文本，由 validateImportPayload / importAccountSet 统一严格校验，避免静默归 0。
-      payload.opening_balances.push({
+      payload.opening_balances.push(setImportTrace({
         code: String(row[idx.code] ?? "").trim(),
         debit: String(row[idx.debit] ?? "").trim(), credit: String(row[idx.credit] ?? "").trim(),
-      });
+      }, files.openings && ['debit','credit','code'].map(field =>
+        importCsvField(files.openings, row, physicalLines[i], idx[field], '/' + field))));
     }
   }
   if (texts.vouchers != null) {
-    const rows = readLegacyImportCsv(texts.vouchers,'vouchers');
+    const physicalLines = [];
+    const rows = readLegacyImportCsv(texts.vouchers,'vouchers',physicalLines);
     const { idx, start } = headerMap(rows, 'vouchers', [0, 1, 2, 3, 4, 5, 6, 7]);
-    const groups = new Map();
+    const groups = new Map(), mapped = new Map();
     for (let i = start; i < rows.length; i++) {
       const row = rows[i];
       const period = String(row[idx.period] ?? "").trim();
@@ -2924,6 +2933,15 @@ export function parseImportTexts(texts = {}, metaOverride = {}) {
         summary: String(row[idx.summary] ?? "").trim(), entries: [],
       });
       const g = groups.get(key);
+      if (files.vouchers) {
+        const capture = (field, pointer) => importCsvField(files.vouchers, row, physicalLines[i], idx[field], pointer);
+        if (!mapped.has(key)) mapped.set(key, ['period','word','number','summary'].map(field => capture(field, '/' + field)));
+        const mappings = mapped.get(key);
+        if (!mappings.some(mapping => mapping?.inputPointer === '/voucher_date')) mappings.push(capture('date', '/voucher_date'));
+        for (const field of ['code','summary','debit','credit']) {
+          mappings.push(capture(field, '/entries/' + g.entries.length + '/' + field));
+        }
+      }
       // 保留同一凭证每一行的原始日期，避免只留首行而漏掉后续行的非法日期。
       g.dates.push(String(row[idx.date] ?? "").trim());
       g.entries.push({
@@ -2931,7 +2949,7 @@ export function parseImportTexts(texts = {}, metaOverride = {}) {
         debit: String(row[idx.debit] ?? "").trim(), credit: String(row[idx.credit] ?? "").trim(),
       });
     }
-    payload.vouchers = [...groups.values()];
+    payload.vouchers = [...groups].map(([key, voucher]) => setImportTrace(voucher, mapped.get(key)));
   }
   return payload;
 }
@@ -2942,7 +2960,7 @@ export function resolveLegacyImportPayload({payload,texts,files,paths,encoding,m
   if ([payload,texts,files].filter(value => value != null).length > 1) {
     throw new LegacyImportInputError('legacy_import_input_conflict');
   }
-  if (texts != null || files != null) return parseImportTexts(texts ?? decodeLegacyImportFiles(files,encoding),meta || {});
+  if (texts != null || files != null) return parseImportTexts(texts ?? decodeLegacyImportFiles(files,encoding),meta || {},encoding);
   return payload ?? null;
 }
 
@@ -3132,8 +3150,8 @@ export function normalizeImportPayload(payload = {}, context = null) {
     if (d.value > 0 && c.value > 0) { errors.push(`期初余额第 ${line} 行（科目 ${code}）借贷不能同时有值`); openingHasError = true; }
     odValues.push(d.value); ocValues.push(c.value);
     if (d.subCent || c.subCent) { errors.push(`期初余额第 ${line} 行（科目 ${code}）金额不足一分，不能当成 0 入库`); openingHasError = true; }
-    normalizedOpenings.push({ code, debit: d.value, credit: c.value,
-      ...(o.businessEvidence !== undefined ? { businessEvidence: o.businessEvidence } : {}) });
+    normalizedOpenings.push(copyImportTrace(o, { code, debit: d.value, credit: c.value,
+      ...(o.businessEvidence !== undefined ? { businessEvidence: o.businessEvidence } : {}) }));
   });
   const odCents = sumCents(odValues), ocCents = sumCents(ocValues);
   const od = centsToNumber(odCents), oc = centsToNumber(ocCents);
@@ -3259,10 +3277,10 @@ export function normalizeImportPayload(payload = {}, context = null) {
     const vdCents = sumCents(vdValues), vcCents = sumCents(vcValues);
     const vd = centsToNumber(vdCents), vc = centsToNumber(vcCents);
     if (!entryHasError && vdCents !== vcCents) errors.push(`凭证第 ${line} 张（${label}）借贷不平：借 ${vd} / 贷 ${vc}`);
-    normalizedVouchers.push({
+    normalizedVouchers.push(copyImportTrace(v, {
       period: period || (periodT.ok ? periodT.value : ""), date: dateValue,
       word, number, summary: summaryT.ok ? summaryT.value : "", entries: normalizedEntries, amountInputEntries:v.entries, ...(v.businessEvidence!==undefined?{businessEvidence:v.businessEvidence}:{}),
-    });
+    }));
   });
 
   return {
@@ -3346,10 +3364,10 @@ function importAccountSetBody(payload = {}, { dryRun = false, enterprise, profil
     if (n.opening_balances.length) setOpeningBalancesBody(set.id, n.opening_balances);
     let vcount = 0;
     for (const v of n.vouchers) {
-      createVoucherBody(set.id, {
+      createVoucherBody(set.id, copyImportTrace(v, {
         period: v.period, voucher_date: v.date, word: v.word,
         number: v.number, summary: v.summary, kind: "normal", status: "posted", entries: v.entries, amountInputEntries:v.amountInputEntries, businessEvidence:v.businessEvidence,
-      });
+      }));
       vcount++;
     }
     return {

@@ -8,44 +8,109 @@ import { traceVersion, withReportTraceTransaction } from './report-trace-storage
 
 const fail = code => { throw Object.assign(new Error(code), { code }); };
 
+const knownJsonKeys = new Set([
+  'account', 'accountCode', 'accounts', 'amount', 'amounts', 'areas', 'bank', 'cash', 'code', 'credit',
+  'date', 'debit', 'department', 'description', 'direction', 'entries', 'gross', 'items', 'lines', 'net',
+  'opening', 'period', 'purpose', 'rows', 'shares', 'summary', 'tax', 'total', 'transactions', 'use', 'value',
+  '金额', '借方', '贷方', '摘要', '日期', '用途', '面积', '科目', '合计',
+]);
+const standardWords = new Set(['记','收','付','转','现收','现付','银收','银付']);
+const voucherKinds = new Set(['normal','carryforward','depreciation','correction','red']);
+const privateFields = new Set(['summary', 'voucher_summary', 'account_name', 'auxiliary']);
+const accountCode = value => typeof value === 'string' && /^\d{1,32}$/.test(value) ? value : null;
+const numericText = value => typeof value === 'string' && /^[+-]?\d+(?:\.\d+)?$/.test(value) ? value : null;
+
 function safeSource(source) {
-  const { originalId, sha256, format, row, column, page, region, dependencies, status } = source;
-  // 结构坐标保留，目录、源字段值和自由原文由工作台就地查阅。
-  const location = typeof source.location === 'string' && format === 'json'
-    ? source.location.slice(0, 240) : row ? { row, column } : page ? { page, region } : source.location?.slice?.(0, 120);
-  return { originalId, sha256, format, location, status, dependencies: dependencies?.map(safeSource) };
+  const { originalId, positionId, sha256, format, row, column, page, region, sheetIndex, dependencies,
+    status, inputPointer, valueMatched } = source;
+  // 结构化资料的自由键名也可能含业务原文。未知键由本机的精确定位复核。
+  const pointer = source.location;
+  const jsonLocation = typeof pointer === 'string' && /^\/(?!$)/.test(pointer)
+    && pointer.slice(1).split('/').every(key => knownJsonKeys.has(key) || /^\d{1,8}$/.test(key)) ? pointer : null;
+  const location = format === 'json' ? jsonLocation
+    : row ? { ...(sheetIndex ? { sheetIndex } : {}), row, column } : page ? { page, region } : null;
+  return { originalId, positionId, sha256, format, location, status, inputPointer, valueMatched, dependencies: dependencies?.map(safeSource) };
 }
 
 function safeVoucher(voucher) {
   if (!voucher) return undefined;
   const { voucherId, word, number, period, voucher_date, kind, status, created_at } = voucher;
-  return { voucherId, word, number, period, voucher_date, kind, status, created_at };
+  return { voucherId, word: standardWords.has(word) ? word : null, number, period, voucher_date,
+    kind: voucherKinds.has(kind) ? kind : null, status, created_at };
 }
 
+function safeCalculation(calculation, value, unit) {
+  if (!calculation) return calculation;
+  if (unit !== 'CNY') return { formula: calculation.formula, originalResult: value };
+  const { rule, formula, rounding, direction, field, original, originalResult, result, difference, signedResult,
+    assetId, startPeriod, acquiredPeriod, residualRate, lifeMonths, periodIndex, accumulatedBefore, residual,
+    scheduled, remaining, remainderPart, remainder, part, amounts, basis, allocated, operands } = calculation;
+  const safeOperands = operands?.map(operand => {
+    if (typeof operand === 'string') return numericText(operand) ?? (/^[¥￥]?\s*[+-]?\d[\d,.]*\s*$/.test(operand) ? operand : null);
+    const { code, natural, sign, balance } = operand;
+    return { code: accountCode(code), natural, sign, balance: balance && {
+      opening: balance.opening, debit: balance.debit, credit: balance.credit, net: balance.net,
+    } };
+  });
+  return { rule, formula, rounding, direction, field, original, originalResult, result, difference, signedResult,
+    assetId, startPeriod, acquiredPeriod, residualRate, lifeMonths, periodIndex, accumulatedBefore, residual, scheduled,
+    remaining, remainderPart, remainder, part, amounts, basis, allocated, operands: safeOperands };
+}
+
+// 只投影有确定业务含义的原件用途枚举。自由理由和未登记的用途值通过本机引用查看。
+const businessUses = new Set(['行政办公用房','行政办公用途','行政办公','办公用房','办公用途',
+  '物业管理','管理部门','销售部门','生产车间','销售用房','生产用房']);
+const purposeLocation = /\/(?:use|purpose|用途)$/;
+const numberedRule = /^(?:第[\d一二三四五六七八九十百]+[条款项页行节章节](?:[、／ ]|$)){1,4}$/;
+const isCodeField = field => ['code', 'account_code', 'account_name'].includes(field);
+
 export function projectReportTrace(result) {
-  if (result.candidates) return result;
+  if (result.candidates) return { ...result, candidates: result.candidates.map(candidate =>
+    candidate.voucherId ? safeVoucher(candidate) : candidate) };
   if (result.items) return { ...result, items: result.items.map(item => ({
     ...item, voucher: safeVoucher(item.voucher), sources: item.sources.map(safeSource),
     pointer: item.pointer && { ...item.pointer, voucher: safeVoucher(item.pointer.voucher) },
     allocation: item.allocation && { original: item.allocation.original, adopted: item.allocation.adopted },
   })) };
-  const { reason, method, rules, ...dto } = result;
-  const localFields = ['summary', 'voucher_summary', 'account_name', 'auxiliary'];
+  const { reason, systemReason, method, rules, calculation, selectionAmount, valueMatched, inputPointer, ...dto } = result;
+  const isLocal = privateFields.has(result.field) || result.field === 'word' && !standardWords.has(result.value)
+    || result.field === 'kind' && !voucherKinds.has(result.value)
+    || isCodeField(result.field) && result.field !== 'account_name' && accountCode(result.value) === null;
   const value = result.field === 'auxiliary' ? result.value?.map(({ project, department, party, debitMinor, creditMinor }) =>
     ({ projectId: project?.id, departmentId: department?.id, partyId: party?.id, debitMinor, creditMinor }))
-    : localFields.includes(result.field) ? null : result.value;
-  const localParams = new URLSearchParams({ trace: 'voucher', set: String(result.accountSetId),
-    voucher: String(result.voucher.voucherId), line: String(result.lineNo) });
+    : isLocal ? null : result.value;
+  const localParams = new URLSearchParams({ trace: 'field', set: String(result.accountSetId),
+    voucher: String(result.voucher.voucherId), line: String(result.lineNo), entry: String(result.entryId), field: result.field });
   if (result.version) localParams.set('version', result.version);
-  return { ...dto, value, localValue: localFields.includes(result.field),
-    localReview: '/?' + localParams.toString(),
-    voucher: safeVoucher(result.voucher), sources: result.sources.map(safeSource),
-    reason: result.sourceType === 'system_operation' || result.sourceType === 'derived' && !result.sources.length ? reason : null,
-    recordedReason: Boolean(reason), rules: rules?.map((rule, index) => ({ index: index + 1, hasLocator: Boolean(rule.locator) })),
-    ...(method && dto.calculation ? { method: dto.calculation.formula ?? null } : {}),
+  const localReview = '/?' + localParams.toString();
+  const safeCalc = safeCalculation(calculation, value, result.unit);
+  const recordedReason = Boolean(reason);
+  const reasonRef = recordedReason ? localReview + '#trace-recorded-reason' : null;
+  const facts = result.sourceType === 'recorded_judgment' && isCodeField(result.field)
+    ? result.sources.filter(source => !source.observation && businessUses.has(source.selectedValue)
+        && purposeLocation.test(source.location ?? ''))
+      .map(source => ({ fact: 'recorded_use', value: source.selectedValue, source: safeSource(source) }))
+    : [];
+  const selectedAmount = selectionAmount && {
+    inputPointer: selectionAmount.inputPointer,
+    calculation: safeCalculation(selectionAmount.calculation, null, 'CNY'),
+    sources: selectionAmount.sources.map(safeSource),
+  };
+  const selectionReason = facts.length ? '当时用于科目选择的原件用途为' + facts.map(fact => fact.value).join('、') : null;
+  return { ...dto, value, localValue: isLocal, localReview, voucher: safeVoucher(result.voucher),
+    sources: result.sources.map(safeSource), reason: selectionReason ?? systemReason, recordedReason, reasonRef,
+    reasonStatus: !recordedReason ? 'missing' : reason === systemReason ? 'available' : 'local_review',
+    ...(valueMatched !== undefined ? { recordedBasis: {
+      inputPointer, transform: result.transform ?? null, valueMatched, adoptedValue: value, facts,
+      ...(selectedAmount ? { relatedAllocation: selectedAmount } : {}),
+    } } : {}),
+    ...(rules ? { rules: rules.map((rule, index) => ({
+      index: index + 1, hasLocator: Boolean(rule.locator),
+      ...(numberedRule.test(rule.locator ?? '') ? { locator: rule.locator } : {}), reference: localReview + '#trace-rule-' + (index + 1),
+    })) } : {}),
+    ...(calculation !== undefined ? { calculation: safeCalc, method: safeCalc?.formula ?? null } : {}),
   };
 }
-
 export function callReportTrace(args) {
   const binding = resolveDirectFinanceLedger(args.accountSetId);
   const session = resolveBusinessSessionBinding();

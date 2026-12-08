@@ -4,7 +4,7 @@ import {
   replayTraceSlot, traceError, traceInstalled, traceSlotPage, traceVersion, traceVersionHeader, yuan,
 } from './report-trace-storage.mjs';
 import {
-  describeVoucherField, loadPinnedOriginal, mappingEvidence, presentedSource, summarizeEvidence,
+  activeVoucherSide, describeVoucherField, loadPinnedOriginal, mappingEvidence, presentedSource, summarizeEvidence,
 } from './report-trace-basis.mjs';
 import { formatCents } from './money.mjs';
 
@@ -87,9 +87,7 @@ function fieldValue(voucher, entry, field) {
   if (field === 'account_code') return entry.code;
   if (field === 'voucher_summary') return voucher.summary;
   if (field === 'direction' || field === 'amount') {
-    const active = entry.debit === null || entry.credit === null ? null
-      : entry.debit !== '0.00' && entry.credit === '0.00' ? 'debit'
-      : entry.credit !== '0.00' && entry.debit === '0.00' ? 'credit' : null;
+    const active = activeVoucherSide(entry);
     return field === 'direction' ? active : active ? entry[active] : null;
   }
   return (Object.hasOwn(entry, field) ? entry[field] : voucher[field]) ?? null;
@@ -107,7 +105,7 @@ export function readTraceVoucher(db, accountSetId, options = {}) {
       return { voucherId, period, word, number, voucher_date };
     }) };
   const raw = matches[0], voucher = voucherIdentity(raw), basis = parseTraceJson(raw.basis);
-  const { field, lineNo, depth } = options;
+  const { field, lineNo, depth, entryId } = options;
   const cache = new Map();
   const scope = { accountSetId, version: snapshot?.version ?? null, edition: snapshot?.edition ?? null };
   if (field) {
@@ -115,6 +113,7 @@ export function readTraceVoucher(db, accountSetId, options = {}) {
     const entries = entryRows(db, accountSetId, snapshot, voucher.voucherId, lineNo);
     if (entries.length !== 1) throw traceError(entries.length ? 'report_trace_line_ambiguous' : 'report_trace_line_not_found');
     const entry = entryIdentity(entries[0], snapshot);
+    if (entryId !== undefined && entryId !== entry.entryId) throw traceError('report_trace_line_not_found');
     return { ...scope, voucher, entryId: entry.entryId, lineNo,
       ...describeVoucherField({ voucher, entry, field, basis, value: fieldValue(voucher, entry, field), deep: depth, cache, auxiliaryBasis: entry.auxiliaryBasis }) };
   }
@@ -138,21 +137,22 @@ function distinctSources(sources) {
 
 function readFlowEvidence(db, id, row) {
   const basis = parseTraceJson(row.basis);
-  if (basis?.sources?.length) return basis;
-  if (!row.entry_id) return basis;
+  if (!row.entry_id || basis?.lineNo) return basis;
   const line = db.prepare('SELECT line_no FROM report_trace_entries WHERE snapshot_id=? AND entry_id=?').get(id, row.entry_id);
   return { ...basis, lineNo: line?.line_no };
 }
 
-function entryPointer(voucher, lineNo, row, term) {
+function entryPointer(voucher, lineNo, row, term, flow) {
   if (!lineNo) return null;
-  const axis = term.axis === 'cash' || term.axis === 'net' ? 'amount' : term.axis;
+  const axis = flow?.field ?? (term.axis === 'cash' || term.axis === 'net' ? 'amount' : term.axis);
   return { voucher, lineNo, field: axis, entryId: row.entry_id };
 }
 
 export function readTraceCell(db, accountSetId, options) {
   assertAccountSet(db, accountSetId);
   const { offset, limit } = pages(options);
+  const view = options.view ?? 'all';
+  if (!['all', 'gaps'].includes(view)) throw traceError('report_trace_page_invalid');
   const version = traceVersion(db, accountSetId, options);
   if (!version) throw traceError('report_trace_version_not_found');
   const sheet = JSON.parse(version.reports).find(table => table.kind === options.kind);
@@ -173,51 +173,78 @@ export function readTraceCell(db, accountSetId, options) {
       if (term.bucket === 'opening') {
         const opening = parseTraceJson(detail.basis);
         const sources = (opening?.sources ?? []).map(s => presentedSource(s, cache));
-        items.push({ kind: 'opening', accountCode: term.code, amount, sources,
-          adoptedAmount: amount, evidenceStatus: sources.length ? summarizeEvidence(sources.map(s => s.status)) : 'missing' });
+        const evidenceStatus = summarizeEvidence([opening?.status ?? (sources.length ? 'unreviewed' : 'missing'),
+          ...sources.map(s => s.status)]);
+        items.push({ kind: 'opening', accountCode: term.code, amount, sources, adoptedAmount: amount,
+          evidenceStatus, evidenceGaps: opening?.gaps ?? [] });
         continue;
       }
       const v = readVoucher.get(version.id, detail.voucher_id), voucher = voucherIdentity(v), basis = parseTraceJson(v.basis);
       const flow = term.bucket === 'flow' ? readFlowEvidence(db, version.id, detail) : null;
       const lineNo = detail.line_no ?? flow?.lineNo ?? null;
-      const pointer = entryPointer(voucher, lineNo, detail, term);
-      const mappings = (basis?.mappings ?? []).filter(m => m.inputPointer === '/entries/' + (lineNo - 1) + '/debit' ||
-        m.inputPointer === '/entries/' + (lineNo - 1) + '/credit');
-      const sources = distinctSources(flow?.sources?.length ? flow.sources.map(s => presentedSource(s, cache))
-        : mappings.flatMap(mapping => mappingEvidence(mapping, cache).sources));
+      const pointer = entryPointer(voucher, lineNo, detail, term, flow);
+      const prefix = '/entries/' + (lineNo - 1) + '/';
+      const mappings = (basis?.mappings ?? []).filter(m => m.inputPointer === prefix + 'debit' || m.inputPointer === prefix + 'credit');
+      const mappedEvidence = mappings.map(mapping => mappingEvidence(mapping, cache));
+      const sources = distinctSources([...mappedEvidence.flatMap(evidence => evidence.sources),
+        ...(flow?.sources ?? []).map(source => presentedSource(source, cache))]);
+      let cashLines;
+      if (flow?.cashEntries?.length) {
+        const field = flow.direction === 'in' ? 'debit' : 'credit';
+        cashLines = flow.cashEntries.map(({ entryId, lineNo, code, amountMinor }) => ({
+          entryId, lineNo, code, field, amount: yuan(amountMinor ?? db.prepare(
+            'SELECT debit,credit FROM report_trace_entries WHERE snapshot_id=? AND entry_id=?'
+          ).get(version.id, entryId)?.[field]),
+        }));
+      }
+      const legacyGroup = cashLines?.length > 1 && !pointer;
+      const attribution = flow?.attribution ?? (legacyGroup
+        ? yuan(detail.contribution) === flow.original ? 'support_only' : 'unresolved'
+        : null);
+      const evidenceGaps = attribution === 'unresolved' ? ['cash_line_attribution_unresolved'] : [];
       const allocation = mappings.find(m => m.calculation)?.calculation ?? basis?.derived?.lines?.[lineNo - 1] ?? flow;
       items.push({
         kind: term.bucket === 'flow' ? 'cash_allocation' : 'entry', voucher, entryId: detail.entry_id ?? null,
-        lineNo, pointer, accountCode: detail.code ?? null, amount, sources,
+        lineNo, pointer, accountCode: detail.code ?? flow?.accountCode ?? null, amount, sources, evidenceGaps,
+        ...(cashLines ? { cashLines, attribution } : {}),
         ...(allocation ? { allocation: { original: allocation.original, adopted: amount, reason: allocation.reason } } : {}),
         ...(options.depth && flow ? { flowCalculation: {
           method: flow.method, basis: flow.basis, operands: flow.operands, internalTransfer: flow.internalTransfer,
           rounding: flow.rounding, remainderPart: flow.remainderPart, remainder: flow.remainder,
-          cashLines: flow.cashLines ?? flow.cashEntries, counterpartLines: flow.counterpartLines,
+          cashLines: cashLines ?? flow.cashLines, counterpartLines: flow.counterpartLines,
           adopted: amount,
         } } : {}),
         evidenceStatus: summarizeEvidence([
-          ...mappings.map(mapping => mappingEvidence(mapping, cache).status), ...sources.map(s => s.status),
-          ...(!sources.length && !basis?.derived ? ['missing'] : []),
+          ...mappedEvidence.map(evidence => evidence.status), ...sources.map(s => s.status),
+          ...(!sources.length && !basis?.derived || evidenceGaps.length ? ['missing'] : []),
         ]),
       });
     }
     skip = 0;
   }
   const difference = cell.sumMinor == null || cell.reportMinor == null ? null : BigInt(cell.sumMinor) - BigInt(cell.reportMinor);
-  const gaps = [...(cell.gaps ?? []), ...new Set([
-    ...items.map(item => item.evidenceStatus).filter(status => status !== 'reviewable'),
-    ...(cell.evidenceMissing ? ['missing'] : []), ...(items.some(item => item.amount === null) ? ['amount_unknown'] : []),
-  ])];
+  const pageGaps = [...new Set(items.flatMap(item => [
+    ...(item.evidenceStatus === 'reviewable' ? [] : [item.evidenceStatus]), ...item.evidenceGaps,
+    ...(item.amount === null ? ['amount_unknown'] : []),
+  ]))];
+  const recordedGaps = [...(cell.gaps ?? []), ...(cell.evidenceMissing ? ['missing'] : [])];
+  const gaps = [...new Set([...recordedGaps, ...pageGaps])];
+  const pageEvidenceStatus = summarizeEvidence(items.map(item => item.evidenceStatus));
+  const unchecked = cell.count - items.length;
+  const evidenceStatus = summarizeEvidence([
+    ...(recordedGaps.length ? ['missing'] : []), pageEvidenceStatus, ...(unchecked ? ['unreviewed'] : []),
+  ]);
   const status = difference === null ? 'not_calculable' : difference === 0n ? 'matched' : 'difference';
   const result = {
     ...traceVersionHeader(version), kind: sheet.kind, table: sheet.title ?? STATEMENT_TITLES[sheet.kind],
     form: sheet.form, row: row.id, label: row.label, column: column.key,
     columnLabel: column.label,
     sourcePeriods: cell.sourcePeriods, reportAmount: yuan(cell.reportMinor), sum: yuan(cell.sumMinor), difference: yuan(difference),
-    amountStatus: status, evidenceStatus: summarizeEvidence([...gaps.map(gap => typeof gap === 'string' ? gap : 'missing')]),
-    gaps, items, offset, totalCount: cell.count,
-    evidenceCoverage: { recordedMissing: cell.evidenceMissing ?? 0, recheckedOnPage: items.length }, nextOffset: offset + items.length < cell.count ? offset + items.length : null,
+    amountStatus: status, evidenceStatus, pageEvidenceStatus, gaps, pageGaps, view,
+    items: view === 'gaps' ? items.filter(item => item.evidenceStatus !== 'reviewable' || item.evidenceGaps.length || item.amount === null) : items,
+    offset, limit, totalCount: cell.count,
+    evidenceCoverage: { recordedMissing: cell.evidenceMissing ?? 0, recheckedOnPage: items.length, unchecked },
+    nextOffset: offset + items.length < cell.count && items.length ? offset + items.length : null,
   };
   if (options.depth) {
     const recalculated = options.depth === 'recalculate' ? cell.terms.map(term => replayTraceSlot(db, version.id, term)) : [];

@@ -228,14 +228,14 @@ function balanceReviewWarnings(statement, window) {
 }
 
 /** 生成本机内部 CSV 下载，不写记账数据。 */
-export function buildReportExport(setId, options = {}, { observer, capture = true, version, traceInFile = true } = {}) {
+export function buildReportExport(setId, options = {}, { observer, capture = true, version, traceInFile = true, deferPublish = false } = {}) {
   if (!capture || observer || importSchema.readOnly || !STATEMENT_KINDS.includes(options?.kind)) {
     return generateReportExport(setId, options, { observer, version, traceInFile });
   }
-  return withReportTraceTransaction(db, () => generateReportExport(setId, options, { capture: true, traceInFile }));
+  return withReportTraceTransaction(db, () => generateReportExport(setId, options, { capture: true, traceInFile, deferPublish }));
 }
 
-function generateReportExport(setId, options, { observer, capture, version, traceInFile }) {
+function generateReportExport(setId, options, { observer, capture, version, traceInFile, deferPublish }) {
   if (!options || typeof options !== "object" || Array.isArray(options)) fail("report_options_invalid");
   const { kind, period, format = "csv", code } = options;
   if (!KINDS.includes(kind)) fail("report_kind_unsupported", { supported: KINDS });
@@ -308,11 +308,26 @@ function generateReportExport(setId, options, { observer, capture, version, trac
     if (report.reportStatus.partialValues) report.warnings.push({ code: "report_partial_values", message: "本报表存在待核项目。已按账面列入的异常余额与未列入合计的金额见相应诊断。" });
   }
   // JSON 会静默把 Infinity/NaN 转为 null；输出任何文件前先拒绝损坏金额。
+  let pendingTrace;
   if (snapshot) {
-    finalizeTraceVersion(db, snapshot.id, [monthlyTraceSheet(report, trace)]);
+    const sheets = [monthlyTraceSheet(report, trace)];
+    if (deferPublish) {
+      // 办公文件在异步渲染完成前不发布。快照始终沿用生成原表时冻结的账簿。
+      pendingTrace = {
+        publish: () => withReportTraceTransaction(db, () => {
+          if (!db.prepare('SELECT 1 FROM report_trace_versions WHERE id=? AND version=? AND reports IS NULL')
+            .get(snapshot.id, snapshot.version)) fail('report_trace_version_not_found');
+          finalizeTraceVersion(db, snapshot.id, sheets);
+        }),
+        discard: () => withReportTraceTransaction(db, () => db.prepare(
+          'DELETE FROM report_trace_versions WHERE id=? AND version=? AND reports IS NULL'
+        ).run(snapshot.id, snapshot.version)),
+      };
+    } else finalizeTraceVersion(db, snapshot.id, sheets);
     report.traceVersion = snapshot.version;
   } else if (version) report.traceVersion = version;
   requireFiniteNumbers(report);
   const suffix = account ? `-${account.code.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 64)}` : "";
-  return { filename: `${kind}-${id}-${period}${suffix}.csv`, contentType: "text/csv; charset=utf-8", body: toCsv(report, traceInFile), report };
+  return { filename: `${kind}-${id}-${period}${suffix}.csv`, contentType: "text/csv; charset=utf-8",
+    body: toCsv(report, traceInFile), report, ...(pendingTrace && { pendingTrace }) };
 }

@@ -9,6 +9,7 @@
  * 其余可调用的账务工具经 backend.mjs 请求 FINANCE_API_BASE 的模型投影接口。
  */
 import { createInterface } from "node:readline";
+import { createHash } from 'node:crypto';
 import { readFileSync, existsSync, openSync, closeSync, fstatSync, lstatSync, readSync, realpathSync, constants } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { basename, dirname, join, resolve, isAbsolute, posix } from "node:path";
@@ -194,7 +195,7 @@ function listSkills(view) {
 function readPathTexts(args) {
   assertLegacyImportSlots(args.paths);
   const texts = { ...(args.texts || {}) };
-  const encoding = args.encoding || "utf-8";
+  const encoding = args.encoding || "utf-8", sources = {};
   for (const key of LEGACY_IMPORT_SLOTS) {
     const p = args.paths[key];
     if (p === undefined || p === null || p === "") continue;
@@ -209,8 +210,11 @@ function readPathTexts(args) {
     }
     const bytes = readFileSync(p);
     texts[key] = decodeLegacyImportCsv(bytes,encoding,key);
+    if (key === 'openings' || key === 'vouchers') sources[key] = {
+      path: resolve(p), bytes: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex'),
+    };
   }
-  return texts;
+  return { texts, sources };
 }
 
 function preflightTool(name,args={}) {
@@ -285,7 +289,9 @@ async function callTool(name, args = {}, executionOptions={}) {
   if (name === "legacy_book_import" || name === "book_import_incremental") {
     if (args.paths && typeof args.paths === "object") {
       try {
-        payload.texts = readPathTexts(args);
+        const { texts, sources } = readPathTexts(args);
+        payload.texts = texts;
+        if (Object.keys(sources).length) executionOptions = { ...executionOptions, legacyImportPathSources: sources };
         delete payload.paths;
       } catch (error) {
         if (error instanceof ToolCallError) throw error;

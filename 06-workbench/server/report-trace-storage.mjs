@@ -90,13 +90,14 @@ export function traceFlowRecorder(db, id) {
     insert.run(id, rowKey, period, voucherId, entryId ?? null, amount, basis ? JSON.stringify(basis) : null);
 }
 
-function statSql(axes) {
+function statSql(axes, missing) {
   return axes.flatMap(axis => {
     const expr = axisSql[axis];
     return [
       `COUNT(*) FILTER(WHERE ${expr}<>0 OR ${expr} IS NULL) ${axis}_count`,
       `COUNT(*) FILTER(WHERE ${expr} IS NULL) ${axis}_unknown`,
       `report_trace_sum(${expr}) ${axis}_minor`,
+      ...(missing ? [`COUNT(*) FILTER(WHERE (${expr}<>0 OR ${expr} IS NULL) AND (${missing})) ${axis}_missing`] : []),
     ];
   }).join(',');
 }
@@ -104,12 +105,10 @@ function statSql(axes) {
 function slotTotals(db, id) {
   configureReportTraceTotals(db);
   const axes = ['net', 'debit', 'credit'];
-  const entries = db.prepare(`SELECT e.code,e.period,e.bucket,${statSql(axes)}
-    ,SUM(CASE WHEN v.basis IS NULL THEN 1 ELSE 0 END) evidence_missing
+  const entries = db.prepare(`SELECT e.code,e.period,e.bucket,${statSql(axes, 'v.basis IS NULL')}
     FROM report_trace_entries e JOIN report_trace_vouchers v ON v.snapshot_id=e.snapshot_id AND v.voucher_id=e.voucher_id
     WHERE e.snapshot_id=? AND e.bucket<>'unposted' GROUP BY e.code,e.period,e.bucket`).all(id);
-  const openings = db.prepare(`SELECT code,'opening' bucket,'' period,${statSql(axes)},
-    SUM(CASE WHEN basis IS NULL OR json_array_length(basis,'$.sources')=0 THEN 1 ELSE 0 END) evidence_missing
+  const openings = db.prepare(`SELECT code,'opening' bucket,'' period,${statSql(axes, "basis IS NULL OR json_array_length(basis,'$.sources')=0 OR json_extract(basis,'$.status')='missing'")}
     FROM report_trace_openings WHERE snapshot_id=? GROUP BY code`).all(id);
   const flows = db.prepare(`SELECT row_key code,period,'flow' bucket,${statSql(['cash'])}
     FROM report_trace_flows WHERE snapshot_id=? GROUP BY row_key,period`).all(id);
@@ -132,7 +131,7 @@ function planTerms(ranges, slots) {
       if (!sign || !count) continue;
       terms.push({
         code: slot.code, period: slot.period, bucket: slot.bucket, axis, sign, count,
-        unknown: slot[axis + '_unknown'], minor: slot[axis + '_minor'], evidenceMissing: Math.min(slot.evidence_missing ?? 0, count),
+        unknown: slot[axis + '_unknown'], minor: slot[axis + '_minor'], evidenceMissing: slot[axis + '_missing'] ?? 0,
       });
     }
   }

@@ -488,7 +488,7 @@ async function downloadReport() {
 /* 本机报表金额、凭证和原件查看 */
 const traceStatus = {
   matched: '相符', difference: '有差额', not_calculable: '不可计算',
-  reviewable: '可复核', missing: '缺失', conflict: '冲突', original_unavailable: '原版原件当前不可复核',
+  reviewable: '可复核', unreviewed: '尚未查完', missing: '缺失', conflict: '冲突', original_unavailable: '原版原件当前不可复核',
 };
 const traceText = {
   report_trace_version_not_found: '没有找到该账套及期间的报表版本',
@@ -496,8 +496,14 @@ const traceText = {
   voucher_not_found: '没有找到该账套的凭证',
   period_missing: '该月未生成原表金额',
   cash_flow_classification_missing: '存在待分类的现金收付',
+  opening_evidence_conflict: '期初依据与账面字段冲突',
+  opening_amount_evidence_missing: '缺少期初金额依据',
+  cash_line_attribution_unresolved: '缺少分类金额与各现金分录的对应依据',
+  historical_reason_missing: '当时未记录选取理由', amount_unknown: '存在未知贡献金额',
 };
 const traceCaption = value => traceStatus[value] ?? traceText[value] ?? value;
+const traceGap = gap => typeof gap === 'string' ? traceCaption(gap)
+  : [gap.accountCode, gap.reason ?? gap.code ?? gap.reasons?.join('、')].filter(Boolean).join(' ');
 const traceAmount = value => value == null ? '未知' : String(value);
 function tracePath(setId, action, options = {}) {
   const query = new URLSearchParams(Object.entries(options).filter(([, value]) => value != null && value !== ''));
@@ -580,38 +586,87 @@ async function showTraceCell(setId, params) {
     ['表式', first.table], ['期间', first.period], ['版本', first.version],
     ['报表金额（元）', traceAmount(first.reportAmount)], ['全量明细合计（元）', traceAmount(first.sum)],
     ['差额（元）', traceAmount(first.difference)], ['金额核对', traceCaption(first.amountStatus)],
-    ['依据', traceCaption(first.evidenceStatus)],
   ];
-  body.innerHTML = `<dl class="trace-summary">${labels.map(([label, value]) => `<div><dt>${esc(label)}</dt><dd class="trace-wrap">${esc(value)}</dd></div>`).join('')}</dl>
-    ${first.gaps.length ? `<p class="hint">依据缺口 ${esc(first.gaps.map(gap => typeof gap === 'string' ? traceCaption(gap) : [gap.accountCode, gap.reason ?? gap.code ?? gap.reasons?.join('、')].filter(Boolean).join(' ')).join(' · '))}</p>` : ''}
-    <div data-trace-items></div><p data-trace-pages></p>`;
-  const sources = traceSourceRenderer(body, setId, first.version);
-  async function page(response) {
-    const vouchers = response.items;
+  body.innerHTML = `<dl class="trace-summary">${labels.map(([label, value]) => `<div><dt>${esc(label)}</dt><dd class="trace-wrap">${esc(value)}</dd></div>`).join('')}
+    <div><dt>整格依据</dt><dd data-trace-evidence></dd></div><div><dt>本页依据</dt><dd data-trace-page-evidence></dd></div></dl>
+    <p class="hint" data-trace-coverage></p><p class="hint" data-trace-gaps></p>
+    <button type="button" data-trace-mode></button><div data-trace-items></div><p data-trace-pages></p>`;
+  const request = { ...params, version: first.version };
+  const sourceRoot = $('[data-trace-items]', body);
+  function page(response) {
+    const { items: vouchers, evidenceCoverage, totalCount, offset, limit, view } = response;
+    const filter = view === 'gaps';
+    $('[data-trace-evidence]', body).textContent = traceCaption(response.evidenceStatus);
+    $('[data-trace-page-evidence]', body).textContent = traceCaption(response.pageEvidenceStatus);
+    $('[data-trace-coverage]', body).textContent = `整格共 ${totalCount} 条，本页检查 ${evidenceCoverage.recheckedOnPage} 条`
+      + (evidenceCoverage.unchecked ? `，其余 ${evidenceCoverage.unchecked} 条未在本页检查。` : '。');
+    const gaps = $('[data-trace-gaps]', body);
+    gaps.hidden = !response.gaps.length;
+    gaps.textContent = '已知缺口 ' + response.gaps.map(traceGap).join(' · ');
+    const mode = $('[data-trace-mode]', body);
+    mode.textContent = filter ? '显示本页全部明细' : '查找证据缺口';
+    mode.onclick = guard(async () => page(await traceApi(setId, 'cell', { ...request, offset: 0, view: filter ? 'all' : 'gaps' })));
+    const rows = document.createElement('div');
+    const sources = traceSourceRenderer(rows, setId, first.version);
     const html = vouchers.map((item, index) => {
       const label = item.voucher ? item.voucher.word + '-' + item.voucher.number : '建账期初';
       const button = item.voucher ? `<button data-trace-voucher="${index}">${esc(label)}</button>` : esc(label);
       const adopted = item.allocation?.original != null
         ? `<div>原始总额 ${esc(item.allocation.original)} 元 · 本格采用 ${esc(traceAmount(item.amount))} 元</div>` : '';
+      const support = item.cashLines && !item.lineNo ? item.cashLines.map((line, j) =>
+        `<div><button data-support-item="${index}" data-support-line="${j}">第${line.lineNo}行 ${esc(line.code)} ${esc(traceAmount(line.amount))} 元</button></div>`).join('') : '';
+      const evidence = item.evidenceStatus !== 'reviewable' ? `<div>${esc(traceCaption(item.evidenceStatus))}</div>` : '';
       return `<tr><td>${esc(item.voucher?.period ?? first.sourcePeriods[0]?.from)}<br>${button}</td>
-        <td>${esc(item.lineNo == null ? item.accountCode ?? '凭证级分配' : '第' + item.lineNo + '行 ' + (item.accountCode ?? ''))}</td>
-        <td class="num">${esc(traceAmount(item.amount))}</td><td>${adopted}${sources(item.sources) || esc(traceCaption(item.evidenceStatus))}</td></tr>`;
+        <td>${esc(item.lineNo == null ? item.accountCode ?? '凭证级分配' : '第' + item.lineNo + '行 ' + (item.accountCode ?? ''))}
+        ${support}${support ? '<div>以上为支持分录，分录金额未逐笔计入本格。</div>' : ''}</td>
+        <td class="num">${esc(traceAmount(item.amount))}</td><td>${adopted}${evidence}${item.evidenceGaps.map(gap => `<div>${esc(traceGap(gap))}</div>`).join('')}${sources(item.sources)}</td></tr>`;
     });
-    const target = $('[data-trace-items]', body);
-    target.innerHTML = html.length ? traceTable(['期间／凭证', '分录／科目', '贡献（元）', '依据'], html) : '<p>本格没有可列出的分录。</p>';
-    $$('[data-trace-voucher]', target).forEach(button => {
+    rows.innerHTML = html.length ? traceTable(['期间／凭证', '分录／科目', '贡献（元）', '依据'], html)
+      : `<p>${filter ? '本页未发现可定位的分录证据缺口。' : '本格没有可列出的分录。'}</p>`;
+    sourceRoot.replaceChildren(rows);
+    $$('[data-trace-voucher]', rows).forEach(button => {
       button.onclick = guard(() => {
         const item = vouchers[Number(button.dataset.traceVoucher)];
         return showTraceVoucher(setId, { voucherId: item.voucher.voucherId, version: first.version }, item.lineNo);
       });
     });
+    $$('[data-support-line]', rows).forEach(button => {
+      button.onclick = guard(() => {
+        const item = vouchers[Number(button.dataset.supportItem)], line = item.cashLines[Number(button.dataset.supportLine)];
+        return showTraceField(setId, { voucherId: item.voucher.voucherId, version: first.version,
+          lineNo: line.lineNo, entryId: line.entryId, field: line.field });
+      });
+    });
     const nav = $('[data-trace-pages]', body);
-    nav.innerHTML = `${response.totalCount} 条 · 从第 ${html.length ? response.offset + 1 : 0} 条起
-      ${response.offset > 0 ? '<button data-prev>上一页</button>' : ''}${response.nextOffset == null ? '' : ' <button data-next>下一页</button>'}`;
-    if ($('[data-prev]', nav)) $('[data-prev]', nav).onclick = guard(async () => page(await traceApi(setId, 'cell', { ...params, offset: Math.max(0, response.offset - 25) })));
-    if ($('[data-next]', nav)) $('[data-next]', nav).onclick = guard(async () => page(await traceApi(setId, 'cell', { ...params, offset: response.nextOffset })));
+    const scanned = evidenceCoverage.recheckedOnPage;
+    nav.innerHTML = `${scanned ? '第 ' + (offset + 1) + ' 至 ' + (offset + scanned) + ' 条' : '没有待查明细'}
+      ${offset > 0 ? '<button data-prev>上一页</button>' : ''}${response.nextOffset == null ? '' : ' <button data-next>下一页</button>'}`;
+    if ($('[data-prev]', nav)) $('[data-prev]', nav).onclick = guard(async () => page(await traceApi(setId, 'cell', { ...request, view, offset: Math.max(0, offset - limit) })));
+    if ($('[data-next]', nav)) $('[data-next]', nav).onclick = guard(async () => page(await traceApi(setId, 'cell', { ...request, view, offset: response.nextOffset })));
   }
-  await page(first);
+  page(first);
+}
+const traceFieldLabels = {
+  summary: '分录摘要', voucher_summary: '凭证摘要', debit: '借方金额', credit: '贷方金额', amount: '分录金额',
+  code: '科目编码', account_code: '科目编码', account_name: '科目名称', voucher_date: '凭证日期', direction: '借贷方向',
+  auxiliary: '辅助核算', word: '凭证字', number: '凭证号', status: '凭证状态', kind: '凭证类型',
+  period: '会计期间', line_no: '分录行号', entry_id: '分录编号', created_at: '制证时间',
+};
+async function showTraceField(setId, selector, fragment) {
+  const result = await traceApi(setId, 'field', selector);
+  const { voucher, field, value, version, lineNo } = result;
+  const { body } = traceDialog(voucher.word + '-' + voucher.number + ' 第' + lineNo + '行 · ' + (traceFieldLabels[field] ?? field));
+  const sources = traceSourceRenderer(body, setId, version);
+  const displayValue = value == null ? '未知' : typeof value === 'object' ? JSON.stringify(value) : String(value);
+  body.innerHTML = `<p class="trace-wrap">${esc(voucher.period)}${version ? ' · 版本 ' + esc(version) : ' · 当前凭证'}</p>
+    <dl class="trace-summary"><div><dt>字段原值</dt><dd class="trace-wrap" data-trace-field-value>${esc(displayValue)}${result.unit === 'CNY' && value != null ? ' 元' : ''}</dd></div>
+    <div><dt>依据状态</dt><dd>${esc(traceCaption(result.status))}</dd></div></dl>
+    <h4>当时采用的依据</h4><p id="trace-recorded-reason">${esc(result.reason ?? '未记录选取理由')}</p>
+    ${result.gaps.length ? `<p class="hint">${esc(result.gaps.map(traceGap).join(' · '))}</p>` : ''}
+    ${sources(result.sources)}
+    ${result.rules?.length ? '<h4>当时记录的规则</h4><ol>' + result.rules.map((rule, index) =>
+      `<li id="trace-rule-${index + 1}">${esc([rule.title, rule.locator, rule.reason].filter(Boolean).join(' · '))}</li>`).join('') + '</ol>' : ''}`;
+  if (/^#trace-(?:recorded-reason|rule-\d+)$/.test(fragment ?? '')) $(fragment, body)?.scrollIntoView({ block: 'nearest' });
 }
 async function showTraceVoucher(setId, selector, selectedLine) {
   const result = await traceApi(setId, 'voucher', selector);
@@ -874,11 +929,15 @@ bindVoucherActions($("#voucherList"));
   try {
     const request = new URLSearchParams(location.search);
     const ids = ['set', 'voucher', 'line'].map(key => Number(request.get(key)));
-    const followTrace = request.get('trace') === 'voucher' && ids.every(id => Number.isSafeInteger(id) && id > 0);
+    const trace = request.get('trace');
+    const followTrace = ['voucher', 'field'].includes(trace) && ids.every(id => Number.isSafeInteger(id) && id > 0);
     await loadMeta();
     await loadSets(followTrace ? ids[0] : undefined);
     if (followTrace && SET_ID === ids[0]) {
-      await showTraceVoucher(ids[0], { voucherId: ids[1], version: request.get('version') }, ids[2]);
+      const selector = { voucherId: ids[1], version: request.get('version') };
+      if (trace === 'field') await showTraceField(ids[0], { ...selector, lineNo: ids[2],
+        entryId: request.get('entry'), field: request.get('field') }, location.hash);
+      else await showTraceVoucher(ids[0], selector, ids[2]);
     }
   } catch (e) { toast(e.message, true); }
 })();

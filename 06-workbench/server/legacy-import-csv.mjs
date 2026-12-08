@@ -39,9 +39,9 @@ export function decodeLegacyImportCsv(bytes, encoding, slot) {
   return text;
 }
 
-export function readLegacyImportCsv(text, slot) {
+export function readLegacyImportCsv(text, slot, lineNumbers) {
   assertCsvContent(text,slot);
-  try { return parseCsv(text,undefined,{strict:true}); }
+  try { return parseCsv(text,lineNumbers,{strict:true}); }
   catch { throw new LegacyImportInputError('legacy_import_csv_invalid',slot); }
 }
 

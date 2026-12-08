@@ -5,18 +5,19 @@ import { traceGrid, traceVersion, traceVersions, withReportTraceTransaction } fr
 const allowed = {
   versions: ['period', 'edition', 'kind'],
   grid: ['period', 'edition', 'kind', 'version'],
-  cell: ['period', 'edition', 'kind', 'version', 'row', 'column', 'offset', 'limit'],
+  cell: ['period', 'edition', 'kind', 'version', 'row', 'column', 'offset', 'limit', 'view'],
+  field: ['version', 'voucherId', 'lineNo', 'entryId', 'field'],
   voucher: ['version', 'voucherId', 'word', 'number', 'voucherPeriod'],
   original: ['version', 'originalId', 'open'],
 };
-const integer = new Set(['voucherId', 'number', 'offset', 'limit']);
+const integer = new Set(['voucherId', 'number', 'lineNo', 'entryId', 'offset', 'limit']);
 const originalMime = {
   pdf: 'application/pdf', png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg',
   csv: 'text/plain; charset=utf-8', json: 'text/plain; charset=utf-8',
 };
 
 export function serveReportTrace({ req, res, url, db, sendJson, attachmentName }) {
-  const route = /^\/api\/account-sets\/(\d+)\/report-trace\/(versions|grid|cell|voucher|original)$/.exec(url.pathname);
+  const route = /^\/api\/account-sets\/(\d+)\/report-trace\/(versions|grid|cell|voucher|original|field)$/.exec(url.pathname);
   if (!route) return false;
   const [, id, action] = route, accountSetId = Number(id);
   if (req.method !== 'GET') {
@@ -43,6 +44,14 @@ export function serveReportTrace({ req, res, url, db, sendJson, attachmentName }
       }
       if (action === 'cell') return readTraceCell(db, accountSetId, options);
       if (action === 'voucher') return readTraceVoucher(db, accountSetId, options);
+      if (action === 'field') {
+        if (!options.voucherId || !options.lineNo || !options.field) {
+          throw Object.assign(new Error('report_trace_field_invalid'), { code: 'report_trace_field_invalid' });
+        }
+        const { voucher, ...detail } = readTraceVoucher(db, accountSetId, { ...options, depth: 'explain' });
+        const { summary, ...identity } = voucher;
+        return { ...detail, voucher: identity };
+      }
       return readTraceOriginal(db, accountSetId, { ...options, open: options.open === '1' });
     });
     if (result.bytes) {
