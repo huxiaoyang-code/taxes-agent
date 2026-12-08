@@ -46,7 +46,7 @@ flowchart TD
 
 | 文件 | 修复候选命中 | 容易出错的边界 |
 | --- | ---: | --- |
-| [MCP server.mjs](../05-reconstruction/codex/mcp/finance-mcp/server.mjs) | 5 | 发现的 schema 与实际执行约束需一致。拒绝后保留字段级诊断和可执行下一步。 [Claude 发现修复](https://github.com/huxiaoyang-code/taxes-agent/commit/b7ec642) · [来源数量诊断](https://github.com/huxiaoyang-code/taxes-agent/commit/eaebe61) |
+| MCP 运行时（样本内为 `server.mjs`） | 5 | 发现的 schema 与实际执行约束需一致。拒绝后保留字段级诊断和可执行下一步。[现行运行时](../05-reconstruction/codex/mcp/finance-mcp/server-runtime.mjs) · [Claude 发现修复](https://github.com/huxiaoyang-code/taxes-agent/commit/b7ec642) · [来源数量诊断](https://github.com/huxiaoyang-code/taxes-agent/commit/eaebe61) |
 | [direct-recovery.mjs](../05-reconstruction/codex/mcp/finance-mcp/direct-recovery.mjs) | 2 | 失败回执需定位具体来源并给出可调用的重查步骤。 [材料恢复](https://github.com/huxiaoyang-code/taxes-agent/commit/0a5f03f) · [来源数量诊断](https://github.com/huxiaoyang-code/taxes-agent/commit/eaebe61) |
 | [direct-tools.mjs](../05-reconstruction/codex/mcp/finance-mcp/direct-tools.mjs) | 2 | 工具声明与后端校验需共同覆盖材料取值和计算交付的输入分支。 [材料恢复](https://github.com/huxiaoyang-code/taxes-agent/commit/0a5f03f) · [固定复核卡片](https://github.com/huxiaoyang-code/taxes-agent/commit/eb01024) |
 | [claude-direct-discovery.mjs](../06-workbench/scripts/claude-direct-discovery.mjs) · [direct-pi-probe.mjs](../06-workbench/scripts/direct-pi-probe.mjs) | 各 2 | 注册成功与宿主实际发现是两个验证点。Claude 还需区分账套绑定后的查询权限。 [宿主技能加载修复](https://github.com/huxiaoyang-code/taxes-agent/commit/50f7410) · [Pi 延迟发现修复](https://github.com/huxiaoyang-code/taxes-agent/commit/782ca4b) |

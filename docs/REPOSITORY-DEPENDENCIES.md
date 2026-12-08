@@ -15,7 +15,7 @@ flowchart TD
   MCP["direct MCP stdio"]
   DIRECT["原生底稿、取材、计算、复核和方法工具"]
   HTTP["本机模型工具 HTTP · 固定投影"]
-  NATIVE["账簿、凭证、银行、资产与报表"]
+  NATIVE["账簿、凭证、资产与报表"]
   DATA[("本机 SQLite · 账务和业务方法")]
   AUDIT["实际调用、来源、产物与操作身份"]
   BIND --> HOST
@@ -23,7 +23,9 @@ flowchart TD
   HOST -->|"宿主读写绑定文件"| MEMORY
   HOST --> MCP
   MCP -->|"skills_read / resources/read"| SKILL
-  MCP --> DIRECT
+  MCP --> FACADE["工作台内部门面"]
+  FACADE --> DIRECT
+  FACADE -->|启用且匹配时| CATALOG["内置查询目录"]
   MCP -->|"记账、查询等已有原生接口"| HTTP
   HTTP --> NATIVE
   NATIVE --> DATA
@@ -31,7 +33,7 @@ flowchart TD
   MCP --> AUDIT
 ```
 
-`callTool` 按工具名选择 `callDirectFinanceTool` 或 `callBackend`，`executeRecordedTool` 自动留痕。工作台 HTTP 的 `/api/business-baseline/materials` 只复用 `finance_baseline_materials`，stdio 仍是其余 direct 领域工具的发现和分派入口。 [MCP 服务](../05-reconstruction/codex/mcp/finance-mcp/server.mjs) · [本机 HTTP](../06-workbench/server/server.mjs) · [架构与调用链](AGENT-ARCHITECTURE.md)
+`callTool` 按工具合同分派到本机业务、内置查询目录或工作台 HTTP。`executeRecordedTool` 在 MCP 运行时自动留痕。工作台的 `/api/business-baseline/materials` 复用 `finance_baseline_materials`，银行原件导入使用 Web 工作台或本机命令。[MCP 运行时](../05-reconstruction/codex/mcp/finance-mcp/server-runtime.mjs) · [工作台 HTTP](../06-workbench/server/server.mjs) · [架构与调用链](AGENT-ARCHITECTURE.md)
 
 ## 核心源码依赖
 
@@ -78,7 +80,7 @@ Step 0 有 2 组静态循环，纳入动态导入共 6 组。依次拆开调用�
 
 ## 热点与维护范围
 
-表中为运行源码去重后的直接本地导入。入度反映直接依赖该文件的模块数，出度反映该文件直接依赖的模块数。宿主绑定、记忆及技能清单在下表单列，便于定位当前产品入口。
+表中保留 `e2864f3` 基线的运行源码导入统计。入度是直接依赖该文件的模块数，出度是该文件直接依赖的模块数。MCP 运行时已拆至 `server-runtime.mjs`。
 
 | 文件 | 入度 | 出度 | 主要职责 |
 | --- | ---: | ---: | --- |
@@ -88,7 +90,7 @@ Step 0 有 2 组静态循环，纳入动态导入共 6 组。依次拆开调用�
 | [local-audit-storage](../06-workbench/server/local-audit-storage.mjs) | 16 | 12 | `executePreparedOperation`、`withAuditSavepoint` 负责审计事务和回滚。 |
 | [business-session](../05-reconstruction/codex/hosts/shared/business-session.mjs) | 10 | 6 | 为已生成工作区提供稳定入口，按需加载各宿主启动器和 Claude hook。 |
 | [business-session-binding](../05-reconstruction/codex/hosts/shared/business-session-binding.mjs) | 6 | 2 | 从实际账库核实会话身份、审计目录与记忆路径。 |
-| [MCP server](../05-reconstruction/codex/mcp/finance-mcp/server.mjs) | 0 | 21 | `callTool`、`executeRecordedTool` 组合目录、验证、分派与记录。 |
+| MCP `server.mjs`（历史路径） | 0 | 21 | 工具校验、调用分派与留痕现在位于 [server-runtime.mjs](../05-reconstruction/codex/mcp/finance-mcp/server-runtime.mjs)。 |
 | [business-memory](../06-workbench/server/business-memory.mjs) | 5 | 11 | 依据账套与版本准备、读取、审阅和执行方法。 |
 | [finance-skill-assets](../06-workbench/server/finance-skill-assets.mjs) | 4 | 0 | 中文 Skill 与受控旧资源名的随包声明。 |
 
