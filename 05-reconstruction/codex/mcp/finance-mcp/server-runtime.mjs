@@ -336,9 +336,20 @@ async function callTool(name, args = {}, executionOptions={}) {
 }
 
 // 方法内的原生调用与普通 tools/call 共用入口，不能因外层工具名改变而略过凭证留证/身份核查。
+function legacyImportInputForAudit(name, args) {
+ if(!['legacy_book_import','book_import_incremental'].includes(name)||!args||!Object.hasOwn(args,'files'))return args;
+ const files={};
+ for(const slot of LEGACY_IMPORT_SLOTS){
+  const encoded=args.files?.[slot];
+  if(typeof encoded==='string')files[slot]={encodedLength:encoded.length,
+   submittedBase64Sha256:createHash('sha256').update(encoded).digest('hex')};
+ }
+ return {...args,files};
+}
+
 async function executeRecordedTool(name,args={},onReference,executionOptions={},transportTrace){
  let reference,observedTarget,observationStartedAt,calculationSessionBinding;
- const result=await withFinanceCall({tool:name,nativeVoucherGuard:['voucher_create','voucher_post'].includes(name),args,transportTrace,validate:()=>{
+ const result=await withFinanceCall({tool:name,nativeVoucherGuard:['voucher_create','voucher_post'].includes(name),args:legacyImportInputForAudit(name,args),transportTrace,validate:()=>{
   reference=currentFinanceCall();onReference?.(reference);preflightTool(name,args);
   if(name==='finance_calculation_run')calculationSessionBinding=resolveBusinessSessionBinding();
   if(MODEL_PLAIN_TOOL_NAMES.includes(name)&&process.env.FINANCE_DATABASE_PATH&&Number.isSafeInteger(args.accountSetId)&&/^202[67]-\d{2}$/.test(args.period??'')){

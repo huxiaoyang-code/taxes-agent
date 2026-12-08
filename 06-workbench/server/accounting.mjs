@@ -13,7 +13,7 @@ import { types as nodeTypes } from "node:util";
 import { statementObserver, mergeAccountCoefficients, weightsOf } from './report-trace-plans.mjs';
 import { captureOpeningTrace, saveTraceOpeningBasis, trustedSourceRootForTrace } from './report-trace-basis.mjs';
 import { captureBusinessEvidence } from './business-evidence.mjs';
-import { copyImportTrace, getImportTrace, importCsvField, readLegacyImportTraceFiles, setImportTrace } from './legacy-import-trace.mjs';
+import { copyImportTrace, getImportTrace, importCsvField, readLegacyImportTraceFiles, receivedImportCsv, setImportTrace } from './legacy-import-trace.mjs';
 import { db } from "./db.mjs";
 import { runDomainOperation, readDomainOperationBinding,runAuditedBatchStage,copyDomainRequest,currentRequestMetadata,currentDomainOperationMetadata } from "./local-audit-coordinator.mjs";
 import { withAuditSavepoint } from "./local-audit-storage.mjs";
@@ -2867,9 +2867,9 @@ const META_KEYS = {
 };
 
 /** 把 4 张 CSV 文本解析成导入 payload（不落库）。 */
-export function parseImportTexts(texts = {}, metaOverride = {}, encoding = 'utf-8') {
+export function parseImportTexts(texts = {}, metaOverride = {}, encoding = 'utf-8', received = {}) {
   assertLegacyImportSlots(texts);
-  const files = readLegacyImportTraceFiles(texts, encoding);
+  const files = { ...received, ...readLegacyImportTraceFiles(texts, encoding) };
   const payload = { account_set: { ...metaOverride }, accounts: [], opening_balances: [], vouchers: [] };
   if (texts.meta != null) {
     let found = false;
@@ -2954,13 +2954,21 @@ export function parseImportTexts(texts = {}, metaOverride = {}, encoding = 'utf-
   return payload;
 }
 
-export function resolveLegacyImportPayload({payload,texts,files,paths,encoding,meta} = {}) {
+export function resolveLegacyImportPayload({payload,texts,files,fileNames,paths,encoding,meta} = {}) {
   // 本机路径由 MCP 读取，并用已解码的文本进入本入口。
   if (paths != null) throw new LegacyImportInputError('legacy_import_csv_invalid');
   if ([payload,texts,files].filter(value => value != null).length > 1) {
     throw new LegacyImportInputError('legacy_import_input_conflict');
   }
-  if (texts != null || files != null) return parseImportTexts(texts ?? decodeLegacyImportFiles(files,encoding),meta || {},encoding);
+  if (files != null) {
+    const received = {};
+    const decoded = decodeLegacyImportFiles(files, encoding, (slot, bytes) => {
+      const source = receivedImportCsv(slot, bytes, fileNames?.[slot]);
+      if (source) received[slot] = source;
+    });
+    return parseImportTexts(decoded, meta || {}, encoding, received);
+  }
+  if (texts != null) return parseImportTexts(texts, meta || {}, encoding);
   return payload ?? null;
 }
 

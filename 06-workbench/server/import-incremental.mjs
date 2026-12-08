@@ -43,6 +43,7 @@ import { parseAuxiliaryAppendix, processAuxiliaryAppendix } from "./auxiliary-im
 import { assertAuxiliaryConnection, auxTransaction } from "./auxiliary-storage.mjs";
 import * as A from "./accounting.mjs";
 import { copyImportTrace } from './legacy-import-trace.mjs';
+import { registerPostingDatabase } from './posting-evidence-guard.mjs';
 import { canonicalEnterpriseKey, normalizeEnterpriseIdentity, requireSameEnterpriseIdentity } from "./enterprise-identity.mjs";
 import { resolveNewAccountingProfile } from "./accounting-profiles.mjs";
 import {
@@ -1432,6 +1433,8 @@ export function importIncremental(options={}) {
  // 此处不读取身份绑定、来源历史、期间或重放授权。
  const staticCheck=runIncrementalImport(options,{staticOnly:true});
  if(staticCheck?.marker!==ADMITTED)return staticCheck;
+ // 嵌套建账和制证前先登记当前账库文件。审计事务内继续沿用禁止任意 PRAGMA 的约束。
+ registerPostingDatabase(db);
  const normalizedTarget=incrementalAdmissionTarget(options);
  return runDomainAdmission(db,{action:normalizedTarget.mode===MODE_APPEND?'import.append':'import.create',scope:normalizedTarget.mode===MODE_APPEND&&normalizedTarget.target?{kind:'account_set',value:normalizedTarget.target}:{kind:'database',value:null},request:options},()=>{
  const prior=readDomainOperationBinding(db);

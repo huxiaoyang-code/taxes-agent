@@ -1,12 +1,14 @@
 // 旧账 CSV 的定位随本机导入使用的同一份字节快照传递，不接受调用者填好的字段映射。
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { basename, isAbsolute } from 'node:path';
+import { createHash } from 'node:crypto';
+import { basename, isAbsolute, join } from 'node:path';
 import { parseImportAmount } from './import-amount.mjs';
 import { decodeLegacyImportCsv } from './legacy-import-csv.mjs';
 import { loadPinnedOriginal, traceSource } from './report-trace-basis.mjs';
 
 const pathSources = new AsyncLocalStorage();
 const recordBasis = new WeakMap();
+const scopedFiles = new WeakMap();
 
 export function withLegacyImportPathSources(sources, run) {
   return pathSources.run(sources, run);
@@ -29,6 +31,26 @@ export function readLegacyImportTraceFiles(texts, encoding) {
   return files;
 }
 
+const csvSlots = Object.freeze({ openings: '期初余额.csv', vouchers: '凭证.csv' });
+export function receivedImportCsv(slot, bytes, name) {
+  if (!Object.hasOwn(csvSlots, slot)) return null;
+  const originalName = typeof name === 'string' && /^[^/\\:\u0000-\u001f]{1,255}\.(csv|txt)$/iu.test(name) ? name : null;
+  return { fileName: originalName ?? csvSlots[slot], namedOriginal: Boolean(originalName), csvSlot: slot, format: 'csv',
+    bytes: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex') };
+}
+
+function importFileForScope(file, root) {
+  if (!scopedFiles.has(file)) scopedFiles.set(file, new Map());
+  const cache = scopedFiles.get(file);
+  if (!cache.has(root)) {
+    // 浏览器只提供文件名。仅在本账套资料目录按全文件摘要核对同名文件。
+    const candidate = file.namedOriginal && root ? { ...file, path: join(root, file.fileName) } : null;
+    const reference = traceSource(candidate && loadPinnedOriginal(candidate) ? candidate : file, root);
+    cache.set(root, reference.originalId ? reference : null);
+  }
+  return cache.get(root);
+}
+
 export function importCsvField(file, cells, row, index, inputPointer) {
   if (!file || !Number.isSafeInteger(index) || !cells[index]?.trim()) return null;
   const column = index + 1;
@@ -39,7 +61,7 @@ export function importCsvField(file, cells, row, index, inputPointer) {
   return { inputPointer, transform: monetary ? 'import-amount' : 'identity',
     actualValue: monetary ? parseImportAmount(input).value : leaf === 'number' ? Number(input) : input,
     parameterLabel: label, target: { label, origin: 'legacy_csv' },
-    sources: [{ ...file, row, column, location: `第${row}行，第${column}列`, selectedValue: cells[index] }],
+    sources: [{ file, row, column, location: `第${row}行，第${column}列`, selectedValue: cells[index] }],
     valueMatched: true };
 }
 
@@ -57,7 +79,13 @@ export function getImportTrace(record, resolveRoot) {
   const tracked = recordBasis.get(record);
   if (!tracked) return null;
   const root = resolveRoot();
-  const mappings = tracked.filter(mapping => mapping.sources.every(source => traceSource(source, root).originalId));
+  const mappings = tracked.flatMap(mapping => {
+    const sources = mapping.sources.map(({ file, ...field }) => {
+      const original = importFileForScope(file, root);
+      return original && { ...original, ...field };
+    });
+    return sources.every(Boolean) ? [{ ...mapping, sources }] : [];
+  });
   return legacyCsvCapture(mappings);
 }
 

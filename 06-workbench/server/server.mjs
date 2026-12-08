@@ -36,10 +36,21 @@ const json = (res, code, data) => {
     "content-length": Buffer.byteLength(body), "cache-control": "no-store", "x-content-type-options": "nosniff" });
   res.end(body);
 };
-const readBody = (req) => new Promise((resolve, reject) => {
-  let b = "";
-  req.on("data", (c) => { b += c; if (b.length > 5e6) reject(new Error("body_too_large")); });
-  req.on("end", () => { try { resolve(b ? JSON.parse(b) : {}); } catch { reject(new Error("invalid_json")); } });
+const readBody = (req, maxLength = 5e6) => new Promise((resolve, reject) => {
+  let b = "", oversized = false;
+  req.setEncoding("utf8");
+  req.on("data", (c) => {
+    if (oversized) return;
+    if (b.length + c.length > maxLength) {
+      oversized = true;
+      b = "";
+      reject(new Error("body_too_large"));
+    } else b += c;
+  });
+  req.on("end", () => {
+    if (oversized) return;
+    try { resolve(b ? JSON.parse(b) : {}); } catch { reject(new Error("invalid_json")); }
+  });
   req.on("error", reject);
 });
 
@@ -299,13 +310,13 @@ async function api(req, res, url, m) {
     return json(res, 200, A.listDepreciationRuns(+match[1], { period: url.searchParams.get("period") || undefined }));
   }
   if (p === "/api/import/parse" && m === "POST") {
-    const b = await readBody(req);
-    const payload = A.resolveLegacyImportPayload({texts:b.texts,files:b.files,encoding:b.encoding,meta:b.meta})
+    const b = await readBody(req, 20e6);
+    const payload = A.resolveLegacyImportPayload({texts:b.texts,files:b.files,fileNames:b.fileNames,encoding:b.encoding,meta:b.meta})
       ?? A.parseImportTexts({}, b.meta || {});
     return json(res, 200, { payload, validation: A.validateImportPayload(payload, { enterprise: b.enterprise, profileId: b.profileId }) });
   }
   if (p === "/api/import/account-set" && m === "POST") {
-    const b = await readBody(req);
+    const b = await readBody(req, 20e6);
     // 与 MCP 一致：默认预检，只有显式 dryRun=false 才正式落库。
     return json(res, 201, A.importAccountSet(A.resolveLegacyImportPayload(b) ?? b,
       { dryRun: b.dryRun !== false, enterprise: b.enterprise, profileId: b.profileId }));
@@ -316,7 +327,7 @@ async function api(req, res, url, m) {
   // 增量导入（LOCAL-01）：稳定来源 / 企业身份 + 批次幂等 + 来源凭证去重 / 冲突。
   // 与旧导入一致：默认 dryRun=true，只有显式 dryRun=false 才落库。
   if (p === "/api/import/incremental" && m === "POST") {
-    const b = await readBody(req);
+    const b = await readBody(req, 20e6);
     const payload = A.resolveLegacyImportPayload(b);
     try {
       const result = importIncremental({

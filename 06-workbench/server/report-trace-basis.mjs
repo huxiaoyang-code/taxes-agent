@@ -28,11 +28,16 @@ export function trustedSourceRootForTrace(db, setId, root) {
 
 export function traceSource(source, root) {
   const { path, fileName, sha256, bytes, format, location, selectedValue, sheet, sheetIndex, row, column, page, region,
-    calculation, observation, dependencies } = source;
-  const validPath = typeof path === 'string' && root && within(root, path) && /^[a-f0-9]{64}$/.test(sha256 ?? '');
-  if (!validPath && !calculation) return { location, unavailable: true };
+    calculation, observation, dependencies, csvSlot } = source;
+  const knownDigest = /^[a-f0-9]{64}$/.test(sha256 ?? '');
+  const validPath = typeof path === 'string' && root && within(root, path) && knownDigest;
+  const receivedCsv = path === undefined && knownDigest && format === 'csv' && ['openings','vouchers'].includes(csvSlot);
+  if (!validPath && !receivedCsv && !calculation) return { location, unavailable: true };
   return {
-    ...(validPath ? { path, fileName, sha256, bytes, format, originalId: digest(JSON.stringify([path, sha256])) } : {}),
+    ...(validPath || receivedCsv ? { fileName, sha256, bytes, format,
+      originalId: digest(JSON.stringify(validPath ? [path, sha256] : ['csv', csvSlot, sha256])),
+      ...(validPath ? { path } : { csvSlot }),
+    } : {}),
     location, selectedValue, sheet, sheetIndex, row, column, page, region, observation, calculation,
     ...(dependencies?.length ? { dependencies: dependencies.map(item => traceSource(item, root)) } : {}),
   };
@@ -91,9 +96,10 @@ export function captureOpeningTrace(evidence, root, side) {
     : amount[0]?.valueMatched === true ? 'reviewable' : 'missing';
   const gaps = status === 'conflict' ? ['opening_evidence_conflict']
     : status === 'missing' ? ['opening_amount_evidence_missing'] : [];
-  return { side, status, gaps, sources: mappings.flatMap(m => m.sources.map(s => ({
-    ...traceSource(s, root), inputPointer: m.inputPointer, valueMatched: m.valueMatched,
-  }))) };
+  return { side, status, gaps, sources: mappings.flatMap(m => [
+    ...m.sources.map(s => ({ ...traceSource(s, root), inputPointer: m.inputPointer, valueMatched: m.valueMatched })),
+    ...(m.corroboration ?? []).map(s => ({ ...traceSource(s, root), inputPointer: m.inputPointer, role: 'corroboration' })),
+  ]) };
 }
 
 export function saveTraceOpeningBasis(db, setId, code, capture, operation) {
@@ -133,7 +139,7 @@ export function presentedSource(source, cache = new Map()) {
     originalId: source.originalId, fileName: source.fileName, sha256: source.sha256, format: source.format,
     location: source.location, sheet: source.sheet, sheetIndex: source.sheetIndex,
     row: source.row, column: source.column, page: source.page,
-    inputPointer: source.inputPointer, valueMatched: source.valueMatched,
+    inputPointer: source.inputPointer, valueMatched: source.valueMatched, role: source.role,
     positionId: source.originalId ? digest(JSON.stringify([source.originalId, source.location])) : undefined,
     region: source.region, observation: source.observation, selectedValue: source.selectedValue,
     calculation: source.calculation, dependencies, status,

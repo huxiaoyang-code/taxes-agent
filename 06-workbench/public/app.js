@@ -112,6 +112,14 @@ function readFileText(file, encoding) {
     r.readAsText(file, encoding);
   });
 }
+function readFileBase64(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result.slice(reader.result.indexOf(',') + 1));
+    reader.onerror = () => reject(new Error("文件读取失败"));
+    reader.readAsDataURL(file);
+  });
+}
 function downloadText(name, text) {
   const blob = new Blob([text], { type: "text/csv;charset=utf-8" });
   const a = document.createElement("a");
@@ -147,7 +155,7 @@ function importSetDialog() {
       <button id="impConfirm" class="primary" disabled>确认导入</button>
     </div>`;
   document.body.appendChild(d); d.showModal();
-  let payload = null;
+  let importInput = null;
   const enterprise = () => ({ enterpriseKey: $("#impEnterpriseKey", d).value });
   d.addEventListener("input", () => { $("#impConfirm", d).disabled = true; });
   d.addEventListener("change", () => { $("#impConfirm", d).disabled = true; });
@@ -171,21 +179,23 @@ function importSetDialog() {
     const enc = $("#impEnc", d).value;
     const jsonFile = $("#impJson", d).files[0];
     if (jsonFile) {
-      payload = JSON.parse(await readFileText(jsonFile, "utf-8"));
-      const r = await api("/api/import/account-set", { method: "POST", body: { payload, enterprise: enterprise(), dryRun: true } });
+      importInput = { payload: JSON.parse(await readFileText(jsonFile, "utf-8")) };
+      const r = await api("/api/import/account-set", { method: "POST", body: { ...importInput, enterprise: enterprise(), dryRun: true } });
       showValidation(r.validation); $("#impConfirm", d).disabled = !r.validation.ok; return;
     }
     const files = { meta: $("#impMeta", d).files[0], accounts: $("#impAccounts", d).files[0],
       openings: $("#impOpenings", d).files[0], vouchers: $("#impVouchers", d).files[0] };
     if (!Object.values(files).some(Boolean)) return toast("请选择 JSON 或至少一张 CSV", true);
-    const texts = {};
-    for (const [k, f] of Object.entries(files)) if (f) texts[k] = await readFileText(f, enc);
-    const r = await api("/api/import/parse", { method: "POST", body: { texts, enterprise: enterprise() } });
-    payload = r.payload; showValidation(r.validation); $("#impConfirm", d).disabled = !r.validation.ok;
+    const selected = Object.entries(files).filter(([, file]) => file);
+    const encoded = await Promise.all(selected.map(async ([slot, file]) => [slot, await readFileBase64(file)]));
+    importInput = { files: Object.fromEntries(encoded), encoding: enc,
+      fileNames: Object.fromEntries(selected.map(([slot, file]) => [slot, file.name])) };
+    const r = await api("/api/import/parse", { method: "POST", body: { ...importInput, enterprise: enterprise() } });
+    showValidation(r.validation); $("#impConfirm", d).disabled = !r.validation.ok;
     if (r.validation.ok) toast("预检通过，可确认导入"); else toast("预检未通过，见下方错误", true);
   });
   $("#impConfirm", d).onclick = guard(async () => {
-    const r = await api("/api/import/account-set", { method: "POST", body: { payload, enterprise: enterprise(), dryRun: false } });
+    const r = await api("/api/import/account-set", { method: "POST", body: { ...importInput, enterprise: enterprise(), dryRun: false } });
     if (!r.created) { showValidation(r.validation); $("#impConfirm", d).disabled = true; return; }
     d.close(); await loadSets(r.created.id);
     toast(`账套已导入：${r.created.name}（凭证 ${r.created.vouchers} 张）`);
@@ -929,12 +939,17 @@ bindVoucherActions($("#voucherList"));
   try {
     const request = new URLSearchParams(location.search);
     const ids = ['set', 'voucher', 'line'].map(key => Number(request.get(key)));
-    const trace = request.get('trace');
-    const followTrace = ['voucher', 'field'].includes(trace) && ids.every(id => Number.isSafeInteger(id) && id > 0);
+    const n = value => Number.isSafeInteger(value) && value > 0;
+    const trace = request.get('trace'), version = request.get('version');
+    const followVoucher = ['voucher', 'field'].includes(trace) && ids.every(n);
+    const cell = { version, kind: request.get('kind'), row: request.get('row'), column: request.get('column') };
+    const followCell = trace === 'cell' && n(ids[0]) && Object.values(cell).every(Boolean);
     await loadMeta();
-    await loadSets(followTrace ? ids[0] : undefined);
-    if (followTrace && SET_ID === ids[0]) {
-      const selector = { voucherId: ids[1], version: request.get('version') };
+    await loadSets(followVoucher || followCell ? ids[0] : undefined);
+    if (SET_ID !== ids[0]) return;
+    if (followCell) await showTraceCell(ids[0], cell);
+    if (followVoucher) {
+      const selector = { voucherId: ids[1], version };
       if (trace === 'field') await showTraceField(ids[0], { ...selector, lineNo: ids[2],
         entryId: request.get('entry'), field: request.get('field') }, location.hash);
       else await showTraceVoucher(ids[0], selector, ids[2]);

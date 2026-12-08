@@ -52,7 +52,7 @@ export function assertLegacyImportSlots(input) {
   }
 }
 
-export function decodeLegacyImportFiles(files = {}, encoding = 'utf-8') {
+export function decodeLegacyImportFiles(files = {}, encoding = 'utf-8', onFile) {
   assertLegacyImportSlots(files);
   const texts = {};
   for (const [slot,base64] of Object.entries(files)) {
@@ -64,6 +64,7 @@ export function decodeLegacyImportFiles(files = {}, encoding = 'utf-8') {
       throw new LegacyImportInputError('legacy_import_csv_invalid',slot);
     }
     texts[slot] = decodeLegacyImportCsv(bytes,encoding,slot);
+    onFile?.(slot, bytes);
   }
   return texts;
 }

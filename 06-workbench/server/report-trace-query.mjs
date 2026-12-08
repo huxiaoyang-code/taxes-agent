@@ -1,4 +1,5 @@
 
+import { createHash } from 'node:crypto';
 import {
   DEFAULT_TRACE_PAGE, STATEMENT_TITLES, auxiliaryRowsSql, hasAuxiliary, minor, parseTraceJson,
   replayTraceSlot, traceError, traceInstalled, traceSlotPage, traceVersion, traceVersionHeader, yuan,
@@ -148,6 +149,8 @@ function entryPointer(voucher, lineNo, row, term, flow) {
   return { voucher, lineNo, field: axis, entryId: row.entry_id };
 }
 
+export const traceRowReference = id => 'row:' + createHash('sha256').update(id).digest('hex');
+
 export function readTraceCell(db, accountSetId, options) {
   assertAccountSet(db, accountSetId);
   const { offset, limit } = pages(options);
@@ -156,10 +159,13 @@ export function readTraceCell(db, accountSetId, options) {
   const version = traceVersion(db, accountSetId, options);
   if (!version) throw traceError('report_trace_version_not_found');
   const sheet = JSON.parse(version.reports).find(table => table.kind === options.kind);
-  const rows = sheet?.rows.filter(item => item.id === options.row || item.label === options.row) ?? [];
-  if (rows.length > 1) return { status: 'ambiguous', candidates: rows.map(({ id, label }) => ({ row: id, label })) };
-  const row = rows[0];
+  const opaqueRow = /^row:[a-f0-9]{64}$/.test(options.row ?? '');
+  const byId = sheet?.rows.find(item => (opaqueRow ? traceRowReference(item.id) : item.id) === options.row);
+  const rows = byId ? [byId] : sheet?.rows.filter(item => item.label === options.row) ?? [];
   const column = sheet?.columns.find(col => col.key === options.column || col.label === options.column);
+  if (rows.length > 1 && column) return { ...traceVersionHeader(version), kind: sheet.kind,
+    status: 'ambiguous', column: column.key, candidates: rows.map(({ id, label }) => ({ row: id, label })) };
+  const row = rows[0];
   const cell = row && column && Object.hasOwn(row.cells, column.key) ? row.cells[column.key] : null;
   if (!cell) throw traceError('report_trace_cell_not_found');
   const cache = new Map(), items = [];
@@ -181,6 +187,7 @@ export function readTraceCell(db, accountSetId, options) {
       }
       const v = readVoucher.get(version.id, detail.voucher_id), voucher = voucherIdentity(v), basis = parseTraceJson(v.basis);
       const flow = term.bucket === 'flow' ? readFlowEvidence(db, version.id, detail) : null;
+      const flowAccount = term.bucket === 'flow' ? /^(?:operating|investing|financing):(.+)$/.exec(term.code)?.[1] : null;
       const lineNo = detail.line_no ?? flow?.lineNo ?? null;
       const pointer = entryPointer(voucher, lineNo, detail, term, flow);
       const prefix = '/entries/' + (lineNo - 1) + '/';
@@ -205,7 +212,7 @@ export function readTraceCell(db, accountSetId, options) {
       const allocation = mappings.find(m => m.calculation)?.calculation ?? basis?.derived?.lines?.[lineNo - 1] ?? flow;
       items.push({
         kind: term.bucket === 'flow' ? 'cash_allocation' : 'entry', voucher, entryId: detail.entry_id ?? null,
-        lineNo, pointer, accountCode: detail.code ?? flow?.accountCode ?? null, amount, sources, evidenceGaps,
+        lineNo, pointer, accountCode: detail.code ?? flow?.accountCode ?? flowAccount ?? null, amount, sources, evidenceGaps,
         ...(cashLines ? { cashLines, attribution } : {}),
         ...(allocation ? { allocation: { original: allocation.original, adopted: amount, reason: allocation.reason } } : {}),
         ...(options.depth && flow ? { flowCalculation: {

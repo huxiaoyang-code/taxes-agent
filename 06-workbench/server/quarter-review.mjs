@@ -140,6 +140,71 @@ function withQuarterTraceDb(binding, fn) {
  } finally { db.close(); }
 }
 
+const originalPosition = source => source.originalId && JSON.stringify([source.originalId, source.location]);
+
+function findCashLineClaims(entries, allocations, originalBasis) {
+ const fields = new Map();
+ for(const entry of entries){
+  const pointer='/entries/'+(entry.lineNo-1)+'/'+entry.field;
+  const matches=(originalBasis?.mappings??[]).filter(m=>m.inputPointer===pointer);
+  if(matches.length!==1||!matches[0].valueMatched||!['identity','import-amount'].includes(matches[0].transform))continue;
+  for(const source of matches[0].sources){
+   const key=originalPosition(source);
+   if(!key)continue;
+   if(!fields.has(key))fields.set(key,[]);
+   fields.get(key).push(entry);
+  }
+ }
+ const candidates=new Map(), claims=new Map();
+ for(const allocation of allocations){
+  const matches=allocation.sources.map(source=>fields.get(originalPosition(source)));
+  if(!matches.length||matches.some(lines=>lines?.length!==1))continue;
+  const cashLines=[...new Set(matches.map(([entry])=>entry))];
+  if(cashLines.reduce((sum,entry)=>sum+BigInt(entry.amountMinor),0n)!==storedCents(allocation.amount))continue;
+  candidates.set(allocation,cashLines);
+  for(const entry of cashLines)claims.set(entry,(claims.get(entry)??0)+1);
+ }
+ return new Map([...candidates].filter(([,entries])=>entries.every(entry=>claims.get(entry)===1)));
+}
+
+function recordQuarterCashFlows(record, month, sourceTransactions, lines, root, lookupBasis) {
+ const byDirection=Map.groupBy(sourceTransactions.filter(t=>t.status==='classified'),t=>t.voucherId+':'+t.direction);
+ for(const transactions of byDirection.values()){
+  const entries=transactions[0].cashEntries;
+  const allocations=transactions.map(t=>({...t,sources:t.sources.map(source=>traceSource(source,root))}));
+  const byItem=Map.groupBy(allocations,t=>t.item);
+  const claims=byItem.size>1&&entries.length>1 ? findCashLineClaims(entries,allocations,lookupBasis(transactions[0].voucherId)) : new Map();
+  const claimedEntries=new Set([...claims.values()].flat());
+  for(const [item,parts] of byItem){
+   const rowKey='quarter:line:'+lines.get(item), {voucherId,direction,original}=parts[0];
+   const amountOf=rows=>rows.reduce((sum,t)=>sum+storedCents(t.amount),0n);
+   const emit=(entry,amount,adopted,method,cashEntries=entries)=>{
+    const basis={
+     direction,original:yuan(original),cashEntries,sources:adopted.flatMap(t=>t.sources),method,
+     reason:adopted.length===1?adopted[0].reason:null, reasons:adopted.map(t=>t.reason),
+     operands:{directionTotal:yuan(original),classifiedParts:adopted.map(t=>yuan(storedCents(t.amount)))},
+     attribution:entry?'identified':'unresolved',
+     ...(entry?{lineNo:entry.lineNo,field:entry.field,accountCode:entry.code}:{}),
+    };
+    record(rowKey,month,{voucherId,entryId:entry?.entryId,amount,basis});
+   };
+   if(byItem.size===1){
+    for(const entry of entries)emit(entry,BigInt(entry.amountMinor),parts,'该格分类覆盖同方向全部现金分录');
+   }else if(entries.length===1){
+    emit(entries[0],amountOf(parts),parts,'同方向仅一条现金分录');
+   }else{
+    const unresolved=[];
+    for(const part of parts){
+     const matched=claims.get(part);
+     if(!matched){unresolved.push(part);continue;}
+     for(const entry of matched)emit(entry,BigInt(entry.amountMinor),[part],'分类金额和分录金额采用同版原件的同一字段');
+    }
+    if(unresolved.length)emit(null,amountOf(unresolved),unresolved,'按当时记录的分类金额归集',entries.filter(entry=>!claimedEntries.has(entry)));
+   }
+  }
+ }
+}
+
 function publishQuarterTrace(binding, bundle, trace, plans) {
  withQuarterTraceDb(binding, db => {
   const current=db.prepare('SELECT id FROM report_trace_versions WHERE version=? AND account_set_id=? AND period=? AND reports IS NULL')
@@ -148,20 +213,10 @@ function publishQuarterTrace(binding, bundle, trace, plans) {
   const root=trustedSourceRootForTrace(db,binding.scope.accountSetId,process.env.FINANCE_SOURCE_ROOT);
   const record=traceFlowRecorder(db,trace.id);
   const lines=new Map(SMALL_CASH_FLOW_ITEMS.map(([label],i)=>[label,i+1]));
-  for(const month of bundle.cashFlow.months)for(const t of month.transactions??[]){
-   if(t.status!=='classified')continue;
-   const entries=t.cashEntries, amount=storedCents(t.amount), rowKey='quarter:line:'+lines.get(t.item);
-   const sources=t.sources.map(source=>traceSource(source,root));
-   const basis={reason:t.reason,direction:t.direction,original:yuan(t.original),cashEntries:entries,sources};
-   // 只有分类覆盖该方向的全部收付款，才可按现金分录原金额逐笔归入。
-   const exact=amount===BigInt(t.original);
-   if(exact||entries.length===1){
-    for(const entry of entries)record(rowKey,month.period,{voucherId:t.voucherId,entryId:entry.entryId,
-      amount:exact?BigInt(entry.amountMinor):amount,
-      basis:{...basis,lineNo:entry.lineNo,field:entry.field,accountCode:entry.code,attribution:'identified'}});
-   }else{
-    record(rowKey,month.period,{voucherId:t.voucherId,amount,basis:{...basis,attribution:'unresolved'}});
-   }
+  const readBasis=db.prepare('SELECT basis FROM report_trace_vouchers WHERE snapshot_id=? AND voucher_id=?');
+  const lookupBasis=voucherId=>JSON.parse(readBasis.get(trace.id,voucherId)?.basis??'null');
+  for(const month of bundle.cashFlow.months){
+   recordQuarterCashFlows(record,month.period,month.transactions??[],lines,root,lookupBasis);
   }
   const cashCodes=weightsOf(bundle.accounts.map(a=>a.code).filter(isQuarterCashAccount));
   finalizeTraceVersion(db,trace.id,quarterTraceSheets(bundle,plans,cashCodes));

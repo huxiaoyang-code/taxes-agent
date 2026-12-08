@@ -2,8 +2,9 @@
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
 import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
-import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -124,6 +125,25 @@ const totals = (result, reportAmount, sum, difference) =>
 const coordinates = result => result.sources.map(s => s.location);
 const entryIds = voucherId => db.prepare('SELECT id FROM voucher_entries WHERE voucher_id=? ORDER BY line_no').all(voucherId).map(row => row.id);
 const state = id => JSON.stringify(db.prepare('SELECT v.id,v.status,e.id,e.debit,e.credit FROM vouchers v JOIN voucher_entries e ON e.voucher_id=v.id WHERE v.account_set_id=? ORDER BY v.id,e.id').all(id));
+
+test('工作台冷启动的增量 CSV 凭证导入通过正式 MCP 并保留真实行列', async () => {
+  const key = 'TRACE-CSV-COLD';
+  const path = file(key, '增量凭证.csv',
+    '期间,日期,凭证字,凭证号,摘要,科目编码,借方,贷方\n2026-01,2026-01-28,记,9,合成收款,1002,100.25,0\n2026-01,2026-01-28,记,9,合成收入,5001,0,100.25\n');
+  const imported = await mcp.call('book_import_incremental', {
+    mode: 'create', dryRun: false, batchId: 'trace-csv-cold', source: { system: 'trace-test', enterpriseKey: key },
+    meta: { name: key, accounting_standard: '小企业会计准则', start_period: month }, paths: { vouchers: path },
+  });
+  assert.equal(imported.isError, false, imported.text);
+  const result = db.prepare(`SELECT v.id,v.account_set_id FROM vouchers v JOIN import_enterprise_account_sets a
+    ON a.account_set_id=v.account_set_id WHERE a.enterprise_key=? AND v.number=9`).get(key);
+  assert.ok(result, imported.text);
+  const version = (await exportReport(result.account_set_id, 'income-statement')).traceVersion;
+  const entry = await field(result.account_set_id, { voucherId: result.id, lineNo: 2, field: 'credit', version, depth: 'recalculate' });
+  assert.deepEqual([entry.value, entry.calculation.result, entry.calculation.difference], ['100.25','100.25','0.00']);
+  assert.equal(entry.status, 'reviewable');
+  assert.deepEqual(entry.sources[0].location, { row: 3, column: 8 });
+});
 
 test('AC-01/02/05/06/07/08/09 工作台、真实 MCP、原件版本、分页与账套隔离', async () => {
   const id = set('TRACE-ONE'), other = set('TRACE-TWO');
@@ -783,10 +803,10 @@ test('期初金额冲突、XLSX 两工作表定位和季度现金分录均可在
   assert.equal(positioned[0].originalId, positioned[1].originalId);
   assert.notEqual(positioned[0].positionId, positioned[1].positionId);
 
-  const receipt = async (number, allocations) => {
-    const path = file(key, '实收' + number + '.json', { date: '2026-03-15', cash: 400, bank: 600, total: 1000, a: 450, b: 550 });
+  const receipt = async (number, allocations, cash = 400, bank = 600, a = 450, b = 550) => {
+    const path = file(key, '实收' + number + '.json', { date: '2026-03-15', cash, bank, total: 1000, a, b });
     return localWrite(id, 'vouchers', 'POST', { period, voucher_date: '2026-03-15', number, status: 'posted',
-      entries: [{ code: '1001', debit: 400 }, { code: '1002', debit: 600 }, { code: '5001', credit: 1000 }],
+      entries: [{ code: '1001', debit: cash }, { code: '1002', debit: bank }, { code: '5001', credit: 1000 }],
       businessEvidence: { businessLabel: '两种收款方式', method: '按原件核实实收', mappings: [
         identity('/voucher_date', path, '/date'), identity('/entries/0/debit', path, '/cash'),
         identity('/entries/1/debit', path, '/bank'), identity('/entries/2/credit', path, '/total'),
@@ -825,5 +845,220 @@ test('期初金额冲突、XLSX 两工作表定位和季度现金分录均可在
     assert.equal(support[0].attribution, 'unresolved');
     assert.deepEqual(support[0].cashLines.map(line => [line.lineNo, line.field, line.amount]), [[1,'debit','400.00'],[2,'debit','600.00']]);
     assert.ok(mixed.gaps.includes('cash_line_attribution_unresolved'));
+
+    const other = '收到其他与经营活动有关的现金';
+    const whole = await receipt(15, [[sales, 410, '/a'], [sales, 590, '/b']], 310, 690, 410, 590);
+    const equal = await receipt(16, [[sales, 500, '/cash'], [other, 500, '/bank']], 500, 500);
+    const ambiguous = await receipt(17, [[sales, 500, '/a'], [other, 500, '/b']], 500, 500, 500, 500);
+    const final = await build();
+    const scoped = { ...query, version: final.traceVersion };
+    const saleLines = await cell(id, scoped);
+    const otherLines = await cell(id, { ...scoped, row: 'line:2' });
+    const selection = (result, v) => result.items.filter(item => item.voucher.voucherId === v.id);
+    const lineAmounts = (result, v) => selection(result, v).map(item => [item.pointer?.lineNo, item.amount]);
+    totals(saleLines, '3450.00', '3450.00', '0.00');
+    totals(otherLines, '1550.00', '1550.00', '0.00');
+    totals(await cell(id, { ...scoped, row: 'line:7' }), '5000.00', '5000.00', '0.00');
+    assert.deepEqual(lineAmounts(saleLines, whole), [[1,'310.00'],[2,'690.00']]);
+    assert.ok(selection(saleLines, whole).every(item => item.sources.some(s => s.location === '/a')
+      && item.sources.some(s => s.location === '/b')));
+    assert.deepEqual(lineAmounts(saleLines, equal), [[1,'500.00']]);
+    assert.deepEqual(lineAmounts(otherLines, equal), [[2,'500.00']]);
+    assert.equal(selection(saleLines, equal)[0].sources[0].location, '/cash');
+    assert.equal(selection(otherLines, equal)[0].sources[0].location, '/bank');
+    for (const result of [saleLines, otherLines]) {
+      assert.deepEqual(lineAmounts(result, ambiguous), [[undefined,'500.00']]);
+      assert.deepEqual(selection(result, ambiguous)[0].cashLines.map(line => line.lineNo), [1,2]);
+      assert.equal(selection(result, ambiguous)[0].attribution, 'unresolved');
+    }
+    const agent = await quarterCall(client, 'finance_report_trace', {
+      action: 'cell', accountSetId: id, ...scoped, depth: 'recalculate',
+    });
+    assert.deepEqual(lineAmounts(agent, whole), [[1,'310.00'],[2,'690.00']]);
+    assert.deepEqual(selection(agent, whole)[0].flowCalculation.operands.classifiedParts, ['410.00','590.00']);
+    assert.equal(agent.calculation.difference, '0.00');
   } finally { await client.close(); }
+});
+
+test('报表格模型投影保护自定义科目名称，金额、候选和本机原版定位仍可查', async () => {
+  const key = 'TRACE-CELL-PRIVATE-NAME', id = set(key);
+  const secret = '合成客户自定义科目甲', firstRow = 'operating:500101';
+  for (const [code, amount] of [['500101', 21.78], ['500102', 8.22]]) {
+    await localWrite(id, 'accounts', 'POST', { code, name: secret, category: '损益', direction: 'credit' });
+    journal(id, key, { from: code, to: '1002', amount });
+  }
+  const kind = 'cash-flow-statement', version = (await exportReport(id, kind)).traceVersion;
+  const request = { version, kind, period: month, column: 'current' };
+  const invoke = args => tool({ accountSetId: id, action: 'cell', ...request, ...args });
+  const workbench = await cell(id, { ...request, row: firstRow });
+  totals(workbench, '21.78', '21.78', '0.00');
+  assert.equal(workbench.label, secret);
+  const original = workbench.items[0].sources[0];
+  let reference;
+  for (const depth of [undefined, 'explain', 'verify', 'recalculate']) {
+    const model = await invoke({ row: firstRow, ...(depth && { depth }) });
+    totals(model, '21.78', '21.78', '0.00');
+    assert.equal(model.label, '经营活动 · 科目 500101');
+    assert.equal(model.localLabel, true);
+    const item = model.items[0];
+    assert.equal(item.lineNo, 2);
+    assert.equal(item.accountCode, '500101');
+    assert.equal(item.sources[0].positionId, original.positionId);
+    assert.equal(item.sources[0].originalId, original.originalId);
+    assert.ok(!JSON.stringify(model).includes(secret));
+    reference = model.localReview;
+    if (depth === 'recalculate') {
+      assert.equal(model.calculation.recalculated, '21.78');
+      assert.equal(model.calculation.difference, '0.00');
+    }
+  }
+  const byName = await invoke({ row: secret, depth: 'explain' });
+  assert.equal(byName.status, 'ambiguous');
+  assert.deepEqual(byName.candidates.map(candidate => [candidate.row, candidate.label, candidate.localLabel]),
+    [[firstRow, '经营活动 · 科目 500101', true], ['operating:500102', '经营活动 · 科目 500102', true]]);
+  assert.equal(byName.candidates[0].localReview, reference);
+  assert.ok(!JSON.stringify(byName).includes(secret));
+  const path = new URL(reference, 'http://127.0.0.1:' + port);
+  const params = Object.fromEntries(path.searchParams);
+  assert.deepEqual(params, { trace: 'cell', set: String(id), version, kind, row: firstRow, column: 'current' });
+  assert.equal((await cell(id, { ...request, row: params.row })).label, secret);
+  const fixed = await invoke({ row: 'subtotal:operating' });
+  assert.equal(fixed.label, '经营活动净额');
+  totals(fixed, '30.00', '30.00', '0.00');
+  assert.equal(fixed.localLabel, undefined);
+
+  if (process.env.REPORT_TRACE_BROWSER) {
+    const browser = await openTraceBrowser(process.env.REPORT_TRACE_BROWSER, join(root, 'cell-name-browser'), path.href);
+    try {
+      const observed = await browser.evaluate(`(async () => {
+        for(let i=0;i<200;i++){
+          const dialog=document.querySelector('dialog[open].trace-dialog');
+          if(dialog?.querySelector('[data-trace-pages]')?.textContent)return [dialog.querySelector('h3').textContent,
+            [...dialog.querySelectorAll('.trace-summary dd')].slice(3,6).map(x=>x.textContent)];
+          await new Promise(r=>setTimeout(r,30));
+        }
+        throw Error(document.body.innerText.slice(-350));
+      })()`);
+      assert.deepEqual(observed, [secret + ' · 本期发生', ['21.78','21.78','0.00']]);
+    } finally { await browser.close(); }
+  }
+});
+
+test('工作台文件选择和 MCP 文件字节导入保留文件摘要、已采用值及物理行列', async () => {
+  const csv = '\uFEFF科目编码,借方,贷方\r\n1002,2468.91,0\r\n3001,0,2468.91\r\n';
+  const bytes = Buffer.from(csv), digest = createHash('sha256').update(bytes).digest('hex');
+  const key = 'TRACE-WORKBENCH-UPLOAD', name = '交接期初.csv';
+  const filePath = file(key, name, csv);
+  const meta = '账套名称,' + key + '\r\n会计准则,小企业会计准则\r\n启用期间,' + month + '\r\n';
+  const origin = 'http://127.0.0.1:' + port;
+  const getAccount = enterpriseKey => db.prepare('SELECT account_set_id FROM import_enterprise_account_sets WHERE enterprise_key=?')
+    .get(enterpriseKey)?.account_set_id;
+  if (process.env.REPORT_TRACE_BROWSER) {
+    const browser = await openTraceBrowser(process.env.REPORT_TRACE_BROWSER, join(root, 'upload-browser'), origin + '/');
+    try {
+      const result = await browser.evaluate(`(async () => {
+        const pick=id=>document.querySelector(id);
+        const wait=async fn=>{for(let i=0;i<200;i++){const item=fn();if(item)return item;await new Promise(r=>setTimeout(r,25))}throw Error(document.body.innerText.slice(-450))};
+        await wait(()=>pick('#btnImportSet')?.onclick);
+        pick('#btnImportSet').click();
+        pick('#impEnterpriseKey').value=${JSON.stringify(key)};
+        for(const [input, text, name] of [['#impMeta', ${JSON.stringify(meta)}, '账套.csv'], ['#impOpenings', ${JSON.stringify(csv)}, ${JSON.stringify(name)}]]){
+          const transfer=new DataTransfer();
+          transfer.items.add(new File([text],name,{type:'text/csv'}));
+          pick(input).files=transfer.files;
+          pick(input).dispatchEvent(new Event('change',{bubbles:true}));
+        }
+        pick('#impPreview').click();
+        await wait(()=>!pick('#impConfirm')?.disabled && pick('#impResult')?.textContent.includes('预检通过'));
+        return pick('#impResult').textContent;
+      })()`);
+      assert.match(result, /期初 2/);
+      assert.equal(getAccount(key), undefined);
+      await browser.evaluate(`(async () => {
+        document.querySelector('#impConfirm').click();
+        for(let i=0;i<200;i++){
+          if(!document.querySelector('#impConfirm'))return true;
+          await new Promise(r=>setTimeout(r,25));
+        }
+        throw Error(document.body.innerText.slice(-450));
+      })()`);
+    } finally { await browser.close(); }
+  } else {
+    const upload = { files: { meta: Buffer.from(meta).toString('base64'), openings: bytes.toString('base64') },
+      fileNames: { openings: name }, encoding: 'utf-8', enterprise: { enterpriseKey: key } };
+    const submit = path => fetch(origin + path, { method: 'POST', headers: { 'content-type':'application/json' },
+      body: JSON.stringify({ ...upload, dryRun: false }) });
+    const preview = await (await submit('/api/import/parse')).json();
+    assert.ok(preview.validation.ok);
+    assert.equal(getAccount(key), undefined);
+    assert.equal((await submit('/api/import/account-set')).status, 201);
+  }
+  const id = getAccount(key);
+  assert.ok(id);
+  const query = { kind: 'balance-sheet', row: 'cash', column: 'opening' };
+  const uploadVersion = (await exportReport(id, 'balance-sheet')).traceVersion;
+  const linked = await cell(id, { ...query, version: uploadVersion });
+  totals(linked, '2468.91','2468.91','0.00');
+  const exact = linked.items[0].sources.find(s => s.inputPointer === '/debit');
+  assert.equal(linked.evidenceStatus, 'reviewable');
+  assert.deepEqual([exact.sha256, exact.row,exact.column,exact.selectedValue,exact.fileName], [digest,2,2,'2468.91',name]);
+  const download = await http(id, 'report-trace/original', { version: uploadVersion, originalId: exact.originalId, open: 1 });
+  assert.equal(download.status, 200);
+  assert.deepEqual(Buffer.from(await download.arrayBuffer()), bytes);
+  renameSync(filePath, filePath + '.offline');
+  assert.equal((await cell(id, { ...query, version: uploadVersion })).evidenceStatus, 'original_unavailable');
+
+  const mcpKey = 'TRACE-MCP-UPLOAD', openingBase64 = bytes.toString('base64');
+  const imported = await mcp.call('legacy_book_import', { dryRun: false, enterprise: { enterpriseKey: mcpKey },
+    meta: { name: mcpKey, accounting_standard: '小企业会计准则', start_period: month }, files: { openings: openingBase64 } });
+  assert.equal(imported.isError, false, imported.text);
+  const mcpId = getAccount(mcpKey);
+  const mcpVersion = (await exportReport(mcpId, 'balance-sheet')).traceVersion;
+  const noPath = await cell(mcpId, { ...query, version: mcpVersion });
+  totals(noPath, '2468.91','2468.91','0.00');
+  const detached = noPath.items[0].sources.find(s => s.inputPointer === '/debit');
+  assert.deepEqual([detached.sha256,detached.row,detached.column,detached.selectedValue,detached.status],
+    [digest,2,2,'2468.91','original_unavailable']);
+  assert.equal(noPath.evidenceStatus, 'original_unavailable');
+  const revert = await ok(http(mcpId, 'report-trace/original', { version: mcpVersion, originalId: detached.originalId }));
+  assert.deepEqual(revert.openings, ['1002','3001']);
+  assert.equal((await http(mcpId, 'report-trace/original', { version: mcpVersion, originalId: detached.originalId, open: 1 })).status, 410);
+  assert.equal((await http(id, 'report-trace/original', { version: uploadVersion, originalId: detached.originalId })).status, 404);
+  const model = await tool({ action: 'cell', accountSetId: mcpId, period: month, ...query, version: mcpVersion });
+  assert.deepEqual(model.items[0].sources.find(s => s.inputPointer === '/debit').location, { row: 2, column: 2 });
+  const audit = readdirSync(process.env.FINANCE_AUDIT_DIR, { withFileTypes: true }).filter(entry => entry.isDirectory()).flatMap(entry => {
+    try { return [JSON.parse(readFileSync(join(process.env.FINANCE_AUDIT_DIR, entry.name, 'input.json'), 'utf8'))]; }
+    catch { return []; }
+  }).find(input => input?.enterprise?.enterpriseKey === mcpKey);
+  assert.equal(audit?.files?.openings?.submittedBase64Sha256, createHash('sha256').update(openingBase64).digest('hex'));
+  assert.ok(!JSON.stringify(audit).includes(openingBase64));
+});
+
+test('期初同一金额保留主来源与银行确认函，原件反查及离线状态独立于金额', async () => {
+  const key = 'TRACE-OPENING-CORROBORATION', id = set(key);
+  const primary = file(key, '交接明细.json', { code: '1002', opening: '777.77' });
+  const secondary = file(key, '银行确认函.json', { closing: '777.77' });
+  await localWrite(id, 'opening-balances', 'PUT', { items: [
+    { code: '1002', debit: 777.77, businessEvidence: {
+      businessLabel: '合成交接', method: '按交接单核对银行确认函',
+      mappings: [identity('/code', primary, '/code'), identity('/debit', primary, '/opening', [ref(secondary, '/closing')])],
+    } },
+    { code: '3001', credit: 777.77 },
+  ] });
+  const version = (await exportReport(id, 'balance-sheet')).traceVersion;
+  const query = { version, kind: 'balance-sheet', row: 'cash', column: 'opening' };
+  const result = await cell(id, query);
+  totals(result, '777.77','777.77','0.00');
+  assert.equal(result.totalCount, 1);
+  const check = result.items[0].sources.find(s => s.location === '/closing');
+  assert.deepEqual([check.role,check.status,check.selectedValue], ['corroboration','reviewable','777.77']);
+  assert.deepEqual(result.items[0].sources.map(s => s.location), ['/code','/opening','/closing']);
+  assert.deepEqual((await ok(http(id, 'report-trace/original', { version, originalId: check.originalId }))).openings, ['1002']);
+  renameSync(secondary, secondary + '.offline');
+  const offline = await tool({ ...query, action: 'cell', accountSetId: id, period: month });
+  totals(offline, '777.77','777.77','0.00');
+  assert.equal(offline.evidenceStatus, 'original_unavailable');
+  assert.equal(offline.totalCount, 1);
+  assert.deepEqual(offline.items[0].sources.map(s => [s.location,s.status]),
+    [['/code','reviewable'],['/opening','reviewable'],['/closing','original_unavailable']]);
 });
