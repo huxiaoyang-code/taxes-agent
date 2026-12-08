@@ -98,14 +98,8 @@ function trustedParameter(args,pointer){
  const leaf=pointer.split('/').at(-1).replaceAll('~1','/').replaceAll('~0','~');
  return {label:PARAMETER_LABELS[leaf]??'工具字段含义尚未中文登记，需查看实际字段定义',field:pointer,origin:PARAMETER_LABELS[leaf]?'fixed_tool_contract':'unknown'};
 }
-export function captureBusinessEvidence(args,evidence,{sourceRoot=process.env.FINANCE_SOURCE_ROOT,calculationContext}={}){
- const errors=validateSchemaValue(BUSINESS_EVIDENCE_SCHEMA,evidence);
- if(errors.some(problem=>problem.keyword==='maxItems' && isIdentitySourceCountError(problem,evidence?.mappings)))fail('finance_evidence_transform_invalid','直接取值必须唯一定位一个原始值。');
- if(errors.length)fail('finance_evidence_invalid','业务字段映射缺少必要信息或结构不正确。');
- const fileCache=new Map();if(evidence.mappings.reduce((n,m)=>n+m.sources.length+(m.corroboratingSources?.length??0),0)+(evidence.cashFlowAllocations??[]).reduce((n,m)=>n+m.sources.length,0)>2000)fail('finance_evidence_source_limit','本次字段映射数量过多，请按实际业务拆分。');
- const mappings=evidence.mappings.map(mapping=>{
-  const sources=mapping.sources.map(source=>source.calculation?captureWorkpaperAmount(args.target??{accountSetId:args.accountSetId,period:args.period},source.calculation,calculationContext):captureEvidenceSource(source,{sourceRoot,fileCache})),actual=readEvidencePointer(args,mapping.inputPointer);let valueMatched=null, calculation;
-  const corroboration=(mapping.corroboratingSources??[]).map(source=>captureEvidenceSource(source,{sourceRoot,fileCache}));
+function evaluateEvidenceMapping(mapping,actual,sources){
+ let valueMatched=null, calculation;
   if(mapping.transform==='identity'){if(sources.length!==1)fail('finance_evidence_transform_invalid','直接取值必须唯一定位一个原始值。');valueMatched=same(actual,sources[0].selectedValue);}
   else if(mapping.transform==='proportional-allocation'){
    calculation=mapping.allocation?replayProportionalAllocation(sources.map(source=>source.selectedValue),mapping.allocation):null;
@@ -115,11 +109,75 @@ export function captureBusinessEvidence(args,evidence,{sourceRoot=process.env.FI
    const values=sources.map(s=>decimal(s.selectedValue)),target=decimal(actual);if(values.some(v=>!v)||!target)fail('finance_evidence_numeric_required','计算转换必须使用明确的十进制数值。');
    let result=values[0];for(const v of values.slice(1))result=mapping.transform==='product'?{n:result.n*v.n,scale:result.scale*v.scale}:{n:result.n*v.scale+(mapping.transform==='difference'?-1n:1n)*v.n*result.scale,scale:result.scale*v.scale};valueMatched=result.n*target.scale===target.n*result.scale;
   }else if(!mapping.reason)fail('finance_evidence_selection_reason_required','业务选取参数必须说明与原件事实的关系。');
-  return {...mapping,target:trustedParameter(args,mapping.inputPointer),actualValue:actual,sources,...(corroboration.length?{corroboration}:{}),...(calculation?{calculation}:{}),valueMatched:sources.some(s=>s.observation)?null:valueMatched,semanticStatus:'unreviewed',selectionMeaning:mapping.transform==='selection'?'业务选取，待核对其事实及规则依据':'原值与转换数值核对，不证明业务含义相同'};
+ return {calculation,valueMatched:sources.some(source=>source.observation)?null:valueMatched};
+}
+export function captureBusinessEvidence(args,evidence,{sourceRoot=process.env.FINANCE_SOURCE_ROOT,calculationContext}={}){
+ const errors=validateSchemaValue(BUSINESS_EVIDENCE_SCHEMA,evidence);
+ if(errors.some(problem=>problem.keyword==='maxItems' && isIdentitySourceCountError(problem,evidence?.mappings)))fail('finance_evidence_transform_invalid','直接取值必须唯一定位一个原始值。');
+ if(errors.length)fail('finance_evidence_invalid','业务字段映射缺少必要信息或结构不正确。');
+ const fileCache=new Map();if(evidence.mappings.reduce((n,m)=>n+m.sources.length+(m.corroboratingSources?.length??0),0)+(evidence.cashFlowAllocations??[]).reduce((n,m)=>n+m.sources.length,0)>2000)fail('finance_evidence_source_limit','本次字段映射数量过多，请按实际业务拆分。');
+ const mappings=evidence.mappings.map(mapping=>{
+  const sources=mapping.sources.map(source=>source.calculation?captureWorkpaperAmount(args.target??{accountSetId:args.accountSetId,period:args.period},source.calculation,calculationContext):captureEvidenceSource(source,{sourceRoot,fileCache})),actual=readEvidencePointer(args,mapping.inputPointer);
+  const corroboration=(mapping.corroboratingSources??[]).map(source=>captureEvidenceSource(source,{sourceRoot,fileCache}));
+  const {calculation,valueMatched}=evaluateEvidenceMapping(mapping,actual,sources);
+  return {...mapping,target:trustedParameter(args,mapping.inputPointer),actualValue:actual,sources,...(corroboration.length?{corroboration}:{}),...(calculation?{calculation}:{}),valueMatched,semanticStatus:'unreviewed',selectionMeaning:mapping.transform==='selection'?'业务选取，待核对其事实及规则依据':'原值与转换数值核对，不证明业务含义相同'};
  });
  const cashFlowAllocations=(evidence.cashFlowAllocations??[]).map(a=>{const sources=a.sources.map(s=>captureEvidenceSource(s,{sourceRoot,fileCache})),values=sources.map(s=>decimal(s.selectedValue)),target=decimal(a.amount);if(!target||target.n<=0n||values.some(v=>!v))fail('finance_evidence_cash_amount','现金流分配必须绑定正数金额原件。');let n=0n,scale=1n;for(const v of values){n=n*v.scale+v.n*scale;scale*=v.scale;}return {...a,sources,valueMatched:!sources.some(s=>s.observation)&&n*target.scale===target.n*scale};});
  const result={version:'business-evidence/1',capturedAt:new Date().toISOString(),captureStage:'before_business_execution',businessLabel:evidence.businessLabel,method:evidence.method,rules:(evidence.rules??[]).map(r=>({...r,origin:'agent_declared_not_engine_approval'})),mappings,cashFlowAllocations,valueMismatches:mappings.filter(m=>m.valueMatched===false).length+cashFlowAllocations.filter(a=>!a.valueMatched).length,semanticStatus:'unreviewed'};
  if(Buffer.byteLength(JSON.stringify(result))>16*1024*1024)fail('finance_evidence_source_limit','本次原件结构快照过大，请按业务拆分。');return result;
+}
+
+const openingPointers=new Set(['/code','/debit','/credit']);
+const evidenceIssue=error=>/^finance_(?:evidence|details)_[a-z0-9_]+$/.test(error?.code??'')
+ ? error.code : 'finance_evidence_source_unavailable';
+
+function uncapturedOpeningSource(source,issue){
+ const unavailable={unavailable:true,issue};
+ // 仅保留获准资料的请求定位。未读到的原件没有摘要或采用值。
+ if(!source.path||['finance_evidence_root_required','finance_evidence_path_forbidden'].includes(issue))return unavailable;
+ const format=extname(source.path).slice(1).toLowerCase();
+ const {jsonPointer,sheet,row,column,visual}=source;
+ const location=jsonPointer!==undefined ? jsonPointer||'根节点'
+  : visual ? `第${visual.page}页，区域 ${visual.region.join(', ')}`
+  : row!=null ? [sheet,`第${row}行`,column!=null?`列 ${column}`:null].filter(Boolean).join('，') : null;
+ return {...unavailable,fileName:basename(source.path),format,location,sheet,row,column,page:visual?.page,region:visual?.region};
+}
+
+// 期初留存能独立复核的字段。正式凭证仍调用上方的严格采集入口。
+export function captureOpeningBusinessEvidence(args,evidence,sourceRoot){
+ const {mappings:contract}=BUSINESS_EVIDENCE_SCHEMA.properties;
+ if(!Array.isArray(evidence?.mappings)||evidence.mappings.length>contract.maxItems)
+  return {mappings:[],issue:'finance_evidence_invalid'};
+ const problems=validateSchemaValue(BUSINESS_EVIDENCE_SCHEMA,evidence);
+ let issue=problems.length?'finance_evidence_invalid':null;
+ const input=evidence.mappings.filter(mapping=>openingPointers.has(mapping?.inputPointer));
+ const count=input.reduce((sum,mapping)=>sum+[mapping.sources,mapping.corroboratingSources]
+  .reduce((n,sources)=>n+(Array.isArray(sources)?sources.length:0),0),0);
+ if(count>2000)return {mappings:[],issue:'finance_evidence_source_limit'};
+ const fileCache=new Map();
+ const capture=(source,schema)=>{
+  if(validateSchemaValue(schema,source).length)return {unavailable:true,issue:'finance_evidence_invalid'};
+  try{
+   return source.calculation ? captureWorkpaperAmount(args.target??{accountSetId:args.accountSetId,period:args.period},source.calculation)
+    : captureEvidenceSource(source,{sourceRoot,fileCache});
+  }catch(error){return uncapturedOpeningSource(source,evidenceIssue(error));}
+ };
+ const mappings=input.map(mapping=>{
+  const {sources:primary,corroboratingSources,...definition}=mapping;
+  const sources=Array.isArray(primary)&&primary.length<=contract.items.properties.sources.maxItems
+   ? primary.map(source=>capture(source,mappedSourceSchema)) : [];
+  const corroboration=Array.isArray(corroboratingSources)&&corroboratingSources.length<=contract.items.properties.corroboratingSources.maxItems
+   ? corroboratingSources.map(source=>capture(source,sourceSchema)) : [];
+  let valueMatched=null;
+  if(sources.length&&sources.every(source=>!source.unavailable)
+      && !validateSchemaValue(contract.items,{...definition,sources:primary}).length){
+   try{({valueMatched}=evaluateEvidenceMapping(mapping,readEvidencePointer(args,mapping.inputPointer),sources));}
+   catch(error){issue??=evidenceIssue(error);}
+  }
+  return {inputPointer:mapping.inputPointer,sources,corroboration,valueMatched};
+ });
+ issue??=mappings.flatMap(mapping=>[...mapping.sources,...mapping.corroboration]).find(source=>source.issue)?.issue;
+ return {mappings,issue};
 }
 
 // 汇总工具已有字段绑定时自动使用同一映射；可信引擎派生引用仍由原生工具核验，不冒称原件。

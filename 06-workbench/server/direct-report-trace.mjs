@@ -22,14 +22,15 @@ const numericText = value => typeof value === 'string' && /^[+-]?\d+(?:\.\d+)?$/
 
 function safeSource(source) {
   const { originalId, positionId, sha256, format, row, column, page, region, sheetIndex, dependencies,
-    status, inputPointer, valueMatched, role } = source;
+    status, inputPointer, valueMatched, role, issue } = source;
   // 结构化资料的自由键名也可能含业务原文。未知键由本机的精确定位复核。
   const pointer = source.location;
   const jsonLocation = typeof pointer === 'string' && /^\/(?!$)/.test(pointer)
     && pointer.slice(1).split('/').every(key => knownJsonKeys.has(key) || /^\d{1,8}$/.test(key)) ? pointer : null;
   const location = format === 'json' ? jsonLocation
-    : row ? { ...(sheetIndex ? { sheetIndex } : {}), row, column } : page ? { page, region } : null;
-  return { originalId, positionId, sha256, format, location, status, inputPointer, valueMatched, role, dependencies: dependencies?.map(safeSource) };
+    : row ? { ...(sheetIndex ? { sheetIndex } : {}), row, column: Number.isSafeInteger(column) ? column : undefined }
+    : page ? { page, region } : null;
+  return { originalId, positionId, sha256, format, location, status, inputPointer, valueMatched, role, issue, dependencies: dependencies?.map(safeSource) };
 }
 
 function safeVoucher(voucher) {
@@ -107,10 +108,10 @@ const safeCashLines = lines => lines?.map(line => typeof line === 'number' ? lin
 
 function safeCellItem(item) {
   const { kind, voucher, entryId, lineNo, pointer, accountCode: account, amount, sources, evidenceGaps,
-    evidenceStatus, adoptedAmount, cashLines, attribution, allocation, flowCalculation } = item;
+    evidenceStatus, evidenceIssue, adoptedAmount, cashLines, attribution, allocation, flowCalculation } = item;
   return { kind, voucher: safeVoucher(voucher), entryId, lineNo, accountCode: accountCode(account),
     pointer: pointer && { entryId: pointer.entryId, lineNo: pointer.lineNo, field: pointer.field, voucher: safeVoucher(pointer.voucher) },
-    amount, sources: sources.map(safeSource), evidenceGaps, evidenceStatus, adoptedAmount,
+    amount, sources: sources.map(safeSource), evidenceGaps, evidenceStatus, evidenceIssue, adoptedAmount,
     cashLines: safeCashLines(cashLines), attribution,
     allocation: allocation && { original: allocation.original, adopted: allocation.adopted },
     flowCalculation: flowCalculation && { ...flowCalculation, cashLines: safeCashLines(flowCalculation.cashLines) } };

@@ -12,7 +12,7 @@ import { types as nodeTypes } from "node:util";
 // 舍入唯一 ROUND_HALF_UP；合计在分上累加后再转换，禁止把两位小数用浮点求和。
 import { statementObserver, mergeAccountCoefficients, weightsOf } from './report-trace-plans.mjs';
 import { captureOpeningTrace, combineOpeningTrace, saveTraceOpeningBasis, trustedSourceRootForTrace } from './report-trace-basis.mjs';
-import { captureBusinessEvidence } from './business-evidence.mjs';
+import { captureOpeningBusinessEvidence } from './business-evidence.mjs';
 import { copyImportTrace, getImportTrace, importCsvField, readLegacyImportTraceFiles, readLegacyImportJson, receivedImportCsv, setImportTrace } from './legacy-import-trace.mjs';
 import { db } from "./db.mjs";
 import { runDomainOperation, readDomainOperationBinding,runAuditedBatchStage,copyDomainRequest,currentRequestMetadata,currentDomainOperationMetadata } from "./local-audit-coordinator.mjs";
@@ -409,15 +409,17 @@ function setOpeningBalancesBody(setId,items=[]) {
       }
       const sourceRoot = preferFolder => trustedSourceRootForTrace(db, setId, process.env.FINANCE_SOURCE_ROOT, preferFolder);
       const imported = getImportTrace(it.input, sourceRoot);
-      if (it.input.businessEvidence || imported || !sameAmount) {
+      if (it.input.businessEvidence != null || imported || !sameAmount) {
         const side = it.debitCents !== 0n ? 'debit' : 'credit';
         const importedBasis = imported && captureOpeningTrace(imported, sourceRoot(), side);
         let suppliedBasis;
-        if (it.input.businessEvidence) {
+        if (it.input.businessEvidence != null) {
+          const root = sourceRoot();
           try {
-            const evidence = captureBusinessEvidence(it.input, it.input.businessEvidence);
-            suppliedBasis = captureOpeningTrace(evidence, sourceRoot(), side);
-          } catch (error) { suppliedBasis = { sources: [], issue: error.code ?? 'source_unavailable' }; }
+            suppliedBasis = captureOpeningTrace(captureOpeningBusinessEvidence(it.input, it.input.businessEvidence, root), root, side);
+          } catch {
+            suppliedBasis = captureOpeningTrace({ mappings: [], issue: 'finance_evidence_capture_incomplete' }, root, side);
+          }
         }
         saveTraceOpeningBasis(db, setId, it.code, combineOpeningTrace(importedBasis, suppliedBasis), currentDomainOperationMetadata(db));
       }

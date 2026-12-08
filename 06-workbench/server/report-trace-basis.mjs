@@ -28,7 +28,8 @@ export function trustedSourceRootForTrace(db, setId, root, preferEnterpriseFolde
 
 export function traceSource(source, root) {
   const { path, fileName, sha256, bytes, format, location, selectedValue, sheet, sheetIndex, row, column, page, region,
-    calculation, observation, dependencies, csvSlot, jsonUpload } = source;
+    calculation, observation, dependencies, csvSlot, jsonUpload, issue } = source;
+  if (source.unavailable) return { unavailable: true, issue, fileName, format, location, sheet, row, column, page, region };
   const knownDigest = /^[a-f0-9]{64}$/.test(sha256 ?? '');
   const validPath = typeof path === 'string' && root && within(root, path) && knownDigest;
   const receivedCsv = path === undefined && knownDigest && format === 'csv' && ['openings','vouchers'].includes(csvSlot);
@@ -107,21 +108,28 @@ export function saveTraceVoucherBasis(db, setId, voucherId, capture, { operation
 export function captureOpeningTrace(evidence, root, side) {
   const mappings = evidence.mappings.filter(m => ['/debit', '/credit', '/code'].includes(m.inputPointer));
   const amount = mappings.filter(m => m.inputPointer === '/' + side);
-  const status = mappings.some(m => m.valueMatched === false) ? 'conflict'
-    : amount.some(m => m.valueMatched === true) ? 'reviewable' : 'missing';
-  const gaps = status === 'conflict' ? ['opening_evidence_conflict']
-    : status === 'missing' ? ['opening_amount_evidence_missing'] : [];
-  return { side, status, gaps, sources: mappings.flatMap(m => [
+  const conflict = mappings.some(m => m.valueMatched === false);
+  const amountVerified = amount.some(m => m.valueMatched === true);
+  const sources = mappings.flatMap(m => [
     ...m.sources.map(s => ({ ...traceSource(s, root), inputPointer: m.inputPointer, valueMatched: m.valueMatched })),
     ...(m.corroboration ?? []).map(s => ({ ...traceSource(s, root), inputPointer: m.inputPointer, role: 'corroboration' })),
-  ]) };
+  ]);
+  const missing = sources.filter(source => source.unavailable);
+  const gaps = [
+    ...(conflict ? ['opening_evidence_conflict'] : []),
+    ...(!amountVerified && !conflict ? ['opening_amount_evidence_missing'] : []),
+    ...(missing.some(source => !source.role) ? ['opening_primary_source_not_captured'] : []),
+    ...(missing.some(source => source.role === 'corroboration') ? ['opening_corroboration_not_captured'] : []),
+    ...(evidence.issue && !missing.some(source => source.issue === evidence.issue) ? ['opening_evidence_capture_incomplete'] : []),
+  ];
+  return { side, status: conflict ? 'conflict' : gaps.length ? 'missing' : 'reviewable', amountVerified, gaps, sources, issue: evidence.issue ?? undefined };
 }
 
 export function combineOpeningTrace(imported, supplied) {
   if (!imported && !supplied) return undefined;
   // 两路采用独立核对结果，分别保留主据及佐证。绝不按依据份数累计金额。
-  const statuses = [imported?.status, supplied?.status];
-  const status = statuses.includes('conflict') ? 'conflict' : statuses.includes('reviewable') ? 'reviewable' : 'missing';
+  const conflict = imported?.status === 'conflict' || supplied?.status === 'conflict';
+  const amountVerified = imported?.amountVerified === true || supplied?.amountVerified === true;
   const sources = [], seen = new Map();
   for (const source of [...(imported?.sources ?? []), ...(supplied?.sources ?? [])]) {
     const key = source.originalId && JSON.stringify([source.originalId, source.location, source.inputPointer]);
@@ -136,8 +144,9 @@ export function combineOpeningTrace(imported, supplied) {
     }
   }
   const gaps = [...new Set([...(imported?.gaps ?? []), ...(supplied?.gaps ?? [])])]
-    .filter(gap => status === 'missing' || gap !== 'opening_amount_evidence_missing');
-  return { side: imported?.side ?? supplied?.side, status, sources, gaps, issue: supplied?.issue };
+    .filter(gap => !amountVerified || gap !== 'opening_amount_evidence_missing');
+  const status = conflict ? 'conflict' : gaps.length || !amountVerified ? 'missing' : 'reviewable';
+  return { side: imported?.side ?? supplied?.side, status, amountVerified, sources, gaps, issue: supplied?.issue };
 }
 
 export function saveTraceOpeningBasis(db, setId, code, capture, operation) {
@@ -168,7 +177,12 @@ export function loadPinnedOriginal(source) {
 }
 
 export function presentedSource(source, cache = new Map()) {
-  if (!source || source.unavailable) return { location: source?.location ?? null, status: 'missing' };
+  if (!source) return { location: null, status: 'missing' };
+  if (source.unavailable) {
+    const { fileName, format, location, sheet, row, column, page, region, inputPointer, role, issue } = source;
+    return { fileName, format, location: location ?? null, sheet, row, column, page, region,
+      inputPointer, role, issue, status: 'missing' };
+  }
   const dependencies = (source.dependencies ?? []).map(item => presentedSource(item, cache));
   if (source.originalId && !cache.has(source.originalId)) cache.set(source.originalId, Boolean(loadPinnedOriginal(source)));
   const status = (source.originalId && !cache.get(source.originalId)) || dependencies.some(item => item.status === 'original_unavailable')

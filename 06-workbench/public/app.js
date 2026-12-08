@@ -500,6 +500,9 @@ const traceText = {
   cash_flow_classification_missing: '存在待分类的现金收付',
   opening_evidence_conflict: '期初依据与账面字段冲突',
   opening_amount_evidence_missing: '缺少期初金额依据',
+  opening_primary_source_not_captured: '写入时未能读取期初主据',
+  opening_corroboration_not_captured: '写入时未能读取期初佐证',
+  opening_evidence_capture_incomplete: '写入时未完整取得期初依据',
   cash_line_attribution_unresolved: '缺少分类金额与各现金分录的对应依据',
   historical_reason_missing: '当时未记录选取理由', amount_unknown: '存在未知贡献金额',
 };

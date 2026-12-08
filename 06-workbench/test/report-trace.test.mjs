@@ -1208,3 +1208,91 @@ test('同一笔期初合并上传文件、主据及佐证，精确原件重复�
     }
   }
 });
+
+test('期初逐项留存可读依据并披露写入时缺件，金额仍只计一次', async () => {
+  const origin = 'http://127.0.0.1:' + port;
+  for (const mode of ['only-primary','only-corroboration','all-missing','conflict','incomplete','no-evidence','file-only']) {
+    const key = 'TRACE-OPENING-GAP-' + mode;
+    const primary = file(key, '交接明细.json', { opening: mode === 'conflict' ? '700.00' : '777.77', account: '1002' });
+    const bank = file(key, '银行确认函.json', { closing: '777.77' });
+    const noPrimary = ['only-corroboration','all-missing'].includes(mode);
+    const noCorroboration = ['only-primary','all-missing','conflict'].includes(mode);
+    if (noPrimary) renameSync(primary, primary + '.offline');
+    if (noCorroboration) renameSync(bank, bank + '.offline');
+
+    const evidence = { businessLabel: '合成期初交接', method: '逐项核对原件',
+      mappings: [identity('/debit', primary, '/opening', [ref(bank, '/closing')])] };
+    if (mode === 'incomplete') evidence.mappings.push({
+      inputPointer: '/code', parameterLabel: '科目', sources: [ref(primary, '/account')],
+    });
+    const explicit = !['no-evidence','file-only'].includes(mode);
+    const payload = { account_set: { name: key, start_period: month, accounting_standard: '小企业会计准则' },
+      opening_balances: [{ code: '1002', debit: 777.77, ...(explicit ? { businessEvidence: evidence } : {}) },
+        { code: '3001', credit: 777.77 }] };
+    const filename = '整账交接.json', input = JSON.stringify(payload);
+    file(key, filename, input);
+    const upload = mode !== 'no-evidence';
+    const response = await fetch(origin + '/api/import/account-set', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ ...(upload ? { jsonFile: { name: filename, base64: Buffer.from(input).toString('base64') } }
+        : { payload }), enterprise: { enterpriseKey: key }, dryRun: false }),
+    });
+    const result = await response.json();
+    assert.equal(response.status, 201, JSON.stringify(result));
+    const id = result.created.id, version = (await exportReport(id, 'balance-sheet')).traceVersion;
+    const query = { version, kind: 'balance-sheet', row: 'cash', column: 'opening' };
+    const detail = await cell(id, query);
+    totals(detail, '777.77','777.77','0.00');
+    assert.equal(detail.totalCount, 1);
+    const status = mode === 'conflict' ? 'conflict' : mode === 'file-only' ? 'reviewable' : 'missing';
+    const [item] = detail.items;
+    assert.equal(item.evidenceStatus, status);
+    assert.equal(detail.evidenceStatus, status);
+    assert.equal(detail.pageEvidenceStatus, status);
+    const expected = [
+      ...(noPrimary ? ['opening_primary_source_not_captured'] : []),
+      ...(noCorroboration ? ['opening_corroboration_not_captured'] : []),
+      ...(mode === 'conflict' ? ['opening_evidence_conflict'] : []),
+      ...(mode === 'incomplete' ? ['opening_evidence_capture_incomplete'] : []),
+      ...(mode === 'no-evidence' ? ['opening_amount_evidence_missing'] : []),
+    ];
+    assert.deepEqual(new Set(item.evidenceGaps), new Set(expected));
+    for (const gap of expected) assert.ok(detail.gaps.includes(gap));
+    if (!upload) assert.deepEqual(item.sources, []);
+    if (upload) {
+      const source = item.sources.find(proof => proof.location === '/opening_balances/0/debit');
+      assert.equal(source.selectedValue, 777.77);
+      const reverse = await ok(http(id, 'report-trace/original', { version, originalId: source.originalId }));
+      assert.deepEqual(reverse.openings, ['1002','3001']);
+    }
+    if (!explicit) continue;
+
+    const actual = item.sources.find(proof => proof.location === '/opening');
+    const corroboration = item.sources.find(proof => proof.location === '/closing');
+    assert.equal(corroboration.role, 'corroboration');
+    if (!noPrimary) {
+      assert.equal(actual.selectedValue, mode === 'conflict' ? '700.00' : '777.77');
+      assert.equal(actual.valueMatched, mode !== 'conflict');
+    }
+    if (!noCorroboration) assert.equal(corroboration.selectedValue, '777.77');
+    for (const unread of [noPrimary && actual, noCorroboration && corroboration].filter(Boolean)) {
+      assert.equal(unread.issue, 'finance_evidence_source_unavailable');
+      assert.equal(unread.status, 'missing');
+      for (const key of ['sha256','originalId','selectedValue']) assert.equal(Object.hasOwn(unread,key),false);
+    }
+    const agent = await tool({ ...query, action: 'cell', accountSetId: id, period: month, view: 'gaps' });
+    totals(agent, '777.77','777.77','0.00');
+    assert.equal(agent.evidenceStatus, status);
+    assert.deepEqual(new Set(agent.items[0].evidenceGaps), new Set(expected));
+    if (noCorroboration) {
+      const source = agent.items[0].sources.find(proof => proof.location === '/closing');
+      assert.equal(source.status, 'missing');
+      assert.equal(source.role, 'corroboration');
+      assert.equal(Object.hasOwn(source, 'fileName'), false);
+      renameSync(bank + '.offline', bank);
+      const restored = await cell(id, query);
+      assert.ok(restored.items[0].evidenceGaps.includes('opening_corroboration_not_captured'));
+      assert.equal(restored.items[0].sources.find(proof => proof.location === '/closing').sha256, undefined);
+    }
+  }
+});

@@ -179,10 +179,16 @@ export function readTraceCell(db, accountSetId, options) {
       if (term.bucket === 'opening') {
         const opening = parseTraceJson(detail.basis);
         const sources = (opening?.sources ?? []).map(s => presentedSource(s, cache));
+        const issue = opening?.issue;
+        const evidenceGaps = [...(opening?.gaps ?? (opening ? [] : ['opening_amount_evidence_missing']))];
+        if (issue && !evidenceGaps.some(gap => ['opening_primary_source_not_captured',
+          'opening_corroboration_not_captured', 'opening_evidence_capture_incomplete'].includes(gap))) {
+          evidenceGaps.push('opening_evidence_capture_incomplete');
+        }
         const evidenceStatus = summarizeEvidence([opening?.status ?? (sources.length ? 'unreviewed' : 'missing'),
-          ...sources.map(s => s.status)]);
+          ...sources.map(s => s.status), ...(issue ? ['missing'] : [])]);
         items.push({ kind: 'opening', accountCode: term.code, amount, sources, adoptedAmount: amount,
-          evidenceStatus, evidenceGaps: opening?.gaps ?? [] });
+          evidenceStatus, evidenceGaps, evidenceIssue: issue });
         continue;
       }
       const v = readVoucher.get(version.id, detail.voucher_id), voucher = voucherIdentity(v), basis = parseTraceJson(v.basis);
