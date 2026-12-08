@@ -850,15 +850,16 @@ test('期初金额冲突、XLSX 两工作表定位和季度现金分录均可在
     const whole = await receipt(15, [[sales, 410, '/a'], [sales, 590, '/b']], 310, 690, 410, 590);
     const equal = await receipt(16, [[sales, 500, '/cash'], [other, 500, '/bank']], 500, 500);
     const ambiguous = await receipt(17, [[sales, 500, '/a'], [other, 500, '/b']], 500, 500, 500, 500);
+    const residual = await receipt(18, [[sales, 310, '/cash'], [other, 690, '/b']], 310, 690, 310, 690);
     const final = await build();
     const scoped = { ...query, version: final.traceVersion };
     const saleLines = await cell(id, scoped);
     const otherLines = await cell(id, { ...scoped, row: 'line:2' });
     const selection = (result, v) => result.items.filter(item => item.voucher.voucherId === v.id);
     const lineAmounts = (result, v) => selection(result, v).map(item => [item.pointer?.lineNo, item.amount]);
-    totals(saleLines, '3450.00', '3450.00', '0.00');
-    totals(otherLines, '1550.00', '1550.00', '0.00');
-    totals(await cell(id, { ...scoped, row: 'line:7' }), '5000.00', '5000.00', '0.00');
+    totals(saleLines, '3760.00', '3760.00', '0.00');
+    totals(otherLines, '2240.00', '2240.00', '0.00');
+    totals(await cell(id, { ...scoped, row: 'line:7' }), '6000.00', '6000.00', '0.00');
     assert.deepEqual(lineAmounts(saleLines, whole), [[1,'310.00'],[2,'690.00']]);
     assert.ok(selection(saleLines, whole).every(item => item.sources.some(s => s.location === '/a')
       && item.sources.some(s => s.location === '/b')));
@@ -866,6 +867,14 @@ test('期初金额冲突、XLSX 两工作表定位和季度现金分录均可在
     assert.deepEqual(lineAmounts(otherLines, equal), [[2,'500.00']]);
     assert.equal(selection(saleLines, equal)[0].sources[0].location, '/cash');
     assert.equal(selection(otherLines, equal)[0].sources[0].location, '/bank');
+    assert.deepEqual(lineAmounts(saleLines, residual), [[1,'310.00']]);
+    assert.deepEqual(lineAmounts(otherLines, residual), [[2,'690.00']]);
+    const bank = selection(otherLines, residual)[0];
+    assert.equal(bank.entryId, entryIds(residual.id)[1]);
+    assert.equal(bank.pointer.field, 'debit');
+    assert.equal(bank.attribution, 'identified');
+    assert.deepEqual(bank.evidenceGaps, []);
+    assert.ok(bank.sources.some(source => source.location === '/b'));
     for (const result of [saleLines, otherLines]) {
       assert.deepEqual(lineAmounts(result, ambiguous), [[undefined,'500.00']]);
       assert.deepEqual(selection(result, ambiguous)[0].cashLines.map(line => line.lineNo), [1,2]);
@@ -1061,4 +1070,97 @@ test('期初同一金额保留主来源与银行确认函，原件反查及离�
   assert.equal(offline.totalCount, 1);
   assert.deepEqual(offline.items[0].sources.map(s => [s.location,s.status]),
     [['/code','reviewable'],['/opening','reviewable'],['/closing','original_unavailable']]);
+});
+
+test('工作台 JSON 文件保留原件摘要和期初／凭证字段位置，并沿用制证校验', async () => {
+  const origin = 'http://127.0.0.1:' + port, key = 'TRACE-NATIVE-JSON';
+  const filename = '原始账套.json', opening = [{ code: '1002', debit: 2468.91 }, { code: '3001', credit: 2468.91 }];
+  const payload = { account_set: { name: key, accounting_standard: '小企业会计准则', start_period: month },
+    opening_balances: opening };
+  const raw = '\uFEFF' + JSON.stringify(payload, null, 2), hash = value => createHash('sha256').update(value).digest('hex');
+  const path = file(key, filename, raw);
+  const imported = enterpriseKey => db.prepare('SELECT account_set_id FROM import_enterprise_account_sets WHERE enterprise_key=?')
+    .get(enterpriseKey)?.account_set_id;
+  const submit = (enterpriseKey, input, dryRun = false) => fetch(origin + '/api/import/account-set', {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ ...input, enterprise: { enterpriseKey }, dryRun }),
+  });
+  const jsonFile = (content, name = filename) => ({ jsonFile: { name, base64: Buffer.from(content).toString('base64') } });
+
+  if (process.env.REPORT_TRACE_BROWSER) {
+    const browser = await openTraceBrowser(process.env.REPORT_TRACE_BROWSER, join(root, 'json-upload-browser'), origin + '/');
+    try {
+      await browser.evaluate(`(async () => {
+        const pick=id=>document.querySelector(id);
+        const wait=async fn=>{for(let i=0;i<200;i++){if(fn())return;await new Promise(r=>setTimeout(r,25))}throw Error(document.body.innerText.slice(-430))};
+        await wait(()=>pick('#btnImportSet')?.onclick);
+        pick('#btnImportSet').click();
+        pick('#impEnterpriseKey').value=${JSON.stringify(key)};
+        const transfer=new DataTransfer();
+        transfer.items.add(new File([${JSON.stringify(raw)}],${JSON.stringify(filename)},{type:'application/json'}));
+        pick('#impJson').files=transfer.files;
+        pick('#impJson').dispatchEvent(new Event('change',{bubbles:true}));
+        pick('#impPreview').click();
+        await wait(()=>!pick('#impConfirm')?.disabled&&pick('#impResult')?.textContent.includes('预检通过'));
+      })()`);
+      assert.equal(imported(key), undefined);
+      await browser.evaluate(`(async () => {
+        document.querySelector('#impConfirm').click();
+        for(let i=0;i<200;i++){if(!document.querySelector('#impConfirm'))return;await new Promise(r=>setTimeout(r,25))}
+        throw Error(document.body.innerText.slice(-430));
+      })()`);
+    } finally { await browser.close(); }
+  } else {
+    assert.equal((await submit(key, jsonFile(raw), true)).status, 201);
+    assert.equal(imported(key), undefined);
+    assert.equal((await submit(key, jsonFile(raw))).status, 201);
+  }
+  const id = imported(key);
+  assert.ok(id);
+  const open = async id => cell(id, { version: (await exportReport(id, 'balance-sheet')).traceVersion,
+    kind: 'balance-sheet', row: 'cash', column: 'opening' });
+  const got = await open(id);
+  totals(got, '2468.91','2468.91','0.00');
+  const selected = got.items[0].sources.find(source => source.inputPointer === '/debit');
+  assert.deepEqual([selected.sha256,selected.location,selected.selectedValue,selected.status],
+    [hash(raw),'/opening_balances/0/debit',2468.91,'reviewable']);
+  const download = await http(id, 'report-trace/original', { version: got.version, originalId: selected.originalId, open: 1 });
+  assert.deepEqual(Buffer.from(await download.arrayBuffer()), Buffer.from(raw));
+  renameSync(path, path + '.offline');
+  assert.equal((await cell(id, { version: got.version, kind:'balance-sheet',row:'cash',column:'opening' })).evidenceStatus, 'original_unavailable');
+  const detachedKey = 'TRACE-DETACHED-JSON', detachedText = JSON.stringify({ ...payload, account_set: { ...payload.account_set, name: detachedKey } });
+  assert.equal((await submit(detachedKey, jsonFile(detachedText))).status, 201);
+  const detached = await open(imported(detachedKey));
+  assert.equal(detached.evidenceStatus, 'original_unavailable');
+  assert.deepEqual(detached.items[0].sources.filter(s => s.inputPointer === '/debit').map(s => [s.sha256,s.location,s.selectedValue]),
+    [[hash(detachedText),'/opening_balances/0/debit',2468.91]]);
+
+  const payloadKey = 'TRACE-PLAIN-JSON-PAYLOAD';
+  assert.equal((await submit(payloadKey, { payload: { ...payload, account_set: { ...payload.account_set, name: payloadKey } } })).status, 201);
+  assert.deepEqual((await open(imported(payloadKey))).items[0].sources, []);
+
+  const voucherKey = 'TRACE-JSON-VOUCHER', date = '2026-01-20', memo = '合成 JSON 凭证摘要';
+  const original = file(voucherKey, '原生收款依据.json', { date, amount: 45.67 });
+  const voucher = { period: month, date, number: 12, summary: memo, entries: [
+    { code: '1002', debit: 45.67, summary: memo }, { code: '5001', credit: 45.67 },
+  ] };
+  const subject = { ...payload, account_set: { ...payload.account_set, name: voucherKey }, vouchers: [voucher] };
+  const noEvidence = await submit(voucherKey, jsonFile(JSON.stringify(subject)));
+  assert.equal(noEvidence.status, 400);
+  assert.equal((await noEvidence.json()).error, 'posting_needs_review');
+  assert.equal(imported(voucherKey), undefined);
+  voucher.businessEvidence = { businessLabel: '合成收款', method: '按核准原件制证',
+    mappings: [identity('/voucher_date', original, '/date'), identity('/entries/0/debit', original, '/amount'), identity('/entries/1/credit', original, '/amount')] };
+  const voucherSource = JSON.stringify(subject);
+  file(voucherKey, filename, voucherSource);
+  assert.equal((await submit(voucherKey, jsonFile(voucherSource))).status, 201);
+  const vId = imported(voucherKey), v = db.prepare('SELECT id FROM vouchers WHERE account_set_id=? AND number=12').get(vId);
+  const version = (await exportReport(vId, 'income-statement')).traceVersion;
+  const value = await field(vId, { voucherId: v.id, version, field: 'debit', depth: 'recalculate' });
+  assert.deepEqual([value.value,value.calculation.result,value.calculation.difference], ['45.67','45.67','0.00']);
+  assert.ok(value.sources.some(source => source.sha256 === hash(voucherSource) && source.location === '/vouchers/0/entries/0/debit'));
+  const local = await ok(http(vId, 'report-trace/field', { version, voucherId: v.id, lineNo: 1, field: 'summary' }));
+  assert.equal(local.value, memo);
+  assert.deepEqual(local.sources.map(s => [s.location,s.selectedValue]), [['/vouchers/0/entries/0/summary',memo]]);
+  assert.equal((await field(vId, { voucherId: v.id, version, field: 'summary' })).value, null);
 });

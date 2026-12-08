@@ -1,9 +1,9 @@
-// 旧账 CSV 的定位随本机导入使用的同一份字节快照传递，不接受调用者填好的字段映射。
+// 旧账文件的定位随本机导入使用的同一份字节快照传递。
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
 import { basename, isAbsolute, join } from 'node:path';
 import { parseImportAmount } from './import-amount.mjs';
-import { decodeLegacyImportCsv } from './legacy-import-csv.mjs';
+import { decodeLegacyImportBytes, decodeLegacyImportCsv, LegacyImportInputError } from './legacy-import-csv.mjs';
 import { loadPinnedOriginal, traceSource } from './report-trace-basis.mjs';
 
 const pathSources = new AsyncLocalStorage();
@@ -52,17 +52,55 @@ function importFileForScope(file, root) {
 }
 
 export function importCsvField(file, cells, row, index, inputPointer) {
-  if (!file || !Number.isSafeInteger(index) || !cells[index]?.trim()) return null;
+  if (!file || !Number.isSafeInteger(index)) return null;
   const column = index + 1;
+  return importField(file, cells[index], inputPointer, { row, column, location: `第${row}行，第${column}列` });
+}
+
+function importField(file, selectedValue, inputPointer, position) {
+  if (!['number','string'].includes(typeof selectedValue) || !String(selectedValue).trim()) return null;
   const leaf = inputPointer.split('/').at(-1), monetary = leaf === 'debit' || leaf === 'credit';
-  const input = cells[index].trim();
+  const input = String(selectedValue).trim();
   const label = { debit: '借方金额', credit: '贷方金额', code: '科目编码', voucher_date: '凭证日期',
     summary: '摘要', word: '凭证字', number: '凭证号', period: '会计期间' }[leaf];
   return { inputPointer, transform: monetary ? 'import-amount' : 'identity',
     actualValue: monetary ? parseImportAmount(input).value : leaf === 'number' ? Number(input) : input,
-    parameterLabel: label, target: { label, origin: 'legacy_csv' },
-    sources: [{ file, row, column, location: `第${row}行，第${column}列`, selectedValue: cells[index] }],
+    parameterLabel: label, target: { label, origin: 'legacy_file' },
+    sources: [{ file, ...position, selectedValue }],
     valueMatched: true };
+}
+
+export function readLegacyImportJson(input) {
+  const errorCode = 'legacy_import_json_invalid';
+  const bytes = decodeLegacyImportBytes(input?.base64, errorCode);
+  let payload;
+  try { payload = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)); }
+  catch { throw new LegacyImportInputError(errorCode); }
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) throw new LegacyImportInputError(errorCode);
+  const safeName = typeof input.name === 'string' && /^[^/\\:\u0000-\u001f]{1,255}\.json$/iu.test(input.name) ? input.name : null;
+  const file = { fileName: safeName ?? '旧账.json', namedOriginal: Boolean(safeName), jsonUpload: true, format: 'json',
+    bytes: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex') };
+  const values = (row, prefix, fields, targetPrefix = '') => fields.map(field =>
+    importField(file, row[field], targetPrefix + '/' + field, { location: prefix + '/' + field }));
+  const records = (rows, visit) => {
+    if (Array.isArray(rows)) rows.forEach((row, i) => { if (row && typeof row === 'object' && !Array.isArray(row)) visit(row, i); });
+  };
+  records(payload.opening_balances, (row, i) => setImportTrace(row, values(row, '/opening_balances/' + i, ['code','debit','credit'])));
+  records(payload.vouchers, (voucher, i) => {
+    const prefix = '/vouchers/' + i, mappings = values(voucher, prefix, ['period','word','summary']);
+    const numberKey = voucher.numberRaw == null ? 'number' : 'numberRaw';
+    mappings.push(importField(file, voucher[numberKey], '/number', { location: prefix + '/' + numberKey }));
+    let date = importField(file, voucher.date, '/voucher_date', { location: prefix + '/date' });
+    if (!date && Array.isArray(voucher.dates)) date = voucher.dates.map((value, index) =>
+      importField(file, value, '/voucher_date', { location: prefix + '/dates/' + index })).find(Boolean);
+    mappings.push(date);
+    records(voucher.entries, (entry, j) => {
+      const location = '/entries/' + j;
+      mappings.push(...values(entry, prefix + location, ['code','summary','debit','credit'], location));
+    });
+    setImportTrace(voucher, mappings);
+  });
+  return payload;
 }
 
 export function setImportTrace(record, mappings) {
@@ -79,22 +117,30 @@ export function getImportTrace(record, resolveRoot) {
   const tracked = recordBasis.get(record);
   if (!tracked) return null;
   const root = resolveRoot();
+  const format = tracked[0].sources[0].file.format;
   const mappings = tracked.flatMap(mapping => {
+    if (format === 'json') {
+      const path = mapping.inputPointer.split('/').slice(1);
+      let value = path.reduce((object, key) => object?.[key], record);
+      if (path.length > 1 && path.at(-1) === 'summary') value ||= record.summary || '';
+      if (value !== mapping.actualValue) return [];
+    }
     const sources = mapping.sources.map(({ file, ...field }) => {
       const original = importFileForScope(file, root);
       return original && { ...original, ...field };
     });
     return sources.every(Boolean) ? [{ ...mapping, sources }] : [];
   });
-  return legacyCsvCapture(mappings);
+  return legacyFileCapture(mappings, format);
 }
 
-export function legacyCsvCapture(mappings) {
+export function legacyFileCapture(mappings, format = 'csv') {
   if (!mappings.length) return null;
-  return { origin: 'legacy_csv', businessLabel: '旧账导入', method: '按旧账 CSV 的实际字段导入',
+  const type = format === 'json' ? 'JSON' : 'CSV';
+  return { origin: 'legacy_' + format, businessLabel: '旧账导入', method: '按旧账 ' + type + ' 的实际字段导入',
     rules: [], cashFlowAllocations: [], valueMismatches: 0,
     mappings: mappings.map(mapping => ({ ...mapping, sources: mapping.sources.map(source => ({
-      ...source, headers: [[`CSV 第${source.column}列`]],
-      rows: [{ rowLabel: `第${source.row}行`, values: [source.selectedValue] }],
+      ...source, headers: [[type === 'JSON' ? 'JSON 字段' : `CSV 第${source.column}列`]],
+      rows: [{ rowLabel: source.location, values: [source.selectedValue] }],
     })) })) };
 }

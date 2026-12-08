@@ -10,8 +10,8 @@ const fail = code => { throw Object.assign(new Error(code), { code }); };
 
 const knownJsonKeys = new Set([
   'account', 'accountCode', 'accounts', 'amount', 'amounts', 'areas', 'bank', 'cash', 'closing', 'code', 'credit',
-  'date', 'debit', 'department', 'description', 'direction', 'entries', 'gross', 'items', 'lines', 'net',
-  'opening', 'period', 'purpose', 'rows', 'shares', 'summary', 'tax', 'total', 'transactions', 'use', 'value',
+  'date', 'dates', 'debit', 'department', 'description', 'direction', 'entries', 'gross', 'items', 'lines', 'net',
+  'number', 'numberRaw', 'opening', 'opening_balances', 'period', 'purpose', 'rows', 'shares', 'summary', 'tax', 'total', 'transactions', 'use', 'value', 'vouchers', 'word',
   '金额', '借方', '贷方', '摘要', '日期', '用途', '面积', '科目', '合计',
 ]);
 const standardWords = new Set(['记','收','付','转','现收','现付','银收','银付']);

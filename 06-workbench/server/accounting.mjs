@@ -13,7 +13,7 @@ import { types as nodeTypes } from "node:util";
 import { statementObserver, mergeAccountCoefficients, weightsOf } from './report-trace-plans.mjs';
 import { captureOpeningTrace, saveTraceOpeningBasis, trustedSourceRootForTrace } from './report-trace-basis.mjs';
 import { captureBusinessEvidence } from './business-evidence.mjs';
-import { copyImportTrace, getImportTrace, importCsvField, readLegacyImportTraceFiles, receivedImportCsv, setImportTrace } from './legacy-import-trace.mjs';
+import { copyImportTrace, getImportTrace, importCsvField, readLegacyImportTraceFiles, readLegacyImportJson, receivedImportCsv, setImportTrace } from './legacy-import-trace.mjs';
 import { db } from "./db.mjs";
 import { runDomainOperation, readDomainOperationBinding,runAuditedBatchStage,copyDomainRequest,currentRequestMetadata,currentDomainOperationMetadata } from "./local-audit-coordinator.mjs";
 import { withAuditSavepoint } from "./local-audit-storage.mjs";
@@ -605,9 +605,11 @@ function createVoucherBody(setId,v={},options={}) {
   return withPostingAttempt(db,setId,'voucher.create.internal',v,()=>{
     validateVoucherCreation(setId,v,options);
     const imported = getImportTrace(v, () => trustedSourceRootForTrace(db, setId, process.env.FINANCE_SOURCE_ROOT));
-    const guard=inspectPosting(db,setId,v,{formal:v.status==='posted',derived:options[DERIVED_POSTING]??null,imported});
+    const guard=inspectPosting(db,setId,v,{formal:v.status==='posted',derived:options[DERIVED_POSTING]??null,
+      imported:imported?.origin==='legacy_csv'?imported:null});
     const result=createVoucherStored(setId,v,options);
-    recordPostingTrace(db, setId, result.id, 'create');
+    // JSON 文件证明导入采用了哪些字段。正式制证仍采用既有过账依据。
+    recordPostingTrace(db, setId, result.id, 'create', undefined, imported?.origin==='legacy_json' ? imported : null);
     if(guard.postingEvidenceDigest)result.postingEvidenceDigest=guard.postingEvidenceDigest;
     return guard.status==='needs_review'?{...result,postingGuard:{...guard,nextAction:'human_review'}}:result;
   });
@@ -2954,12 +2956,13 @@ export function parseImportTexts(texts = {}, metaOverride = {}, encoding = 'utf-
   return payload;
 }
 
-export function resolveLegacyImportPayload({payload,texts,files,fileNames,paths,encoding,meta} = {}) {
+export function resolveLegacyImportPayload({payload,texts,files,fileNames,jsonFile,paths,encoding,meta} = {}) {
   // 本机路径由 MCP 读取，并用已解码的文本进入本入口。
   if (paths != null) throw new LegacyImportInputError('legacy_import_csv_invalid');
-  if ([payload,texts,files].filter(value => value != null).length > 1) {
+  if ([payload,texts,files,jsonFile].filter(value => value != null).length > 1) {
     throw new LegacyImportInputError('legacy_import_input_conflict');
   }
+  if (jsonFile != null) return readLegacyImportJson(jsonFile);
   if (files != null) {
     const received = {};
     const decoded = decodeLegacyImportFiles(files, encoding, (slot, bytes) => {

@@ -104,14 +104,6 @@ function newSetDialog() {
 }
 
 // ------------------------------------------------------------------ 导入账套
-function readFileText(file, encoding) {
-  return new Promise((res, rej) => {
-    const r = new FileReader();
-    r.onload = () => res(r.result);
-    r.onerror = () => rej(new Error("文件读取失败"));
-    r.readAsText(file, encoding);
-  });
-}
 function readFileBase64(file) {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -179,7 +171,7 @@ function importSetDialog() {
     const enc = $("#impEnc", d).value;
     const jsonFile = $("#impJson", d).files[0];
     if (jsonFile) {
-      importInput = { payload: JSON.parse(await readFileText(jsonFile, "utf-8")) };
+      importInput = { jsonFile: { base64: await readFileBase64(jsonFile), name: jsonFile.name } };
       const r = await api("/api/import/account-set", { method: "POST", body: { ...importInput, enterprise: enterprise(), dryRun: true } });
       showValidation(r.validation); $("#impConfirm", d).disabled = !r.validation.ok; return;
     }

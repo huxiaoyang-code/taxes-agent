@@ -10,7 +10,7 @@ import {auditCanonicalDigest,auditResultDigest} from './local-audit.mjs';
 import { captureBusinessEvidence } from './business-evidence.mjs';
 import { currentRequestMetadata, currentDomainOperationMetadata, operationErrorEvidence, markOperationOutcomeUnknown } from './local-audit-coordinator.mjs';
 
-import { legacyCsvCapture } from './legacy-import-trace.mjs';
+import { legacyFileCapture } from './legacy-import-trace.mjs';
 import { loadPinnedOriginal, saveTraceVoucherBasis, traceSource, trustedSourceRootForTrace } from './report-trace-basis.mjs';
 
 const active = new AsyncLocalStorage(), failures = new WeakMap(), databaseFiles = new WeakMap();
@@ -119,7 +119,7 @@ function priorImportedEvidence(db,setId,voucherId) {
     if(!checked.has(source.originalId))checked.set(source.originalId,Boolean(traceSource(source,root).originalId&&loadPinnedOriginal(source)));
     return checked.get(source.originalId);
   }));
-  return legacyCsvCapture(mappings);
+  return legacyFileCapture(mappings);
 }
 export function inspectPosting(db,setId,v,{formal=false,voucherId,derived=null,imported=null}={}) {
   const attempt=active.getStore();if(!attempt)throw Error('posting_attempt_required');
@@ -160,10 +160,10 @@ export function inspectPosting(db,setId,v,{formal=false,voucherId,derived=null,i
   return {status:issues.length&&!approval?'needs_review':'checked',attemptId:attempt.id,issues,postingEvidenceDigest,...(approval?{approval}:{})};
 }
 // 随实际成功写入索引已采用的证据。失败、审批待办及幂等重放均不会创建分录依据。
-export function recordPostingTrace(db, setId, voucherId, stage, sourceRoot = process.env.FINANCE_SOURCE_ROOT) {
+export function recordPostingTrace(db, setId, voucherId, stage, sourceRoot = process.env.FINANCE_SOURCE_ROOT, supplemental = null) {
   const attempt = active.getStore();
   saveTraceVoucherBasis(db, setId, voucherId, attempt?.captured, {
-    stage, sourceRoot, attemptId: attempt?.id, operation: currentDomainOperationMetadata(db),
+    stage, sourceRoot, supplemental, attemptId: attempt?.id, operation: currentDomainOperationMetadata(db),
   });
 }
 

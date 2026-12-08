@@ -175,9 +175,14 @@ function recordQuarterCashFlows(record, month, sourceTransactions, lines, root, 
   const byItem=Map.groupBy(allocations,t=>t.item);
   const claims=byItem.size>1&&entries.length>1 ? findCashLineClaims(entries,allocations,lookupBasis(transactions[0].voucherId)) : new Map();
   const claimedEntries=new Set([...claims.values()].flat());
+  const available=entries.filter(entry=>!claimedEntries.has(entry));
+  const pending=allocations.filter(part=>!claims.has(part));
+  const amountOf=rows=>rows.reduce((sum,t)=>sum+storedCents(t.amount),0n);
+  // 已归属的分录从候选扣除。剩余金额只属于一个项目且对平时，可以按剩余分录归集。
+  const residualItem=claimedEntries.size&&pending.length&&pending.every(t=>t.item===pending[0].item)
+   &&amountOf(pending)===available.reduce((sum,entry)=>sum+BigInt(entry.amountMinor),0n) ? pending[0].item : null;
   for(const [item,parts] of byItem){
    const rowKey='quarter:line:'+lines.get(item), {voucherId,direction,original}=parts[0];
-   const amountOf=rows=>rows.reduce((sum,t)=>sum+storedCents(t.amount),0n);
    const emit=(entry,amount,adopted,method,cashEntries=entries)=>{
     const basis={
      direction,original:yuan(original),cashEntries,sources:adopted.flatMap(t=>t.sources),method,
@@ -199,7 +204,9 @@ function recordQuarterCashFlows(record, month, sourceTransactions, lines, root, 
      if(!matched){unresolved.push(part);continue;}
      for(const entry of matched)emit(entry,BigInt(entry.amountMinor),[part],'分类金额和分录金额采用同版原件的同一字段');
     }
-    if(unresolved.length)emit(null,amountOf(unresolved),unresolved,'按当时记录的分类金额归集',entries.filter(entry=>!claimedEntries.has(entry)));
+    if(unresolved.length&&item===residualItem){
+     for(const entry of available)emit(entry,BigInt(entry.amountMinor),unresolved,'扣除已归属分录后，该格覆盖剩余现金分录',available);
+    }else if(unresolved.length)emit(null,amountOf(unresolved),unresolved,'按当时记录的分类金额归集',available);
    }
   }
  }

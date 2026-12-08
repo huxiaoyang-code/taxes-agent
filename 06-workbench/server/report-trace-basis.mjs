@@ -28,15 +28,16 @@ export function trustedSourceRootForTrace(db, setId, root) {
 
 export function traceSource(source, root) {
   const { path, fileName, sha256, bytes, format, location, selectedValue, sheet, sheetIndex, row, column, page, region,
-    calculation, observation, dependencies, csvSlot } = source;
+    calculation, observation, dependencies, csvSlot, jsonUpload } = source;
   const knownDigest = /^[a-f0-9]{64}$/.test(sha256 ?? '');
   const validPath = typeof path === 'string' && root && within(root, path) && knownDigest;
   const receivedCsv = path === undefined && knownDigest && format === 'csv' && ['openings','vouchers'].includes(csvSlot);
-  if (!validPath && !receivedCsv && !calculation) return { location, unavailable: true };
+  const receivedJson = path === undefined && knownDigest && format === 'json' && jsonUpload === true;
+  if (!validPath && !receivedCsv && !receivedJson && !calculation) return { location, unavailable: true };
   return {
-    ...(validPath || receivedCsv ? { fileName, sha256, bytes, format,
-      originalId: digest(JSON.stringify(validPath ? [path, sha256] : ['csv', csvSlot, sha256])),
-      ...(validPath ? { path } : { csvSlot }),
+    ...(validPath || receivedCsv || receivedJson ? { fileName, sha256, bytes, format,
+      originalId: digest(JSON.stringify(validPath ? [path, sha256] : [format, csvSlot ?? null, sha256])),
+      ...(validPath ? { path } : receivedJson ? { jsonUpload } : { csvSlot }),
     } : {}),
     location, selectedValue, sheet, sheetIndex, row, column, page, region, observation, calculation,
     ...(dependencies?.length ? { dependencies: dependencies.map(item => traceSource(item, root)) } : {}),
@@ -49,7 +50,7 @@ function originalSources(basis) {
     [...(mapping.sources ?? []), ...(mapping.corroboration ?? [])].flatMap(collect));
 }
 
-export function saveTraceVoucherBasis(db, setId, voucherId, capture, { operation, attemptId, stage, sourceRoot }) {
+export function saveTraceVoucherBasis(db, setId, voucherId, capture, { operation, attemptId, stage, sourceRoot, supplemental }) {
   const priorText = db.prepare('SELECT basis FROM report_trace_voucher_basis WHERE account_set_id=? AND voucher_id=?').get(setId, voucherId)?.basis;
   const prior = priorText ? JSON.parse(priorText) : null;
   const root = trustedSourceRootForTrace(db, setId, sourceRoot);
@@ -79,6 +80,20 @@ export function saveTraceVoucherBasis(db, setId, voucherId, capture, { operation
     basis.method = prior.method;
     basis.origin = prior.origin;
     basis.cashFlowAllocations = prior.cashFlowAllocations;
+  }
+  const uploaded = supplemental?.mappings?.map(keepSources) ?? (stage === 'post' ? prior?.uploadedMappings : null);
+  if (uploaded?.length) {
+    basis.uploadedMappings = uploaded;
+    basis.mappings ??= [];
+    for (const mapping of uploaded) {
+      const matches = basis.mappings.filter(existing => existing.inputPointer === mapping.inputPointer);
+      if (!matches.length) basis.mappings.push(mapping);
+      if (matches.length === 1) {
+        const existing = matches[0], known = [...existing.sources, ...(existing.corroboration ?? [])];
+        existing.corroboration = [...(existing.corroboration ?? []), ...mapping.sources.filter(source =>
+          !known.some(item => item.originalId === source.originalId && item.location === source.location))];
+      }
+    }
   }
   db.prepare(`INSERT INTO report_trace_voucher_basis VALUES(?,?,?)
     ON CONFLICT(account_set_id,voucher_id) DO UPDATE SET basis=excluded.basis`).run(setId, voucherId, JSON.stringify(basis));
@@ -160,8 +175,8 @@ function mappingResult(mapping, actual) {
   if (mapping.sources.some(source => source.unavailable)) return null;
   const operands = mapping.sources.map(source => source.selectedValue);
   const imported = mapping.transform === 'import-amount' ? parseImportAmount(operands[0]) : null;
-  const replay = imported?.ok ? { result: formatCents(storedCents(imported.value)), operands,
-    formula: '按旧账 CSV 金额格式读入后取整分', rounding: 'ROUND_HALF_UP' }
+  const replay = imported?.ok ? { result: formatCents(storedCents(imported.value)), operands: operands.map(String),
+    formula: '按旧账金额格式读入后取整分', rounding: 'ROUND_HALF_UP' }
     : mapping.transform === 'proportional-allocation' ? (mapping.calculation && replayProportionalAllocation(operands, mapping.allocation))
     : replayMappedMoney(mapping.transform, operands);
   if (!replay) return null;
