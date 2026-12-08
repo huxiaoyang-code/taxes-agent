@@ -1164,3 +1164,47 @@ test('工作台 JSON 文件保留原件摘要和期初／凭证字段位置，�
   assert.deepEqual(local.sources.map(s => [s.location,s.selectedValue]), [['/vouchers/0/entries/0/summary',memo]]);
   assert.equal((await field(vId, { voucherId: v.id, version, field: 'summary' })).value, null);
 });
+
+test('同一笔期初合并上传文件、主据及佐证，精确原件重复时保持一份', async () => {
+  const origin = 'http://127.0.0.1:' + port;
+  for (const type of ['combined','duplicate','conflict','only-explicit','only-file']) {
+    const key = 'TRACE-OPENING-' + type, dir = join(originals,key);
+    const filename = '整账交接.json', inputPath = join(dir,filename);
+    const main = file(key, '交接明细.json', { opening: type === 'conflict' ? '777.76' : '777.77' });
+    const confirmation = file(key, '银行确认函.json', { closing: '777.77' });
+    const duplicate = type === 'duplicate', explicit = type !== 'only-file', upload = type !== 'only-explicit';
+    const fieldRef = ref(inputPath, '/opening_balances/0/debit');
+    const input = { account_set: { name: key, start_period: month, accounting_standard: '小企业会计准则' },
+      opening_balances: [{
+        code: '1002', debit: 777.77,
+        ...(explicit ? { businessEvidence: { businessLabel: '合成建账交接', method: '核对原件金额',
+          mappings: [identity('/debit', duplicate ? inputPath : main, duplicate ? fieldRef.jsonPointer : '/opening',
+            duplicate ? [fieldRef, ref(confirmation, '/closing'), ref(confirmation, '/closing')] : [ref(confirmation, '/closing')])] },
+        } : {}),
+      }, { code: '3001', credit: 777.77 }] };
+    const submitted = JSON.stringify(input);
+    file(key, filename, submitted);
+    const request = upload ? { jsonFile: { name: filename, base64: Buffer.from(submitted).toString('base64') } } : { payload: input };
+    const imported = await fetch(origin + '/api/import/account-set', { method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ ...request, enterprise: { enterpriseKey: key }, dryRun: false }) });
+    const result = await imported.json();
+    assert.equal(imported.status, 201, JSON.stringify(result));
+    const id = result.created.id, version = (await exportReport(id, 'balance-sheet')).traceVersion;
+    const data = await cell(id, { version, kind: 'balance-sheet', row: 'cash', column: 'opening' });
+    totals(data, '777.77','777.77','0.00');
+    assert.equal(data.totalCount, 1);
+    assert.equal(data.evidenceStatus, type === 'conflict' ? 'conflict' : 'reviewable');
+    const proofs = data.items[0].sources.filter(s => s.inputPointer === '/debit');
+    assert.deepEqual(proofs.map(p => p.location), [
+      ...(upload ? ['/opening_balances/0/debit'] : []),
+      ...(explicit && !duplicate ? ['/opening'] : []),
+      ...(explicit ? ['/closing'] : []),
+    ]);
+    for (const proof of proofs) {
+      const expectedFile = proof.location === '/opening_balances/0/debit' ? inputPath : proof.location === '/opening' ? main : confirmation;
+      assert.equal(proof.sha256, createHash('sha256').update(readFileSync(expectedFile)).digest('hex'));
+      const reverse = await ok(http(id, 'report-trace/original', { version, originalId: proof.originalId }));
+      assert.deepEqual(reverse.openings, proof.location === '/opening_balances/0/debit' ? ['1002','3001'] : ['1002']);
+    }
+  }
+});

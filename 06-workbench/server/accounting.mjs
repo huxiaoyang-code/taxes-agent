@@ -11,7 +11,7 @@ import { types as nodeTypes } from "node:util";
 // 金额规则（LOCAL-02）：所有金额以「整数分」计算（money.mjs），落库 / 出参统一两位小数；
 // 舍入唯一 ROUND_HALF_UP；合计在分上累加后再转换，禁止把两位小数用浮点求和。
 import { statementObserver, mergeAccountCoefficients, weightsOf } from './report-trace-plans.mjs';
-import { captureOpeningTrace, saveTraceOpeningBasis, trustedSourceRootForTrace } from './report-trace-basis.mjs';
+import { captureOpeningTrace, combineOpeningTrace, saveTraceOpeningBasis, trustedSourceRootForTrace } from './report-trace-basis.mjs';
 import { captureBusinessEvidence } from './business-evidence.mjs';
 import { copyImportTrace, getImportTrace, importCsvField, readLegacyImportTraceFiles, readLegacyImportJson, receivedImportCsv, setImportTrace } from './legacy-import-trace.mjs';
 import { db } from "./db.mjs";
@@ -407,18 +407,19 @@ function setOpeningBalancesBody(setId,items=[]) {
         del.run(setId, it.code);
         ins.run(setId, it.code, centsToNumber(it.debitCents), centsToNumber(it.creditCents));
       }
-      const sourceRoot = () => trustedSourceRootForTrace(db, setId, process.env.FINANCE_SOURCE_ROOT);
+      const sourceRoot = preferFolder => trustedSourceRootForTrace(db, setId, process.env.FINANCE_SOURCE_ROOT, preferFolder);
       const imported = getImportTrace(it.input, sourceRoot);
       if (it.input.businessEvidence || imported || !sameAmount) {
         const side = it.debitCents !== 0n ? 'debit' : 'credit';
-        let capture = imported && captureOpeningTrace(imported, sourceRoot(), side);
+        const importedBasis = imported && captureOpeningTrace(imported, sourceRoot(), side);
+        let suppliedBasis;
         if (it.input.businessEvidence) {
           try {
             const evidence = captureBusinessEvidence(it.input, it.input.businessEvidence);
-            capture = captureOpeningTrace(evidence, sourceRoot(), side);
-          } catch (error) { capture = { sources: [], issue: error.code ?? 'source_unavailable' }; }
+            suppliedBasis = captureOpeningTrace(evidence, sourceRoot(), side);
+          } catch (error) { suppliedBasis = { sources: [], issue: error.code ?? 'source_unavailable' }; }
         }
-        saveTraceOpeningBasis(db, setId, it.code, capture, currentDomainOperationMetadata(db));
+        saveTraceOpeningBasis(db, setId, it.code, combineOpeningTrace(importedBasis, suppliedBasis), currentDomainOperationMetadata(db));
       }
     }
     return getOpeningBalances(setId);
@@ -604,7 +605,7 @@ const DERIVED_POSTING = Symbol('内部派生入账依据');
 function createVoucherBody(setId,v={},options={}) {
   return withPostingAttempt(db,setId,'voucher.create.internal',v,()=>{
     validateVoucherCreation(setId,v,options);
-    const imported = getImportTrace(v, () => trustedSourceRootForTrace(db, setId, process.env.FINANCE_SOURCE_ROOT));
+    const imported = getImportTrace(v, preferFolder => trustedSourceRootForTrace(db, setId, process.env.FINANCE_SOURCE_ROOT, preferFolder));
     const guard=inspectPosting(db,setId,v,{formal:v.status==='posted',derived:options[DERIVED_POSTING]??null,
       imported:imported?.origin==='legacy_csv'?imported:null});
     const result=createVoucherStored(setId,v,options);

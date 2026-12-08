@@ -16,13 +16,13 @@ const within = (root, path) => {
   return Boolean(part && part !== '..' && !part.startsWith('../') && !part.startsWith('..\\') && !isAbsolute(part));
 };
 
-export function trustedSourceRootForTrace(db, setId, root) {
+export function trustedSourceRootForTrace(db, setId, root, preferEnterpriseFolder = false) {
   if (!root || !isAbsolute(root)) return null;
   const full = resolve(root);
   const count = db.prepare('SELECT COUNT(*) n FROM account_sets').get().n;
-  if (count === 1) return full;
+  if (count === 1 && !preferEnterpriseFolder) return full;
   const key = db.prepare('SELECT enterprise_key FROM import_enterprise_account_sets WHERE account_set_id=?').get(setId)?.enterprise_key;
-  if (!key || basename(key) !== key || key === '.' || key === '..') return null;
+  if (!key || basename(key) !== key || key === '.' || key === '..') return count === 1 ? full : null;
   return basename(full) === key ? full : resolve(full, key);
 }
 
@@ -107,14 +107,37 @@ export function saveTraceVoucherBasis(db, setId, voucherId, capture, { operation
 export function captureOpeningTrace(evidence, root, side) {
   const mappings = evidence.mappings.filter(m => ['/debit', '/credit', '/code'].includes(m.inputPointer));
   const amount = mappings.filter(m => m.inputPointer === '/' + side);
-  const status = amount.length > 1 || mappings.some(m => m.valueMatched === false) ? 'conflict'
-    : amount[0]?.valueMatched === true ? 'reviewable' : 'missing';
+  const status = mappings.some(m => m.valueMatched === false) ? 'conflict'
+    : amount.some(m => m.valueMatched === true) ? 'reviewable' : 'missing';
   const gaps = status === 'conflict' ? ['opening_evidence_conflict']
     : status === 'missing' ? ['opening_amount_evidence_missing'] : [];
   return { side, status, gaps, sources: mappings.flatMap(m => [
     ...m.sources.map(s => ({ ...traceSource(s, root), inputPointer: m.inputPointer, valueMatched: m.valueMatched })),
     ...(m.corroboration ?? []).map(s => ({ ...traceSource(s, root), inputPointer: m.inputPointer, role: 'corroboration' })),
   ]) };
+}
+
+export function combineOpeningTrace(imported, supplied) {
+  if (!imported && !supplied) return undefined;
+  // 两路采用独立核对结果，分别保留主据及佐证。绝不按依据份数累计金额。
+  const statuses = [imported?.status, supplied?.status];
+  const status = statuses.includes('conflict') ? 'conflict' : statuses.includes('reviewable') ? 'reviewable' : 'missing';
+  const sources = [], seen = new Map();
+  for (const source of [...(imported?.sources ?? []), ...(supplied?.sources ?? [])]) {
+    const key = source.originalId && JSON.stringify([source.originalId, source.location, source.inputPointer]);
+    const prior = key && seen.get(key);
+    if (prior) {
+      if (source.valueMatched === false) prior.valueMatched = false;
+      if (!source.role) delete prior.role;
+    } else {
+      const retained = { ...source };
+      sources.push(retained);
+      if (key) seen.set(key, retained);
+    }
+  }
+  const gaps = [...new Set([...(imported?.gaps ?? []), ...(supplied?.gaps ?? [])])]
+    .filter(gap => status === 'missing' || gap !== 'opening_amount_evidence_missing');
+  return { side: imported?.side ?? supplied?.side, status, sources, gaps, issue: supplied?.issue };
 }
 
 export function saveTraceOpeningBasis(db, setId, code, capture, operation) {

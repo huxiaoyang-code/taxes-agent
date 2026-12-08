@@ -39,16 +39,18 @@ export function receivedImportCsv(slot, bytes, name) {
     bytes: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex') };
 }
 
-function importFileForScope(file, root) {
+function importFileForScope(file, root, preferredRoot) {
   if (!scopedFiles.has(file)) scopedFiles.set(file, new Map());
-  const cache = scopedFiles.get(file);
-  if (!cache.has(root)) {
-    // 浏览器只提供文件名。仅在本账套资料目录按全文件摘要核对同名文件。
-    const candidate = file.namedOriginal && root ? { ...file, path: join(root, file.fileName) } : null;
-    const reference = traceSource(candidate && loadPinnedOriginal(candidate) ? candidate : file, root);
-    cache.set(root, reference.originalId ? reference : null);
+  const cache = scopedFiles.get(file), scope = JSON.stringify([root, preferredRoot]);
+  if (!cache.has(scope)) {
+    // 浏览器只提供文件名。先核对明确的企业子目录，再核对获准的本账套目录。
+    const candidates = file.namedOriginal ? [...new Set([preferredRoot, root])].filter(Boolean)
+      .map(directory => ({ ...file, path: join(directory, file.fileName) })) : [];
+    const verified = candidates.find(candidate => loadPinnedOriginal(candidate));
+    const reference = traceSource(verified ?? file, root);
+    cache.set(scope, reference.originalId ? reference : null);
   }
-  return cache.get(root);
+  return cache.get(scope);
 }
 
 export function importCsvField(file, cells, row, index, inputPointer) {
@@ -117,7 +119,8 @@ export function getImportTrace(record, resolveRoot) {
   const tracked = recordBasis.get(record);
   if (!tracked) return null;
   const root = resolveRoot();
-  const format = tracked[0].sources[0].file.format;
+  const { format, namedOriginal } = tracked[0].sources[0].file;
+  const preferredRoot = namedOriginal ? resolveRoot(true) : root;
   const mappings = tracked.flatMap(mapping => {
     if (format === 'json') {
       const path = mapping.inputPointer.split('/').slice(1);
@@ -126,7 +129,7 @@ export function getImportTrace(record, resolveRoot) {
       if (value !== mapping.actualValue) return [];
     }
     const sources = mapping.sources.map(({ file, ...field }) => {
-      const original = importFileForScope(file, root);
+      const original = importFileForScope(file, root, preferredRoot);
       return original && { ...original, ...field };
     });
     return sources.every(Boolean) ? [{ ...mapping, sources }] : [];
