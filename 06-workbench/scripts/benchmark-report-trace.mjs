@@ -199,13 +199,14 @@ try {
       document.querySelector('[data-trace-row="${rowIndex}"][data-trace-column="${columnIndex}"]').click();
       for (let i=0;i<500;i++) {
         const dialog=document.querySelector('dialog[open].trace-dialog');
-        const nav=dialog?.querySelector('[data-trace-pages]');
-        if (nav?.textContent) {
+        const coverage=dialog?.querySelector('[data-trace-coverage]');
+        const total=coverage?.textContent.match(/^整格共 (\\d+) 条/);
+        if (total) {
           await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)));
           return { browserMs:performance.now()-start, key:dialog.querySelector('h3').textContent,
             amounts:[...dialog.querySelectorAll('.trace-summary dd')].slice(3,7).map(d=>d.textContent),
             page:dialog.querySelectorAll('[data-trace-items] tbody tr').length,
-            count:Number(nav.textContent.trim().match(/^\\d+/)?.[0]), location:dialog.querySelector('[data-trace-source]')?.textContent };
+            count:Number(total[1]), location:dialog.querySelector('[data-trace-source]')?.textContent };
         }
         await new Promise(r=>setTimeout(r,20));
       }
