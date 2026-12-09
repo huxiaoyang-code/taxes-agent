@@ -104,6 +104,9 @@ export async function callBackend(name, args, catalog, options={}) {
   const requestTimeoutMs = historyTool ? 180000 : name === "tax_browser_open" ? 60000 : name === "tax_live_collect" ? 90000 : TIMEOUT_MS;
   let res;
   try {
+    const host = options.legacyImportPathSources && new URL(url);
+    const keepImportSources = host?.protocol === 'http:' && ['localhost','127.0.0.1','[::1]'].includes(host.hostname);
+    const body = keepImportSources ? { ...args, legacyImportPathSources: options.legacyImportPathSources } : args;
     res = await fetch(url, {
       method: "POST",
       headers: {
@@ -117,7 +120,8 @@ export async function callBackend(name, args, catalog, options={}) {
         ...(args?.operationId?{"X-Workbench-Operation-Id":args.operationId}:{}),
         ...(API_TOKEN ? { authorization: `Bearer ${API_TOKEN}` } : {}),
       },
-      body: JSON.stringify(args ?? {}),
+      body: JSON.stringify(body ?? {}),
+      ...(keepImportSources && { redirect: 'error' }),
       signal: AbortSignal.timeout(requestTimeoutMs),
     });
     // 仅关联服务器实际返回的原生身份；不改请求ID、不以有ID推断写成功。

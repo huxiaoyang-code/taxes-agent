@@ -1,7 +1,7 @@
 import {parseImportAmount} from './import-amount.mjs';
 export {parseImportAmount};
 import { withPostingAttempt, inspectPosting, restorePostingResult, registerPostingDatabase,
-  indexVoucherCorrectionOrigins, readVoucherCorrectionOrigin } from './posting-evidence-guard.mjs';
+  indexVoucherCorrectionOrigins, readVoucherCorrectionOrigin, recordPostingTrace } from './posting-evidence-guard.mjs';
 import { verifyCorrectionProof } from './voucher-correction-proof.mjs';
 import { randomUUID as demoOperationId } from 'node:crypto';
 import { lockCreatedAccountSet,acquireWriteResources,releaseWriteResources,withWriteResources } from './local-write-lock.mjs';
@@ -10,8 +10,12 @@ import { types as nodeTypes } from "node:util";
 //
 // 金额规则（LOCAL-02）：所有金额以「整数分」计算（money.mjs），落库 / 出参统一两位小数；
 // 舍入唯一 ROUND_HALF_UP；合计在分上累加后再转换，禁止把两位小数用浮点求和。
+import { statementObserver, mergeAccountCoefficients, weightsOf } from './report-trace-plans.mjs';
+import { captureOpeningTrace, combineOpeningTrace, saveTraceOpeningBasis, trustedSourceRootForTrace } from './report-trace-basis.mjs';
+import { captureOpeningBusinessEvidence } from './business-evidence.mjs';
+import { copyImportTrace, getImportTrace, importCsvField, readLegacyImportTraceFiles, readLegacyImportJson, receivedImportCsv, setImportTrace } from './legacy-import-trace.mjs';
 import { db } from "./db.mjs";
-import { runDomainOperation, readDomainOperationBinding,runAuditedBatchStage,copyDomainRequest,currentRequestMetadata } from "./local-audit-coordinator.mjs";
+import { runDomainOperation, readDomainOperationBinding,runAuditedBatchStage,copyDomainRequest,currentRequestMetadata,currentDomainOperationMetadata } from "./local-audit-coordinator.mjs";
 import { withAuditSavepoint } from "./local-audit-storage.mjs";
 import { auditCanonicalDigest, auditError } from "./local-audit.mjs";
 import {
@@ -367,7 +371,7 @@ function validateOpeningInput(setId, items = []) {
     // 非零但不足一分：拒绝而不是静默写成 0（否则会悄悄丢掉金额）。
     if (d.subCent || c.subCent) throw new Error(`opening_amount_invalid:${code}`);
     if (d.cents > 0n && c.cents > 0n) throw new Error(`opening_borrow_lend_conflict:${code}`);
-    resolved.push({ code, debitCents: d.cents, creditCents: c.cents });
+    resolved.push({ code, debitCents: d.cents, creditCents: c.cents, input: it });
   }
 
   // 与已有期初合并后的整体必须借贷平衡（分上精确相等）。
@@ -398,9 +402,27 @@ function setOpeningBalancesBody(setId,items=[]) {
     for (const it of resolved) {
       // 核心 DELETE+INSERT 无实质变更路径须保留辅助核算引用。
       const prior = row(`SELECT debit, credit FROM opening_balances WHERE account_set_id=? AND code=?`, setId, it.code);
-      if (prior && storedCents(prior.debit) === it.debitCents && storedCents(prior.credit) === it.creditCents) continue;
-      del.run(setId, it.code);
-      ins.run(setId, it.code, centsToNumber(it.debitCents), centsToNumber(it.creditCents));
+      const sameAmount = prior && storedCents(prior.debit) === it.debitCents && storedCents(prior.credit) === it.creditCents;
+      if (!sameAmount) {
+        del.run(setId, it.code);
+        ins.run(setId, it.code, centsToNumber(it.debitCents), centsToNumber(it.creditCents));
+      }
+      const sourceRoot = preferFolder => trustedSourceRootForTrace(db, setId, process.env.FINANCE_SOURCE_ROOT, preferFolder);
+      const imported = getImportTrace(it.input, sourceRoot);
+      if (it.input.businessEvidence != null || imported || !sameAmount) {
+        const side = it.debitCents !== 0n ? 'debit' : 'credit';
+        const importedBasis = imported && captureOpeningTrace(imported, sourceRoot(), side);
+        let suppliedBasis;
+        if (it.input.businessEvidence != null) {
+          const root = sourceRoot();
+          try {
+            suppliedBasis = captureOpeningTrace(captureOpeningBusinessEvidence(it.input, it.input.businessEvidence, root), root, side);
+          } catch {
+            suppliedBasis = captureOpeningTrace({ mappings: [], issue: 'finance_evidence_capture_incomplete' }, root, side);
+          }
+        }
+        saveTraceOpeningBasis(db, setId, it.code, combineOpeningTrace(importedBasis, suppliedBasis), currentDomainOperationMetadata(db));
+      }
     }
     return getOpeningBalances(setId);
   });
@@ -585,8 +607,12 @@ const DERIVED_POSTING = Symbol('内部派生入账依据');
 function createVoucherBody(setId,v={},options={}) {
   return withPostingAttempt(db,setId,'voucher.create.internal',v,()=>{
     validateVoucherCreation(setId,v,options);
-    const guard=inspectPosting(db,setId,v,{formal:v.status==='posted',derived:options[DERIVED_POSTING]??null});
+    const imported = getImportTrace(v, preferFolder => trustedSourceRootForTrace(db, setId, process.env.FINANCE_SOURCE_ROOT, preferFolder));
+    const guard=inspectPosting(db,setId,v,{formal:v.status==='posted',derived:options[DERIVED_POSTING]??null,
+      imported:imported?.origin==='legacy_csv'?imported:null});
     const result=createVoucherStored(setId,v,options);
+    // JSON 文件证明导入采用了哪些字段。正式制证仍采用既有过账依据。
+    recordPostingTrace(db, setId, result.id, 'create', undefined, imported?.origin==='legacy_json' ? imported : null);
     if(guard.postingEvidenceDigest)result.postingEvidenceDigest=guard.postingEvidenceDigest;
     return guard.status==='needs_review'?{...result,postingGuard:{...guard,nextAction:'human_review'}}:result;
   });
@@ -613,14 +639,18 @@ function createVoucherStored(setId,v={},options={}) {
   });
 }
 
-export function listVouchers(setId, { period, status } = {}) {
+export function listVouchers(setId, { period, status, limit, offset = 0 } = {}) {
   getAccountSet(setId);
   const where = [`account_set_id=?`];
   const args = [setId];
   if (period) { where.push("period=?"); args.push(period); }
   if (status) { where.push("status=?"); args.push(status); }
+  if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 1 || limit > 101
+      || !Number.isSafeInteger(offset) || offset < 0)) throw Error('voucher_page_invalid');
+  const page = limit === undefined ? '' : ' LIMIT ? OFFSET ?';
+  if (page) args.push(limit, offset);
   const vs = rows(
-    `SELECT * FROM vouchers WHERE ${where.join(" AND ")} ORDER BY period DESC, number DESC`,
+    `SELECT * FROM vouchers WHERE ${where.join(" AND ")} ORDER BY period DESC, number DESC, id DESC${page}`,
     ...args
   );
   return vs.map(hydrate);
@@ -793,6 +823,7 @@ export function correctVoucher(setId,request,context) {
     const insert=db.prepare('INSERT INTO voucher_entries(voucher_id,line_no,code,summary,debit,credit) VALUES(?,?,?,?,?,?)');
     for(const e of expected.entries)insert.run(before.id,e.line_no,e.code,e.summary,e.debit,e.credit);
     const after=getVoucher(setId,before.id);
+    recordPostingTrace(db, setId, before.id, 'correction', context.sourceRoot);
     if(after.status!=='posted'||expectedContent!==persistedVoucherFingerprint(after,after.entries))throw Error('voucher_correction_readback_failed');
     return {voucherId:after.id,period:after.period,status:after.status,operationId:op.operationId,beforeFingerprint:fingerprint,
       afterFingerprint:correctionFingerprint(after,op.operationId),before,after,proofReceipt,postingEvidenceDigest:guard.postingEvidenceDigest};
@@ -959,6 +990,7 @@ function postVoucherBody(setId, id, options={}) {
   return withSavepoint(() => {
     run(`UPDATE vouchers SET status='posted' WHERE id=?`, id);
     const result=getVoucher(setId,id);
+    recordPostingTrace(db, setId, id, 'post');
     if(guard.postingEvidenceDigest)result.postingEvidenceDigest=guard.postingEvidenceDigest;
     return result;
   });
@@ -972,6 +1004,7 @@ function unpostVoucherBody(setId, id) {
     touches: { ...storedVoucherTouches(setId, v), depreciationExcludeVoucherId: v.id },
   });
   run(`UPDATE vouchers SET status='draft' WHERE id=?`, id);
+  recordPostingTrace(db, setId, id, 'unpost');
   return getVoucher(setId, id);
 }
 function deleteVoucherBody(setId, id) {
@@ -991,6 +1024,7 @@ function deleteVoucherBody(setId, id) {
 /** 删除凭证及其关联的折旧计提记录（不经状态/封账校验，供内部重算使用）。 */
 function deleteVoucherRow(setId, id) {
   run(`DELETE FROM asset_depreciation_runs WHERE account_set_id=? AND voucher_id=?`, setId, id);
+  run('DELETE FROM report_trace_originals WHERE account_set_id=? AND snapshot_id=0 AND voucher_id=?', setId, id);
   run(`DELETE FROM vouchers WHERE account_set_id=? AND id=?`, setId, id);
 }
 
@@ -1202,14 +1236,19 @@ function balanceAmounts(setId, period) {
     .map((balance) => ({ code: balance.code, netMinor: centsToSafeMinor(storedCents(balance.net), "balance") }));
 }
 
-function rangeAmounts(setId, fromPeriod, toPeriod) {
+function rangeAmounts(setId, fromPeriod, toPeriod, keepZero = false) {
   const acc = new Map();
   for (const entry of postedEntryRows(db, setId, { fromPeriod, toPeriod, excludeCarryforward: true })) {
     acc.set(entry.code, (acc.get(entry.code) ?? 0n) + storedCents(entry.debit) - storedCents(entry.credit));
   }
   return [...acc.entries()]
-    .filter(([, cents]) => cents !== 0n)
+    .filter(([, cents]) => keepZero || cents !== 0n)
     .map(([code, cents]) => ({ code, netMinor: centsToSafeMinor(cents, "range") }));
+}
+
+function naturalWeights(accounts, roots) {
+  return Object.fromEntries([...accounts].filter(([code]) => codeUnderAny(code, roots))
+    .map(([code, account]) => [code, account.direction === 'credit' ? -1 : 1]));
 }
 
 // ---------------------------------------------------------------- 报表
@@ -1236,52 +1275,67 @@ export function trialBalance(setId, period) {
   };
 }
 
-function legacyBalanceSheet(setId, period) {
+function legacyBalanceSheet(setId, period, trace) {
   const bal = accountBalances(setId, period);
   const cents = centsView(bal);
   // 按编码层级归集：列表给出顶层科目，自动包含其下明细科目；合计全程在分上完成。
-  const sum = (list) => sumByPrefixCents(cents, list);
+  const formulas = {};
+  const sum = (key, list) => {
+    if (trace) formulas[key] = { accounts: naturalWeights(bal, list), rule: { prefixes: list } };
+    return sumByPrefixCents(cents, list);
+  };
+  const combine = (key, total, parts) => {
+    if (trace) formulas[key] = { accounts: mergeAccountCoefficients(parts.map(([id, sign]) => [formulas[id].accounts, sign])),
+      rule: { parts: parts.map(([rowId, sign]) => ({ rowId, sign })) } };
+    return total;
+  };
 
-  const 货币资金 = sum(["1001", "1002", "1012"]);
-  const 短期投资 = sum(["1101"]);
-  const 应收票据 = sum(["1121"]);
-  const 应收账款 = sum(["1122"]);
-  const 预付账款 = sum(["1123"]);
-  const 其他应收款 = sum(["1131", "1132", "1221"]);
-  const 存货 = sum(["1401", "1402", "1403", "1405", "1408", "1411"]);
-  const 固定资产原价 = sum(["1601"]);
-  const 累计折旧 = sum(["1602"]);
-  const 固定资产 = 固定资产原价 - 累计折旧;
-  const 在建工程 = sum(["1604"]);
-  const 无形资产原价 = sum(["1701"]);
-  const 累计摊销 = sum(["1702"]);
-  const 无形资产 = 无形资产原价 - 累计摊销;
-  const 长期待摊费用 = sum(["1801"]);
-  const 资产合计 = 货币资金 + 短期投资 + 应收票据 + 应收账款 + 预付账款 + 其他应收款 +
-    存货 + 固定资产 + 在建工程 + 无形资产 + 长期待摊费用;
+  const 货币资金 = sum("货币资金", ["1001", "1002", "1012"]);
+  const 短期投资 = sum("短期投资", ["1101"]);
+  const 应收票据 = sum("应收票据", ["1121"]);
+  const 应收账款 = sum("应收账款", ["1122"]);
+  const 预付账款 = sum("预付账款", ["1123"]);
+  const 其他应收款 = sum("其他应收款", ["1131", "1132", "1221"]);
+  const 存货 = sum("存货", ["1401", "1402", "1403", "1405", "1408", "1411"]);
+  const 固定资产原价 = sum("固定资产原价", ["1601"]);
+  const 累计折旧 = sum("累计折旧", ["1602"]);
+  const 固定资产 = combine("固定资产", 固定资产原价 - 累计折旧, [["固定资产原价", 1], ["累计折旧", -1]]);
+  const 在建工程 = sum("在建工程", ["1604"]);
+  const 无形资产原价 = sum("无形资产原价", ["1701"]);
+  const 累计摊销 = sum("累计摊销", ["1702"]);
+  const 无形资产 = combine("无形资产", 无形资产原价 - 累计摊销, [["无形资产原价", 1], ["累计摊销", -1]]);
+  const 长期待摊费用 = sum("长期待摊费用", ["1801"]);
+  const 资产合计 = combine("资产合计", 货币资金 + 短期投资 + 应收票据 + 应收账款 + 预付账款 + 其他应收款 +
+    存货 + 固定资产 + 在建工程 + 无形资产 + 长期待摊费用, [["货币资金", 1], ["短期投资", 1], ["应收票据", 1], ["应收账款", 1], ["预付账款", 1], ["其他应收款", 1], ["存货", 1], ["固定资产", 1], ["在建工程", 1], ["无形资产", 1], ["长期待摊费用", 1]]);
 
-  const 短期借款 = sum(["2001"]);
-  const 应付票据 = sum(["2201"]);
-  const 应付账款 = sum(["2202"]);
-  const 预收账款 = sum(["2203"]);
-  const 应付职工薪酬 = sum(["2211"]);
-  const 应交税费 = sum(["2221"]);
-  const 其他应付款 = sum(["2231", "2232", "2241"]);
-  const 长期借款 = sum(["2501", "2701"]);
-  const 负债合计 = 短期借款 + 应付票据 + 应付账款 + 预收账款 + 应付职工薪酬 +
-    应交税费 + 其他应付款 + 长期借款;
+  const 短期借款 = sum("短期借款", ["2001"]);
+  const 应付票据 = sum("应付票据", ["2201"]);
+  const 应付账款 = sum("应付账款", ["2202"]);
+  const 预收账款 = sum("预收账款", ["2203"]);
+  const 应付职工薪酬 = sum("应付职工薪酬", ["2211"]);
+  const 应交税费 = sum("应交税费", ["2221"]);
+  const 其他应付款 = sum("其他应付款", ["2231", "2232", "2241"]);
+  const 长期借款 = sum("长期借款", ["2501", "2701"]);
+  const 负债合计 = combine("负债合计", 短期借款 + 应付票据 + 应付账款 + 预收账款 + 应付职工薪酬 +
+    应交税费 + 其他应付款 + 长期借款, [["短期借款", 1], ["应付票据", 1], ["应付账款", 1], ["预收账款", 1], ["应付职工薪酬", 1], ["应交税费", 1], ["其他应付款", 1], ["长期借款", 1]]);
 
-  const 实收资本 = sum(["3001", "3002"]);
-  const 盈余公积 = sum(["3101"]);
-  const 已分配利润 = sum(["3104"]);
+  const 实收资本 = sum("实收资本", ["3001", "3002"]);
+  const 盈余公积 = sum("盈余公积", ["3101"]);
+  const 已分配利润 = sum("已分配利润", ["3104"]);
   const 损益科目 = listAccounts(setId).filter((a) => a.category === "损益").map((a) => a.code);
   // 未分配利润 = 利润分配 + 本年利润(3103) + 尚未结转的本年损益
   // 尚未结转损益 = 贷方(收入) - 借方(成本费用) = -Σ(debit-credit)
   const 未结转损益 = -损益科目.reduce((s, c) => s + storedCents(bal.get(c)?.net ?? 0), 0n);
-  const 本年利润 = sumByPrefixCents(cents, ["3103"]) + 未结转损益;
-  const 未分配利润 = 已分配利润 + 本年利润;
-  const 所有者权益合计 = 实收资本 + 盈余公积 + 未分配利润;
+  if (trace) formulas.未结转损益 = { accounts: weightsOf(损益科目, -1), rule: { method: '损益科目贷减借' } };
+  const 本年利润 = combine("本年利润", sum("本年利润余额", ["3103"]) + 未结转损益, [["本年利润余额", 1], ["未结转损益", 1]]);
+  const 未分配利润 = combine("未分配利润", 已分配利润 + 本年利润, [["已分配利润", 1], ["本年利润", 1]]);
+  const 所有者权益合计 = combine("所有者权益合计", 实收资本 + 盈余公积 + 未分配利润, [["实收资本", 1], ["盈余公积", 1], ["未分配利润", 1]]);
 
+  const total = combine("负债和所有者权益总计", 负债合计 + 所有者权益合计, [["负债合计", 1], ["所有者权益合计", 1]]);
+  if (trace) trace.balance.set(period, {
+    ...formulas, "减：累计折旧": formulas.累计折旧, "固定资产账面价值": formulas.固定资产,
+    "无形资产账面价值": formulas.无形资产, "资产总计": formulas.资产合计,
+  });
   const n = centsToNumber;
   return {
     period,
@@ -1315,18 +1369,18 @@ function legacyBalanceSheet(setId, period) {
       { label: "盈余公积", value: n(盈余公积) },
       { label: "未分配利润", value: n(未分配利润) },
       { label: "所有者权益合计", value: n(所有者权益合计), strong: true },
-      { label: "负债和所有者权益总计", value: n(负债合计 + 所有者权益合计), strong: true },
+      { label: "负债和所有者权益总计", value: n(total), strong: true },
     ],
     totals: { assets: n(资产合计), liabilities: n(负债合计), equity: n(所有者权益合计) },
     balanced: 资产合计 === 负债合计 + 所有者权益合计,
   };
 }
 
-export function balanceSheet(setId, period) {
+export function balanceSheet(setId, period, trace) {
   const { profile, context } = accountSetProfile(setId);
   if (profile.legacy) {
     const partialValues = legacyBalancePartial(setId, period);
-    const data = legacyBalanceSheet(setId, period);
+    const data = legacyBalanceSheet(setId, period, trace);
     const reportStatus = legacyReportStatus("balance-sheet", partialValues);
     return {
       ...data,
@@ -1339,11 +1393,13 @@ export function balanceSheet(setId, period) {
     };
   }
   const accounts = accountListDto(setId);
+  const observer = trace && statementObserver(getAccountingReportRules(profile.id).balanceSheet);
   const evaluation = evaluateAccountingStatement(profile.id, {
-    kind: "balance-sheet",
+    kind: "balance-sheet", recordAccount: observer?.record,
     accounts,
     amounts: balanceAmounts(setId, period),
   });
+  if (observer) trace.balance.set(period, observer.result());
   const valueOf = (row) => centsToNumber(BigInt(row.valueMinor));
   const assets = evaluation.rows
     .filter((row) => BS_ASSET_ROW_IDS.has(row.id))
@@ -1380,7 +1436,7 @@ export function balanceSheet(setId, period) {
   };
 }
 
-function legacyIncomeStatement(setId, period) {
+function legacyIncomeStatement(setId, period, trace) {
   const s = getAccountSet(setId);
   const year = String(period).slice(0, 4);
   const ytdStart = s.start_period > `${year}-01` ? s.start_period : `${year}-01`;
@@ -1423,13 +1479,27 @@ function legacyIncomeStatement(setId, period) {
     return a.direction === "credit" ? "其他收入" : "其他费用";
   };
 
-  const build = (from, to) => {
-    const acc = new Map();
+  const plans = {};
+  const build = (from, to, column) => {
+    const acc = new Map(), weights = new Map();
     for (const a of plAccounts) {
       const v = naturalRangeCents(setId, [a.code], from, to);
-      if (v === 0n) continue;
       const line = lineOf(a);
+      if (trace) {
+        if (!weights.has(line)) weights.set(line, {});
+        weights.get(line)[a.code] = a.direction === 'credit' ? -1 : 1;
+      }
+      if (v === 0n) continue;
       acc.set(line, (acc.get(line) ?? 0n) + v);
+    }
+    const grouped = (key, terms) => weights.set(key, mergeAccountCoefficients(terms.map(([id, sign]) => [weights.get(id), sign])));
+    if (trace) {
+      grouped('营业收入', [["营业收入", 1], ["其他收入", 1]]);
+      grouped('营业成本', [["营业成本", 1], ["其他费用", 1]]);
+      grouped('营业利润', [["营业收入", 1], ["营业成本", -1], ["税金及附加", -1], ["销售费用", -1], ["管理费用", -1], ["财务费用", -1], ["投资收益", 1]]);
+      grouped('利润总额', [["营业利润", 1], ["营业外收入", 1], ["营业外支出", -1]]);
+      grouped('净利润', [["利润总额", 1], ["所得税费用", -1]]);
+      plans[column] = Object.fromEntries([...weights].map(([id, accounts]) => [id, { accounts, rule: { method: '旧账账套实际科目方向和报表归属', rowId: id } }]));
     }
     const g = (k) => acc.get(k) ?? 0n;
     const 其他收入 = g("其他收入"), 其他费用 = g("其他费用");
@@ -1455,7 +1525,9 @@ function legacyIncomeStatement(setId, period) {
       所得税费用: n(所得税费用), 净利润: n(净利润),
     };
   };
-  return { period, current: build(period, period), ytd: build(ytdStart, period) };
+  const result = { period, current: build(period, period, 'current'), ytd: build(ytdStart, period, 'ytd') };
+  if (trace) trace.income.set(period, plans);
+  return result;
 }
 
 const INCOME_KEY_BY_ROW = {
@@ -1537,10 +1609,10 @@ function mergeReportStatuses(statusList) {
  * 利润表：新 profile 只取明确时间窗内、排除结转的已过账损益发生额；
  * 本期 = 所选期间，本年累计起点 = max(账套启用期间, 当年 1 月)。
  */
-export function incomeStatement(setId, period) {
+export function incomeStatement(setId, period, trace) {
   const { profile, context } = accountSetProfile(setId);
   if (profile.legacy) {
-    const data = legacyIncomeStatement(setId, period);
+    const data = legacyIncomeStatement(setId, period, trace);
     const reportStatus = legacyReportStatus("income-statement", false);
     return {
       ...data,
@@ -1573,13 +1645,19 @@ export function incomeStatement(setId, period) {
     if (resolved.statements.incomeStatement) return true;
     return resolved.statements.balanceSheet?.via === "undistributed-profit";
   };
-  const evaluate = (fromPeriod, toPeriod) => evaluateAccountingStatement(profile.id, {
-    kind: "income-statement",
-    accounts,
-    amounts: rangeAmounts(setId, fromPeriod, toPeriod).filter(inIncomeStatement),
-  });
-  const currentEvaluation = evaluate(period, period);
-  const ytdEvaluation = evaluate(ytdStart, period);
+  const plans = {};
+  const evaluate = (fromPeriod, toPeriod, column) => {
+    const observer = trace && statementObserver(getAccountingReportRules(profile.id).incomeStatement);
+    const evaluation = evaluateAccountingStatement(profile.id, {
+      kind: "income-statement", accounts, recordAccount: observer?.record,
+      amounts: rangeAmounts(setId, fromPeriod, toPeriod, Boolean(observer)).filter(inIncomeStatement),
+    });
+    if (observer) plans[column] = observer.result();
+    return evaluation;
+  };
+  const currentEvaluation = evaluate(period, period, 'current');
+  const ytdEvaluation = evaluate(ytdStart, period, 'ytd');
+  if (trace) trace.income.set(period, plans);
   const reportStatus = mergeReportStatuses([
     profileReportStatus("income-statement", currentEvaluation, { profile, context }),
     profileReportStatus("income-statement", ytdEvaluation, { profile, context }),
@@ -1730,7 +1808,7 @@ function carryForwardProfitBody(setId, period, { yearEnd = false, retainHistory 
     let revenueCents = 0n, expenseCents = 0n, profitCents = 0n;
     if (!postedPL) {
       const bal = accountBalances(setId, p);
-      const entries = [];
+      const entries = [], selectedBalances = [];
       // 方向取准则映射的权威语义（已在上方校验过一致），不直接用库内 direction 推定。
       for (const a of listAccounts(setId)) {
         const semantics = accountProfileSemantics(profile, a);
@@ -1740,6 +1818,8 @@ function carryForwardProfitBody(setId, period, { yearEnd = false, retainHistory 
         const netCents = storedCents(bal.get(a.code)?.net ?? 0);
         const natural = direction === "credit" ? -netCents : netCents;
         if (natural === 0n) continue;
+        selectedBalances.push({ code: a.code, natural: formatCents(natural), sign: direction === 'credit' ? 1 : -1,
+          balance: bal.get(a.code) });
         // 按余额符号生成相反的合法分录，绝不写负数金额。
         if (direction === "credit") {
           revenueCents += natural;
@@ -1761,7 +1841,13 @@ function carryForwardProfitBody(setId, period, { yearEnd = false, retainHistory 
         voucher = createVoucherBody(setId, {
           period: p, voucher_date: lastDay(p), summary: "结转本期损益",
           kind: "carryforward", status: "posted", entries,
-        },{[DERIVED_POSTING]:{code:"period_profit_carryforward",dateRule:"经校验期间的月末日",source:"本账套已过账损益科目余额",period:p}});
+        },{[DERIVED_POSTING]:{code:"period_profit_carryforward",dateRule:"经校验期间的月末日",source:"本账套已过账损益科目余额",period:p,
+          lines: entries.map((entry, index) => ({
+            direction: entry.debit ? 'debit' : 'credit',
+            rule:'carryforward-natural-balance', formula:index<selectedBalances.length?'按科目实际净额作相反分录':'收入自然余额减费用自然余额',
+            original:formatCents(storedCents(entry.debit || entry.credit)),
+            operands:index<selectedBalances.length?[selectedBalances[index]]:selectedBalances,
+          }))}});
       }
     }
 
@@ -1794,7 +1880,14 @@ function carryForwardProfitBody(setId, period, { yearEnd = false, retainHistory 
         yearEndVoucher = createVoucherBody(setId, {
           period: p, voucher_date: lastDay(p), summary: "结转本年利润",
           kind: "carryforward", status: "posted", entries: es,
-        },{[DERIVED_POSTING]:{code:"year_profit_carryforward",dateRule:"经校验期间的月末日",source:"本账套本年利润科目余额",period:p}});
+        },{[DERIVED_POSTING]:{code:"year_profit_carryforward",dateRule:"经校验期间的月末日",source:"本账套本年利润科目余额",period:p,
+          lines:es.map((entry,index)=>({
+            direction: entry.debit ? 'debit' : 'credit',
+            rule:'carryforward-natural-balance', formula:'结转本年利润科目自然余额',
+            original:formatCents(storedCents(entry.debit || entry.credit)),
+            operands:(index<lines.length?[lines[index]]:lines).map(line=>({code:line.code,
+              natural:formatCents(line.natural),sign:1,balance:bal.get(line.code)})),
+          }))}});
       }
     }
     return {
@@ -2088,7 +2181,7 @@ function generateDepreciationBody(setId, period) {
 
     const cards = rows(`SELECT * FROM asset_cards WHERE account_set_id=? ORDER BY id`, setId);
     const entries = [];
-    const pending = [];
+    const pending = [], traceLines = [];
     const skipped = [];
     const ledgerPending = [];
     const stale = [];
@@ -2140,6 +2233,13 @@ function generateDepreciationBody(setId, period) {
       const label = c.kind === "fixed" ? "折旧" : "摊销";
       entries.push({ code: c.expense_account, summary: `计提${label}-${c.name}`, debit: amount, credit: 0 });
       entries.push({ code: c.accum_account, summary: `计提${label}-${c.name}`, debit: 0, credit: amount });
+      const basis = { rule:'depreciation-straight-line', assetId:c.id, original:formatCents(money.originalCents),
+        startPeriod:c.start_period, acquiredPeriod:c.acquired_period, residualRate:c.residual_rate,
+        lifeMonths:money.life, periodIndex:status.periodIndex, accumulatedBefore:formatCents(status.accumulatedCents),
+        formula:'原值减净残值，按寿命平均分期，不超过截至上期剩余额；余分归最后一期',
+        rounding:'预计残值按分四舍五入，普通分期向下取整，最后一期补足',
+      };
+      traceLines.push({ ...basis, direction: 'debit' }, { ...basis, direction: 'credit' });
       pending.push({ asset_id: c.id, amount });
     }
     // 先做完整阻断判定，再写入任何凭证 / run：部分卡应提与部分卡未入账混在一起时
@@ -2180,7 +2280,7 @@ function generateDepreciationBody(setId, period) {
     const voucher = createVoucherBody(setId, {
       period: p, voucher_date: lastDay(p), summary: "计提折旧与摊销",
       kind: "depreciation", status: "posted", entries,
-    }, { touches: { profit: true }, [DERIVED_POSTING]:{code:"asset_depreciation",dateRule:"经校验期间的月末日",source:"当前资产卡片及累计计提记录",period:p} });
+    }, { touches: { profit: true }, [DERIVED_POSTING]:{code:"asset_depreciation",dateRule:"经校验期间的月末日",source:"当前资产卡片及累计计提记录",period:p,lines:traceLines} });
     const ins = db.prepare(
       `INSERT INTO asset_depreciation_runs (account_set_id, asset_id, period, amount, voucher_id, created_at)
        VALUES (?,?,?,?,?,?)`
@@ -2195,7 +2295,7 @@ function generateDepreciationBody(setId, period) {
  * 现金流量表：以货币资金科目的对方科目分类（经营/投资/筹资），
  * 并附「净利润 -> 经营活动净额」的间接法补充资料。
  */
-export function legacyCashFlowStatement(setId, period) {
+export function legacyCashFlowStatement(setId, period, trace) {
   getAccountSet(setId);
   if (!/^\d{4}-\d{2}$/.test(String(period || ""))) throw new Error("period_invalid");
   // 货币资金及其下级明细（如 100201 银行明细）均为现金科目。
@@ -2209,18 +2309,20 @@ export function legacyCashFlowStatement(setId, period) {
   const names = new Map(listAccounts(setId).map((a) => [a.code, a.name]));
   const bucket = { operating: new Map(), investing: new Map(), financing: new Map() };
   const redUnknown = [];
+  const traceFlow = trace && !trace.cash.has(period);
+  const readEntries = db.prepare('SELECT id,line_no,code,debit,credit FROM voucher_entries WHERE voucher_id=? ORDER BY id');
   const addBucket = (cat, code, cents) => bucket[cat].set(code, (bucket[cat].get(code) || 0n) + cents);
 
   for (const v of rows(
     `SELECT id FROM vouchers WHERE account_set_id=? AND status='posted' AND kind<>'carryforward' AND period=?`,
     setId, period)) {
-    const es = rows(`SELECT code, debit, credit FROM voucher_entries WHERE voucher_id=?`, v.id);
+    const es = readEntries.all(v.id);
     let cashDelta = 0n;
     const others = [];
     for (const e of es) {
       const debit = storedCents(e.debit), credit = storedCents(e.credit);
       if (isCash(e.code)) cashDelta += debit - credit;
-      else others.push({ code: e.code, mag: (debit < 0n ? -debit : debit) + (credit < 0n ? -credit : credit) });
+      else others.push({ code: e.code, id: e.id, line_no: e.line_no, mag: (debit < 0n ? -debit : debit) + (credit < 0n ? -credit : credit) });
     }
     if(es.some(e=>storedCents(e.debit)<0n||storedCents(e.credit)<0n)&&es.some(e=>isCash(e.code)&&(storedCents(e.debit)!==0n||storedCents(e.credit)!==0n))){redUnknown.push({voucherId:v.id,direction:"adjustment",category:"unknown",reason:"red-voucher-cash-evidence-required",value:centsToNumber(cashDelta)});continue;}
     if (cashDelta === 0n) continue;
@@ -2235,7 +2337,13 @@ export function legacyCashFlowStatement(setId, period) {
         ? cashDelta - allocated
         : mulDivCents(cashDelta, e.mag, othersMag);
       allocated += part;
-      addBucket(classify(e.code), e.code, part);
+      const category = classify(e.code);
+      addBucket(category, e.code, part);
+      if (traceFlow && part !== 0n) trace.recordFlow(period, category, e.code, { voucherId: v.id, entryId: e.id, amount: part,
+        basis: { method: '按对方科目金额比例分摊', original: formatCents(cashDelta), basis: others.map(row => formatCents(row.mag)),
+          formula: '现金净额 × 对方金额绝对值 ÷ 各对方金额绝对值之和',
+          rounding: 'ROUND_HALF_UP', remainderPart: others.length, part: i + 1, allocated: formatCents(part),
+          remainder: formatCents(part - mulDivCents(cashDelta, e.mag, othersMag)) } });
     }
   }
 
@@ -2248,12 +2356,13 @@ export function legacyCashFlowStatement(setId, period) {
   const opTCents = sumC(operating), inTCents = sumC(investing), fiTCents = sumC(financing);
   const netCents = opTCents + inTCents + fiTCents;
 
-  const balEnd = centsView(accountBalances(setId, period));
+  const closingBalances = accountBalances(setId, period);
+  const balEnd = centsView(closingBalances);
   const balBegin = centsView(accountBalances(setId, prevPeriod(period)));
   const cashAt = (bal) => sumByPrefixCents(bal, CASH_PREFIX);
   const cashBeginCents = cashAt(balBegin), cashEndCents = cashAt(balEnd);
 
-  const is = incomeStatement(setId, period);
+  const is = incomeStatement(setId, period, traceFlow ? trace : undefined);
   // 折旧/摊销只认已过账凭证，且含累计折旧/摊销的下级明细。
   const dep = sumCents(rows(
     `SELECT e.credit FROM voucher_entries e JOIN vouchers v ON v.id=e.voucher_id
@@ -2266,6 +2375,13 @@ export function legacyCashFlowStatement(setId, period) {
   const dRecvCents = sumByPrefixCents(balEnd, RECV) - sumByPrefixCents(balBegin, RECV);
   const dInvCents = sumByPrefixCents(balEnd, INV) - sumByPrefixCents(balBegin, INV);
   const dPayCents = sumByPrefixCents(balEnd, PAY) - sumByPrefixCents(balBegin, PAY);
+  if (traceFlow) trace.cash.set(period, {
+    cash: naturalWeights(closingBalances, CASH_PREFIX),
+    earnings: trace.income.get(period).current['净利润'],
+    depreciation: weightsOf([...closingBalances.keys()].filter(code => codeUnderAny(code, ['1602', '1702']))),
+    receivables: naturalWeights(closingBalances, RECV), inventory: naturalWeights(closingBalances, INV),
+    payables: naturalWeights(closingBalances, PAY),
+  });
   const n = centsToNumber;
 
   return {
@@ -2297,10 +2413,10 @@ export function legacyCashFlowStatement(setId, period) {
  *   不把未分类金额伪装成经营 / 投资 / 筹资，也不用净额 0 消除诊断。
  * 旧账套（legacy）仍走旧兼容计算（完整性由 legacy_profile_compatibility 单独表达）。
  */
-export function cashFlowStatement(setId, period) {
+export function cashFlowStatement(setId, period, trace) {
   const { set, profile, roles, context } = accountSetProfile(setId);
   if (profile.legacy) {
-    const data = legacyCashFlowStatement(setId, period);
+    const data = legacyCashFlowStatement(setId, period, trace);
     const reportStatus = legacyReportStatus("cash-flow-statement", false);
     return {
       ...data,
@@ -2321,6 +2437,16 @@ export function cashFlowStatement(setId, period) {
   const addBucket = (category, code, cents) =>
     bucket[category].set(code, (bucket[category].get(code) || 0n) + cents);
   const unknown = [];
+  const traceFlow = trace && !trace.cash.has(period);
+  const readEntries = db.prepare('SELECT id,line_no,code,debit,credit FROM voucher_entries WHERE voucher_id=? ORDER BY id');
+  const counterpartRules = new Map();
+  const classificationOf = code => {
+    if (!counterpartRules.has(code)) {
+      const account = byCode.get(code);
+      counterpartRules.set(code, account ? classifyAccountingCashCounterpart(profile.id, account) : null);
+    }
+    return counterpartRules.get(code);
+  };
   // 参与本期现金 gross 的现金细目（含双向、内部划转），用于后文准则语义校验。
   const cashParticipantCodes = new Set();
 
@@ -2328,7 +2454,7 @@ export function cashFlowStatement(setId, period) {
     `SELECT id FROM vouchers WHERE account_set_id=? AND status='posted' AND kind<>'carryforward' AND period=?`,
     setId, period,
   )) {
-    const entries = rows(`SELECT code, debit, credit FROM voucher_entries WHERE voucher_id=?`, voucher.id);
+    const entries = readEntries.all(voucher.id);
     // 现金流入 = 现金科目借方合计，现金流出 = 现金科目贷方合计。
     // 同一凭证可能同时有流入和流出（现金内部划转 / 合并记账），不能先按净额相消而丢掉 gross 双向。
     let inflow = 0n;
@@ -2391,6 +2517,25 @@ export function cashFlowStatement(setId, period) {
     }
     const inflowToNonCash = inflow - minInternal;
     const outflowToNonCash = outflow - minInternal;
+    const record = (category, code, signedCents, direction, method, operands) => {
+      if (!traceFlow) return;
+      const side = direction === 'outflow' ? 'debit' : 'credit';
+      const lines = entries.filter(e => e.code === code && storedCents(e[side]) !== 0n);
+      const cashLines = entries.filter(e => isCash(e.code)).map(e => e.line_no);
+      const exact = lines.reduce((n, e) => n + storedCents(e[side]), 0n) === (signedCents < 0n ? -signedCents : signedCents);
+      const basis = { method, direction, original: formatCents(signedCents), cashLines, counterpartLines: lines.map(e => e.line_no),
+        operands, internalTransfer: formatCents(minInternal) };
+      if (exact) {
+        for (const entry of lines) trace.recordFlow(period, category, code, {
+          voucherId: voucher.id, entryId: entry.id, amount: storedCents(entry[side]) * (direction === 'outflow' ? -1n : 1n), basis,
+        });
+      } else {
+        trace.recordFlow(period, category, code, { voucherId: voucher.id,
+          entryId: lines.length === 1 ? lines[0].id : null, amount: signedCents, basis });
+      }
+    };
+    const operands = traceFlow ? { inflow: formatCents(inflow), outflow: formatCents(outflow),
+      debitCounterparties: formatCents(debitTotal), creditCounterparties: formatCents(creditTotal) } : undefined;
     const classify = (signedCents, counterparties, direction) => {
       if (signedCents === 0n || counterparties.size === 0) return;
       if (counterparties.size > 1) {
@@ -2405,7 +2550,7 @@ export function cashFlowStatement(setId, period) {
           && totalOf(counterparties) === (signedCents < 0n ? -signedCents : signedCents);
         for (const [code, cents] of counterparties) {
           const account = byCode.get(code);
-          const classified = account ? classifyAccountingCashCounterpart(profile.id, account) : null;
+          const classified = classificationOf(code);
           const semantics = account ? accountProfileSemantics(profile, account) : null;
           if (!classified || !["1403", "1601"].includes(classified.matchedRoot)
             || !["operating", "investing"].includes(classified.category)
@@ -2422,7 +2567,11 @@ export function cashFlowStatement(setId, period) {
           if (!semantics || !semantics.matchedRoot || semantics.reasons.length) exactComposite = false;
         }
         if (exactComposite) {
-          for (const item of candidates) addBucket(item.category, item.code, direction === "outflow" ? -item.cents : item.cents);
+          for (const item of candidates) {
+            const amount = direction === "outflow" ? -item.cents : item.cents;
+            addBucket(item.category, item.code, amount);
+            record(item.category, item.code, amount, direction, '单向材料设备全额收付', operands);
+          }
           return;
         }
         // 其余复合凭证不猜分类，也不把金额塞进其他类别。
@@ -2440,9 +2589,10 @@ export function cashFlowStatement(setId, period) {
         unknown.push({ code, direction, category: "unknown", reason: "counterpart-unmapped", value: centsToNumber(signedCents) });
         return;
       }
-      const classified = classifyAccountingCashCounterpart(profile.id, account);
+      const classified = classificationOf(code);
       if (classified.category === "operating" || classified.category === "investing" || classified.category === "financing") {
         addBucket(classified.category, code, signedCents);
+        record(classified.category, code, signedCents, direction, '现金收付扣除确定的内部划转后按单一对方科目归类', operands);
         return;
       }
       unknown.push({
@@ -2470,7 +2620,8 @@ export function cashFlowStatement(setId, period) {
   const financingCents = sumLine(financing);
   const netCents = operatingCents + investingCents + financingCents;
 
-  const balEnd = centsView(accountBalances(setId, period));
+  const closingBalances = accountBalances(setId, period);
+  const balEnd = centsView(closingBalances);
   const balBegin = centsView(accountBalances(setId, prevPeriod(period)));
   // 现金余额按真实「借方 − 贷方」整数分事实汇总，不盲信库内可能已损坏的 direction：
   // profile 角色已确定现金是资产 / 借方，任何「负债 / 贷方」声明只能作为待诊断冲突，
@@ -2525,7 +2676,7 @@ export function cashFlowStatement(setId, period) {
     }
   }
 
-  const earnings = incomeStatement(setId, period);
+  const earnings = incomeStatement(setId, period, traceFlow ? trace : undefined);
   // 折旧 / 摊销只认已过账借方对方科目（累计折旧 / 摊销角色前缀）。
   const accumRoots = [roles.accumulatedDepreciation, roles.accumulatedAmortization];
   const depreciationCents = postedEntryRows(db, setId, {
@@ -2550,6 +2701,13 @@ export function cashFlowStatement(setId, period) {
     ...rootsOf("dividends-payable"), ...rootsOf("other-payables"),
   ];
   const delta = (roots) => sumByPrefixCents(balEnd, roots) - sumByPrefixCents(balBegin, roots);
+  if (traceFlow) trace.cash.set(period, {
+    cash: weightsOf([...new Set([...cashBeginByCode.keys(), ...cashEndByCode.keys()])]),
+    earnings: trace.income.get(period).current['net-profit'],
+    depreciation: weightsOf([...closingBalances.keys()].filter(code => codeUnderAny(code, accumRoots))),
+    receivables: naturalWeights(closingBalances, receivableRoots), inventory: naturalWeights(closingBalances, inventoryRoots),
+    payables: naturalWeights(closingBalances, payableRoots),
+  });
   const n = centsToNumber;
 
   const unknownReasons = [...new Set(unknown.map((item) => fixedReason(item.reason, "classification-not-verified")))];
@@ -2714,8 +2872,9 @@ const META_KEYS = {
 };
 
 /** 把 4 张 CSV 文本解析成导入 payload（不落库）。 */
-export function parseImportTexts(texts = {}, metaOverride = {}) {
+export function parseImportTexts(texts = {}, metaOverride = {}, encoding = 'utf-8', received = {}) {
   assertLegacyImportSlots(texts);
+  const files = { ...received, ...readLegacyImportTraceFiles(texts, encoding) };
   const payload = { account_set: { ...metaOverride }, accounts: [], opening_balances: [], vouchers: [] };
   if (texts.meta != null) {
     let found = false;
@@ -2742,21 +2901,24 @@ export function parseImportTexts(texts = {}, metaOverride = {}) {
     }
   }
   if (texts.openings != null) {
-    const rows = readLegacyImportCsv(texts.openings,'openings');
+    const physicalLines = [];
+    const rows = readLegacyImportCsv(texts.openings,'openings',physicalLines);
     const { idx, start } = headerMap(rows, 'openings', [0, 1, 2]);
     for (let i = start; i < rows.length; i++) {
       const row = rows[i];
       // 保留原始金额文本，由 validateImportPayload / importAccountSet 统一严格校验，避免静默归 0。
-      payload.opening_balances.push({
+      payload.opening_balances.push(setImportTrace({
         code: String(row[idx.code] ?? "").trim(),
         debit: String(row[idx.debit] ?? "").trim(), credit: String(row[idx.credit] ?? "").trim(),
-      });
+      }, files.openings && ['debit','credit','code'].map(field =>
+        importCsvField(files.openings, row, physicalLines[i], idx[field], '/' + field))));
     }
   }
   if (texts.vouchers != null) {
-    const rows = readLegacyImportCsv(texts.vouchers,'vouchers');
+    const physicalLines = [];
+    const rows = readLegacyImportCsv(texts.vouchers,'vouchers',physicalLines);
     const { idx, start } = headerMap(rows, 'vouchers', [0, 1, 2, 3, 4, 5, 6, 7]);
-    const groups = new Map();
+    const groups = new Map(), mapped = new Map();
     for (let i = start; i < rows.length; i++) {
       const row = rows[i];
       const period = String(row[idx.period] ?? "").trim();
@@ -2776,6 +2938,15 @@ export function parseImportTexts(texts = {}, metaOverride = {}) {
         summary: String(row[idx.summary] ?? "").trim(), entries: [],
       });
       const g = groups.get(key);
+      if (files.vouchers) {
+        const capture = (field, pointer) => importCsvField(files.vouchers, row, physicalLines[i], idx[field], pointer);
+        if (!mapped.has(key)) mapped.set(key, ['period','word','number','summary'].map(field => capture(field, '/' + field)));
+        const mappings = mapped.get(key);
+        if (!mappings.some(mapping => mapping?.inputPointer === '/voucher_date')) mappings.push(capture('date', '/voucher_date'));
+        for (const field of ['code','summary','debit','credit']) {
+          mappings.push(capture(field, '/entries/' + g.entries.length + '/' + field));
+        }
+      }
       // 保留同一凭证每一行的原始日期，避免只留首行而漏掉后续行的非法日期。
       g.dates.push(String(row[idx.date] ?? "").trim());
       g.entries.push({
@@ -2783,18 +2954,27 @@ export function parseImportTexts(texts = {}, metaOverride = {}) {
         debit: String(row[idx.debit] ?? "").trim(), credit: String(row[idx.credit] ?? "").trim(),
       });
     }
-    payload.vouchers = [...groups.values()];
+    payload.vouchers = [...groups].map(([key, voucher]) => setImportTrace(voucher, mapped.get(key)));
   }
   return payload;
 }
 
-export function resolveLegacyImportPayload({payload,texts,files,paths,encoding,meta} = {}) {
+export function resolveLegacyImportPayload({payload,texts,files,fileNames,jsonFile,paths,encoding,meta} = {}) {
   // 本机路径由 MCP 读取，并用已解码的文本进入本入口。
   if (paths != null) throw new LegacyImportInputError('legacy_import_csv_invalid');
-  if ([payload,texts,files].filter(value => value != null).length > 1) {
+  if ([payload,texts,files,jsonFile].filter(value => value != null).length > 1) {
     throw new LegacyImportInputError('legacy_import_input_conflict');
   }
-  if (texts != null || files != null) return parseImportTexts(texts ?? decodeLegacyImportFiles(files,encoding),meta || {});
+  if (jsonFile != null) return readLegacyImportJson(jsonFile);
+  if (files != null) {
+    const received = {};
+    const decoded = decodeLegacyImportFiles(files, encoding, (slot, bytes) => {
+      const source = receivedImportCsv(slot, bytes, fileNames?.[slot]);
+      if (source) received[slot] = source;
+    });
+    return parseImportTexts(decoded, meta || {}, encoding, received);
+  }
+  if (texts != null) return parseImportTexts(texts, meta || {}, encoding);
   return payload ?? null;
 }
 
@@ -2984,7 +3164,8 @@ export function normalizeImportPayload(payload = {}, context = null) {
     if (d.value > 0 && c.value > 0) { errors.push(`期初余额第 ${line} 行（科目 ${code}）借贷不能同时有值`); openingHasError = true; }
     odValues.push(d.value); ocValues.push(c.value);
     if (d.subCent || c.subCent) { errors.push(`期初余额第 ${line} 行（科目 ${code}）金额不足一分，不能当成 0 入库`); openingHasError = true; }
-    normalizedOpenings.push({ code, debit: d.value, credit: c.value });
+    normalizedOpenings.push(copyImportTrace(o, { code, debit: d.value, credit: c.value,
+      ...(o.businessEvidence !== undefined ? { businessEvidence: o.businessEvidence } : {}) }));
   });
   const odCents = sumCents(odValues), ocCents = sumCents(ocValues);
   const od = centsToNumber(odCents), oc = centsToNumber(ocCents);
@@ -3110,10 +3291,10 @@ export function normalizeImportPayload(payload = {}, context = null) {
     const vdCents = sumCents(vdValues), vcCents = sumCents(vcValues);
     const vd = centsToNumber(vdCents), vc = centsToNumber(vcCents);
     if (!entryHasError && vdCents !== vcCents) errors.push(`凭证第 ${line} 张（${label}）借贷不平：借 ${vd} / 贷 ${vc}`);
-    normalizedVouchers.push({
+    normalizedVouchers.push(copyImportTrace(v, {
       period: period || (periodT.ok ? periodT.value : ""), date: dateValue,
       word, number, summary: summaryT.ok ? summaryT.value : "", entries: normalizedEntries, amountInputEntries:v.entries, ...(v.businessEvidence!==undefined?{businessEvidence:v.businessEvidence}:{}),
-    });
+    }));
   });
 
   return {
@@ -3197,10 +3378,10 @@ function importAccountSetBody(payload = {}, { dryRun = false, enterprise, profil
     if (n.opening_balances.length) setOpeningBalancesBody(set.id, n.opening_balances);
     let vcount = 0;
     for (const v of n.vouchers) {
-      createVoucherBody(set.id, {
+      createVoucherBody(set.id, copyImportTrace(v, {
         period: v.period, voucher_date: v.date, word: v.word,
         number: v.number, summary: v.summary, kind: "normal", status: "posted", entries: v.entries, amountInputEntries:v.amountInputEntries, businessEvidence:v.businessEvidence,
-      });
+      }));
       vcount++;
     }
     return {

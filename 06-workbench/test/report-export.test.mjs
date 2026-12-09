@@ -325,18 +325,41 @@ try {
     assert.equal(r.checks.trialBalance.closing.difference, 10);
     assert.equal(r.dataStatus.taxFilingReady, false); assert.ok(r.warnings.length);
   });
-  await test('closed period exports are read only, deterministic and preserve database changes count', () => {
+  await test('closed period exports preserve financial rows and publish one version per generated statement', () => {
     // LOCAL-02 封账前置：按期间顺序封账，且封账前必须先结转本期损益（本期有损益发生）。
     A.setPeriodStatus(s, '2025-12', 'closed');
     A.carryForwardProfit(s, '2026-01');
     A.setPeriodStatus(s, '2026-01', 'closed');
-    const before = db.prepare('SELECT total_changes() AS n').get().n;
+    const traceTables = new Set(['report_trace_versions','report_trace_vouchers','report_trace_entries',
+      'report_trace_openings','report_trace_accounts','report_trace_originals','report_trace_flows']);
+    const financial = () => db.prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").all()
+      .filter(({ name }) => !traceTables.has(name))
+      .map(({ name }) => [name, db.prepare(`SELECT * FROM "${name}" ORDER BY rowid`).all()]);
+    const versions = () => db.prepare('SELECT version,reports FROM report_trace_versions ORDER BY id').all();
+    const before = financial();
     for (const kind of ['balance-sheet', 'income-statement', 'cash-flow-statement', 'trial-balance', 'ledger']) {
+      const previous = versions();
       const first = out(s, kind, '2026-01', { code: '1002' });
+      const second = out(s, kind, '2026-01', { code: '1002' });
       assert.equal(first.report.scope.periodStatus, 'closed');
-      assert.deepEqual(out(s, kind, '2026-01', { code: '1002' }), first);
+      const { traceVersion: v1, ...firstReport } = first.report;
+      const { traceVersion: v2, ...secondReport } = second.report;
+      assert.deepEqual(secondReport, firstReport);
+      const rows = csv => csvRows(csv).filter(row => row[0] !== '追溯版本');
+      assert.deepEqual(rows(second.body), rows(first.body));
+      const now = versions();
+      assert.deepEqual(now.slice(0, previous.length), previous);
+      if (['trial-balance', 'ledger'].includes(kind)) {
+        assert.equal(v1, undefined);
+        assert.equal(v2, undefined);
+        assert.equal(now.length, previous.length);
+      } else {
+        assert.notEqual(v1, v2);
+        assert.deepEqual(now.slice(previous.length).map(v => v.version), [v1, v2]);
+        assert.ok(now.slice(-2).every(v => JSON.parse(v.reports)[0].kind === kind));
+      }
     }
-    assert.equal(db.prepare('SELECT total_changes() AS n').get().n, before);
+    assert.deepEqual(financial(), before);
   });
   await test('nonfinite damaged amounts fail explicitly instead of emitting null/Infinity', () => {
     const broken = make('非有限值损坏库', '2026-01');

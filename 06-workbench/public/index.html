@@ -59,6 +59,11 @@
         <button id="btnNewVoucher" class="primary">+ 录入凭证</button>
       </div>
       <div id="voucherEditor" class="card hidden"></div>
+      <form id="traceFindVoucher" class="row">
+        <label>凭证字 <input name="word" value="记" size="3" required></label>
+        <label>凭证号 <input name="number" type="number" min="1" required></label>
+        <button type="submit">查凭证及原件</button>
+      </form>
       <div id="voucherList" class="card"></div>
     </section>
 
@@ -114,6 +119,7 @@
           </select>
         </label>
         <button id="btnRunReport" class="primary">生成</button>
+        <button id="btnReportHistory">查看已生成版本</button>
         <button id="btnExportReport">下载报表</button>
         <button id="btnPrint" class="ghost">打印</button>
       </div>

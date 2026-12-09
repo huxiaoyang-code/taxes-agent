@@ -7,7 +7,12 @@ import {fileURLToPath} from 'node:url';
 import {createHash,randomUUID} from 'node:crypto';
 import {resolveDirectFinanceTarget} from './direct-finance-target.mjs';
 import {financeAuditDirectory,listFinanceCalls,readFinanceCall,annotateFinanceCall} from './finance-call-chain.mjs';
-import {buildQuarterCashFlow} from './quarter-cash-flow.mjs';
+import {DatabaseSync} from 'node:sqlite';
+import {buildQuarterCashFlow,firstAvailableQuarterMonth,isQuarterCashAccount,SMALL_CASH_FLOW_ITEMS} from './quarter-cash-flow.mjs';
+import {finalizeTraceVersion,traceFlowRecorder,withReportTraceTransaction,yuan} from './report-trace-storage.mjs';
+import {quarterTraceSheets,weightsOf} from './report-trace-plans.mjs';
+import {traceSource,trustedSourceRootForTrace} from './report-trace-basis.mjs';
+import {assertRestoreOpenPath,assertRestoreWritable} from './local-restore-control.mjs';
 import {storedCents,centsToNumber} from './money.mjs';
 const sha=bytes=>createHash('sha256').update(bytes).digest('hex');
 const fail=(code,message)=>{throw Object.assign(new Error(message),{code});};
@@ -92,7 +97,7 @@ function makeSheets(snapshot,groups,cashFlow,checks,businessIssues){
   for(const [stage,table]of [['结转前（重建）',month.preClose],['结转后（当前账簿）',month.reports['trial-balance'].data]])balanceRows.push(...table.lines.map(r=>[month.period,stage,r.code,r.name,...balanceFields.map(k=>r[k])]));
  }
  add('科目余额表',['期间','结转状态','科目代码','科目名称','期初借方','期初贷方','本期借方','本期贷方','期末借方','期末贷方'],balanceRows,['text','text','text','text',...Array(6).fill('money')],['结转前为同一快照剔除本月已过账损益结转后的重建口径；未完成结转不会被当作已经结转。']);
- const periods=snapshot.periods,monthly=snapshot.months.filter(x=>!x.missing),first=monthly[0];
+ const periods=snapshot.periods,monthly=snapshot.months.filter(x=>!x.missing),first=firstAvailableQuarterMonth(snapshot.months);
  if(monthly.length===3){const tb=monthly.at(-1).reports['trial-balance'].data;
   balanceRows.push(...tb.lines.map((r,i)=>['季度','当前账簿',r.code,r.name,first.reports['trial-balance'].data.lines[i].opening_debit,first.reports['trial-balance'].data.lines[i].opening_credit,sum(monthly.map(x=>x.reports['trial-balance'].data.lines[i]),'period_debit'),sum(monthly.map(x=>x.reports['trial-balance'].data.lines[i]),'period_credit'),r.closing_debit,r.closing_credit]));
  }
@@ -121,12 +126,116 @@ export function renderQuarterReview(bundle){
  const cards=bundle.evidenceGroups.map(g=>`<details class="card"><summary>${esc(g.businessReference)} · ${esc(g.evidence.businessLabel)} · ${g.businessStatus??(g.accepted?'调用已返回，业务含义待核':'执行或来源需要核查')}</summary><p>采用方法：${esc(g.evidence.method)}</p>${g.evidence.rules.map(r=>`<p>选择依据：${esc(r.title)} ${esc(r.locator??'')}；${esc(r.reason)}${safeUrl(r.url)?` <a href="${esc(safeUrl(r.url))}" target="_blank" rel="noopener">查看依据原文</a>`:''}</p>`).join('')}<p class="muted">上述适用理由为业务处理时的选择；不代表系统已经完成法律适用审定。</p>${(g.engineRules?.sources??[]).map(r=>`<p>确定性引擎实际采用：${esc(r.title)}；${esc(r.locator)}${safeUrl(r.url)?` <a href="${esc(safeUrl(r.url))}" target="_blank" rel="noopener">查看规则原文</a>`:''}</p>`).join('')}${g.evidence.mappings.map(r=>`<article><h3>来源结构与参数选择</h3>${r.sources.map(sources).join('')}${table(['工具参数含义（固定合同）','实际科目','业务说明','实际传入值','转换方式','核对情况'],[[r.target.label,r.target.accountCode??'不涉及科目',r.parameterLabel,display(r.actualValue),transformLabels[r.transform],r.valueMatched===true?'数值一致，语义待核':r.valueMatched===false?'数值不一致':'业务选择待核']])}<p>选取理由：${esc(r.reason??'尚未说明')}</p></article>`).join('')}${(g.evidence.cashFlowAllocations??[]).map(a=>`<article><h3>现金流项目选择：${esc(a.item)}</h3><p>分配金额：${esc(a.amount)}元；选择理由：${esc(a.reason)}</p>${a.sources.map(sources).join('')}</article>`).join('')}<p>${esc(g.voucherBinding)}</p><details><summary>需要追查时展开技术调用索引</summary><pre>${esc(JSON.stringify({工具:g.tool,调用编号:g.callId,开始时间:g.startedAt,参数捕获时间:g.evidence.capturedAt,引擎规则:g.engineRules},null,2))}</pre></details></details>`).join('');
  const sheetHtml=bundle.sheets.filter(s=>!['规则与参数','原件结构','已知缺件及影响'].includes(s.name)).map((s,i)=>`<${i===0?'section':'details'} class="card">${i===0?`<h2>${esc(s.title)}</h2>`:`<summary>${esc(s.title)}</summary>`}${s.notes.map(n=>`<p class="muted">${esc(n)}</p>`).join('')}${table(s.columns,s.rows)}</${i===0?'section':'details'}>`).join('');
  const issueSheet=bundle.sheets.find(s=>s.name==='已知缺件及影响');const issueHtml=issueSheet?.rows.length?`<section class="card notice"><h2>已知缺件及影响</h2><p>以下是工具已记录的未完整处理事项，不等于企业未认证、无扣除资格或原件一定缺失。原因需区分资料事实与工具字段表达限制。当前利润等账表金额为账内暂列，尚不可定稿；影响金额未知，账表平衡不能替代业务完整性核对。</p>${table(issueSheet.columns,issueSheet.rows)}${issueSheet.notes.map(n=>`<p>${esc(n)}</p>`).join('')}<details><summary>原始问题索引（深入核查）</summary>${table(['核算记录','调用编号','原始问题码','记录数量'],(bundle.businessIssues??[]).map(r=>[r.businessReference,r.callId,r.code,r.count]))}</details></section>`:'';
- return `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>季度账务复核</title><style>body{font:16px/1.6 "Microsoft YaHei",sans-serif;background:#f3f5f8;color:#172c45;margin:auto;max-width:1360px;padding:28px}h1,h2,h3{color:#153b5c}summary{cursor:pointer;font-weight:700;padding:12px}.card{background:white;border:1px solid #d9e1e9;border-radius:8px;padding:18px;margin:14px 0}.scroll{overflow:auto}table{border-collapse:collapse;min-width:100%;font-size:14px}td,th{border:1px solid #dce2e8;padding:8px 12px;text-align:left;vertical-align:top;white-space:pre-wrap;min-width:95px}th{background:#eaf0f6}.source{border-left:4px solid #008b8b;padding:8px 16px;background:#f4faf9;margin:16px 0}.muted{color:#5a6470;font-size:14px}article{border-top:1px solid #ddd;margin-top:22px}.notice{padding:14px;background:#fff1d6}a{color:#006c9c}</style><h1>${esc(bundle.accountSet.name)} · 季度账务复核</h1><p>${esc(bundle.periods[0])}至${esc(bundle.periods.at(-1))}　人民币，金额单位：元</p><p class="notice">重点核对原件表头、实际参数含义和适用条件。计算及账表勾稽由固定程序核对；有差额、未分类或缺资料的项目保持待处理。报告记录的是账簿状态，不代表已获人工批准或已向税局申报。</p>${sheetHtml.slice(0,sheetHtml.indexOf('<details'))}${issueHtml}<h2>规则与参数复核</h2>${cards||'<p class="notice">尚无可与当前账库关联的调用前字段映射，不能以账表平衡代替业务依据。</p>'}<h2>完整账表与核对明细</h2>${sheetHtml.slice(sheetHtml.indexOf('<details'))}<footer class="muted">本报告使用同一账簿读取快照；结转前余额由同一快照剔除本月实际损益结转重建。后台保留原件结构、字段映射、工具调用及版本记录；数据和规则适用性仍需复核。</footer></html>`;
+ return `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>季度账务复核</title><style>body{font:16px/1.6 "Microsoft YaHei",sans-serif;background:#f3f5f8;color:#172c45;margin:auto;max-width:1360px;padding:28px}h1,h2,h3{color:#153b5c}summary{cursor:pointer;font-weight:700;padding:12px}.card{background:white;border:1px solid #d9e1e9;border-radius:8px;padding:18px;margin:14px 0}.scroll{overflow:auto}table{border-collapse:collapse;min-width:100%;font-size:14px}td,th{border:1px solid #dce2e8;padding:8px 12px;text-align:left;vertical-align:top;white-space:pre-wrap;min-width:95px}th{background:#eaf0f6}.source{border-left:4px solid #008b8b;padding:8px 16px;background:#f4faf9;margin:16px 0}.muted{color:#5a6470;font-size:14px}article{border-top:1px solid #ddd;margin-top:22px}.notice{padding:14px;background:#fff1d6}a{color:#006c9c}</style><h1>${esc(bundle.accountSet.name)} · 季度账务复核</h1><p>${esc(bundle.periods[0])}至${esc(bundle.periods.at(-1))}　人民币，金额单位：元${bundle.traceVersion?'　追溯版本 '+esc(bundle.traceVersion):''}</p><p class="notice">重点核对原件表头、实际参数含义和适用条件。计算及账表勾稽由固定程序核对；有差额、未分类或缺资料的项目保持待处理。报告记录的是账簿状态，不代表已获人工批准或已向税局申报。</p>${sheetHtml.slice(0,sheetHtml.indexOf('<details'))}${issueHtml}<h2>规则与参数复核</h2>${cards||'<p class="notice">尚无可与当前账库关联的调用前字段映射，不能以账表平衡代替业务依据。</p>'}<h2>完整账表与核对明细</h2>${sheetHtml.slice(sheetHtml.indexOf('<details'))}<footer class="muted">本报告使用同一账簿读取快照；结转前余额由同一快照剔除本月实际损益结转重建。后台保留原件结构、字段映射、工具调用及版本记录；数据和规则适用性仍需复核。</footer></html>`;
 }
+function withQuarterTraceDb(binding, fn) {
+ assertRestoreOpenPath(binding.dbPath);
+ const db=new DatabaseSync(binding.dbPath);
+ try {
+  assertRestoreWritable(db);
+  db.exec('PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000');
+  const actual=db.prepare('SELECT instance_id FROM audit_database_instances WHERE is_active=1').get()?.instance_id;
+  if(actual!==binding.scope.databaseInstanceId)fail('finance_quarter_scope_changed','读取期间账库身份发生变化，请重新核对目标。');
+  return withReportTraceTransaction(db,()=>fn(db));
+ } finally { db.close(); }
+}
+
+const originalPosition = source => source.originalId && JSON.stringify([source.originalId, source.location]);
+
+function findCashLineClaims(entries, allocations, originalBasis) {
+ const fields = new Map();
+ for(const entry of entries){
+  const pointer='/entries/'+(entry.lineNo-1)+'/'+entry.field;
+  const matches=(originalBasis?.mappings??[]).filter(m=>m.inputPointer===pointer);
+  if(matches.length!==1||!matches[0].valueMatched||!['identity','import-amount'].includes(matches[0].transform))continue;
+  for(const source of matches[0].sources){
+   const key=originalPosition(source);
+   if(!key)continue;
+   if(!fields.has(key))fields.set(key,[]);
+   fields.get(key).push(entry);
+  }
+ }
+ const candidates=new Map(), claims=new Map();
+ for(const allocation of allocations){
+  const matches=allocation.sources.map(source=>fields.get(originalPosition(source)));
+  if(!matches.length||matches.some(lines=>lines?.length!==1))continue;
+  const cashLines=[...new Set(matches.map(([entry])=>entry))];
+  if(cashLines.reduce((sum,entry)=>sum+BigInt(entry.amountMinor),0n)!==storedCents(allocation.amount))continue;
+  candidates.set(allocation,cashLines);
+  for(const entry of cashLines)claims.set(entry,(claims.get(entry)??0)+1);
+ }
+ return new Map([...candidates].filter(([,entries])=>entries.every(entry=>claims.get(entry)===1)));
+}
+
+function recordQuarterCashFlows(record, month, sourceTransactions, lines, root, lookupBasis) {
+ const byDirection=Map.groupBy(sourceTransactions.filter(t=>t.status==='classified'),t=>t.voucherId+':'+t.direction);
+ for(const transactions of byDirection.values()){
+  const entries=transactions[0].cashEntries;
+  const allocations=transactions.map(t=>({...t,sources:t.sources.map(source=>traceSource(source,root))}));
+  const byItem=Map.groupBy(allocations,t=>t.item);
+  const claims=byItem.size>1&&entries.length>1 ? findCashLineClaims(entries,allocations,lookupBasis(transactions[0].voucherId)) : new Map();
+  const claimedEntries=new Set([...claims.values()].flat());
+  const available=entries.filter(entry=>!claimedEntries.has(entry));
+  const pending=allocations.filter(part=>!claims.has(part));
+  const amountOf=rows=>rows.reduce((sum,t)=>sum+storedCents(t.amount),0n);
+  // 已归属的分录从候选扣除。剩余金额只属于一个项目且对平时，可以按剩余分录归集。
+  const residualItem=claimedEntries.size&&pending.length&&pending.every(t=>t.item===pending[0].item)
+   &&amountOf(pending)===available.reduce((sum,entry)=>sum+BigInt(entry.amountMinor),0n) ? pending[0].item : null;
+  for(const [item,parts] of byItem){
+   const rowKey='quarter:line:'+lines.get(item), {voucherId,direction,original}=parts[0];
+   const emit=(entry,amount,adopted,method,cashEntries=entries)=>{
+    const basis={
+     direction,original:yuan(original),cashEntries,sources:adopted.flatMap(t=>t.sources),method,
+     reason:adopted.length===1?adopted[0].reason:null, reasons:adopted.map(t=>t.reason),
+     operands:{directionTotal:yuan(original),classifiedParts:adopted.map(t=>yuan(storedCents(t.amount)))},
+     attribution:entry?'identified':'unresolved',
+     ...(entry?{lineNo:entry.lineNo,field:entry.field,accountCode:entry.code}:{}),
+    };
+    record(rowKey,month,{voucherId,entryId:entry?.entryId,amount,basis});
+   };
+   if(byItem.size===1){
+    for(const entry of entries)emit(entry,BigInt(entry.amountMinor),parts,'该格分类覆盖同方向全部现金分录');
+   }else if(entries.length===1){
+    emit(entries[0],amountOf(parts),parts,'同方向仅一条现金分录');
+   }else{
+    const unresolved=[];
+    for(const part of parts){
+     const matched=claims.get(part);
+     if(!matched){unresolved.push(part);continue;}
+     for(const entry of matched)emit(entry,BigInt(entry.amountMinor),[part],'分类金额和分录金额采用同版原件的同一字段');
+    }
+    if(unresolved.length&&item===residualItem){
+     for(const entry of available)emit(entry,BigInt(entry.amountMinor),unresolved,'扣除已归属分录后，该格覆盖剩余现金分录',available);
+    }else if(unresolved.length)emit(null,amountOf(unresolved),unresolved,'按当时记录的分类金额归集',available);
+   }
+  }
+ }
+}
+
+function publishQuarterTrace(binding, bundle, trace, plans) {
+ withQuarterTraceDb(binding, db => {
+  const current=db.prepare('SELECT id FROM report_trace_versions WHERE version=? AND account_set_id=? AND period=? AND reports IS NULL')
+    .get(trace.version,binding.scope.accountSetId,binding.scope.period);
+  if(current?.id!==trace.id)fail('finance_quarter_scope_changed','季度追溯快照不存在或账套不匹配。');
+  const root=trustedSourceRootForTrace(db,binding.scope.accountSetId,process.env.FINANCE_SOURCE_ROOT);
+  const record=traceFlowRecorder(db,trace.id);
+  const lines=new Map(SMALL_CASH_FLOW_ITEMS.map(([label],i)=>[label,i+1]));
+  const readBasis=db.prepare('SELECT basis FROM report_trace_vouchers WHERE snapshot_id=? AND voucher_id=?');
+  const lookupBasis=voucherId=>JSON.parse(readBasis.get(trace.id,voucherId)?.basis??'null');
+  for(const month of bundle.cashFlow.months){
+   recordQuarterCashFlows(record,month.period,month.transactions??[],lines,root,lookupBasis);
+  }
+  const cashCodes=weightsOf(bundle.accounts.map(a=>a.code).filter(isQuarterCashAccount));
+  finalizeTraceVersion(db,trace.id,quarterTraceSheets(bundle,plans,cashCodes));
+ });
+}
+
 export async function buildQuarterReview({target,dbPath=process.env.FINANCE_DATABASE_PATH,auditDir=financeAuditDirectory(),outputDir=process.env.FINANCE_REPORT_DIR??join(auditDir,'reports')}={}){
  if(!/^202[67]-(03|06|09|12)$/.test(target?.period??''))fail('finance_quarter_period_invalid','请选择季度结束月份。');
  const binding=resolveDirectFinanceTarget(target,dbPath),worker=join(dirname(fileURLToPath(import.meta.url)),'quarter-review-worker.mjs');
- const snapshot=JSON.parse(execFileSync(process.execPath,[worker,binding.dbPath,String(target.accountSetId),target.period],{env:{...process.env,NODE_NO_WARNINGS:'1'},encoding:'utf8',maxBuffer:32*1024*1024,windowsHide:true,timeout:30000}));
+ const traceVersion=randomUUID();
+ try {
+ const {trace,plans,...snapshot}=JSON.parse(execFileSync(process.execPath,[worker,binding.dbPath,String(target.accountSetId),target.period,traceVersion],{env:{...process.env,NODE_NO_WARNINGS:'1'},encoding:'utf8',maxBuffer:64*1024*1024,windowsHide:true,timeout:60000}));
  if(JSON.stringify(snapshot.scope)!==JSON.stringify(binding.scope)){
   if(Object.keys(binding.scope).some(k=>snapshot.scope[k]!==binding.scope[k]))fail('finance_quarter_scope_changed','读取期间账库身份发生变化，请重新核对目标。');
  }
@@ -149,9 +258,17 @@ export async function buildQuarterReview({target,dbPath=process.env.FINANCE_DATA
  checks.push({label:'业务原件完整性与规则适用',status:'待人工复核',reason:'逐值匹配及账表勾稽无法证明资料真实完整，也不能替代字段含义和规则适用判断。'});
  checks.push({label:'现金流分类政策确认',status:cashFlow.classificationPolicy.status,reason:cashFlow.classificationPolicy.reason});
  if(omitted)checks.push({label:'后台记录覆盖',status:'未完成',reason:'调用记录超过本次扫描上限。'});
- const bundle={...snapshot,version:'chinese-quarter-review/1',snapshotVersion:snapshot.version,generatedAt:new Date().toISOString(),evidenceGroups:groups,businessIssues,cashFlow,checks,sheets:makeSheets(snapshot,groups,cashFlow,checks,businessIssues),review:{approved:false,submittable:false,unresolved:checks.filter(c=>c.status!=='通过').length}};
+ const bundle={...snapshot,traceVersion,version:'chinese-quarter-review/1',snapshotVersion:snapshot.version,generatedAt:new Date().toISOString(),evidenceGroups:groups,businessIssues,cashFlow,checks,sheets:makeSheets(snapshot,groups,cashFlow,checks,businessIssues),review:{approved:false,submittable:false,unresolved:checks.filter(c=>c.status!=='通过').length}};
  const root=directory(outputDir),folder=join(root,new Date().toISOString().replace(/[-:.]/g,'')+'_'+randomUUID());mkdirSync(folder);
  const bundleRef=join(folder,'账表数据.json'),reportRef=join(folder,'季度账务复核.html'),bundleData=Buffer.from(JSON.stringify(bundle,null,2)+'\n'),bundleSha256=sha(bundleData),bundleBytes=bundleData.length;writeFileSync(bundleRef,bundleData,{flag:'wx',mode:0o600});writeFileSync(reportRef,renderQuarterReview(bundle),{flag:'wx',mode:0o600});
+ publishQuarterTrace(binding,bundle,trace,plans);
  annotateFinanceCall({scope:binding.scope,configuredTarget:{databasePath:binding.dbPath,accountSetId:target.accountSetId},artifactRefs:[reportRef,bundleRef],codeDigest:sha(readFileSync(fileURLToPath(import.meta.url)))});
- return {version:'chinese-quarter-review-result/1',reportRef,bundleRef,bundleSha256,bundleBytes,summary:{报告:'季度账务复核',期间:`${snapshot.periods[0]}至${snapshot.periods[2]}`,工作表数量:bundle.sheets.length,待核对项目:bundle.review.unresolved,状态:'待人工复核',已提交申报:false},snapshotDigest:snapshot.snapshotDigest};
+ return {version:'chinese-quarter-review-result/1',traceVersion,reportRef,bundleRef,bundleSha256,bundleBytes,summary:{报告:'季度账务复核',期间:`${snapshot.periods[0]}至${snapshot.periods[2]}`,工作表数量:bundle.sheets.length,待核对项目:bundle.review.unresolved,状态:'待人工复核',已提交申报:false},snapshotDigest:snapshot.snapshotDigest};
+ } catch (error) {
+  try {
+   withQuarterTraceDb(binding,db=>db.prepare('DELETE FROM report_trace_versions WHERE account_set_id=? AND version=? AND reports IS NULL')
+    .run(binding.scope.accountSetId,traceVersion));
+  } catch { /* 仍保留出表的原始错误。未完成的版本对查询不可见。 */ }
+  throw error;
+ }
 }

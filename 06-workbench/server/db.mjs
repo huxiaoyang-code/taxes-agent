@@ -3,7 +3,8 @@ import { assertRestoreOpenPath, assertRestoreWritable } from './local-restore-co
 import { DatabaseSync } from "node:sqlite";
 import { dirname, join, isAbsolute } from "node:path";
 import { fileURLToPath } from "node:url";
-import { mkdirSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
+import { installReportTrace } from './report-trace-schema.mjs';
 import { ensureImportSchema } from "./import-storage.mjs";
 import { assertOpenedDatabaseClaimsMatch } from "./database-open-guard.mjs";
 
@@ -11,14 +12,16 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 // 隔离年度 worker 使用显式的进程级只读模式；
 // 此模式不创建目录/数据库，也不调用安装器或迁移。
 const DATABASE_MODE = process.env.WORKBENCH_DATABASE_MODE ?? 'readwrite';
-if (!['readwrite', 'readonly'].includes(DATABASE_MODE)) throw Object.assign(new Error('database_mode_invalid'), { code: 'database_mode_invalid' });
+if (!['readwrite', 'readonly', 'report-capture'].includes(DATABASE_MODE)) throw Object.assign(new Error('database_mode_invalid'), { code: 'database_mode_invalid' });
 const READ_ONLY = DATABASE_MODE === 'readonly';
-if (READ_ONLY && (!process.env.WORKBENCH_DATA_DIR || !isAbsolute(process.env.WORKBENCH_DATA_DIR))) throw Object.assign(new Error('readonly_data_dir_required'), { code: 'readonly_data_dir_required' });
+const EXISTING_ONLY = READ_ONLY || DATABASE_MODE === 'report-capture';
+if (EXISTING_ONLY && (!process.env.WORKBENCH_DATA_DIR || !isAbsolute(process.env.WORKBENCH_DATA_DIR))) throw Object.assign(new Error('readonly_data_dir_required'), { code: 'readonly_data_dir_required' });
 const DATA_DIR = process.env.WORKBENCH_DATA_DIR || join(__dirname, "..", "data");
 assertRestoreOpenPath(join(DATA_DIR,'workbench.db'));
-if (!READ_ONLY) mkdirSync(DATA_DIR, { recursive: true });
+if (!EXISTING_ONLY) mkdirSync(DATA_DIR, { recursive: true });
 
 const DB_FILE = join(DATA_DIR, "workbench.db");
+if (EXISTING_ONLY && !existsSync(DB_FILE)) throw Object.assign(new Error('readonly_database_not_ready'), { code: 'readonly_database_not_ready' });
 export const db = READ_ONLY ? new DatabaseSync(DB_FILE, { readOnly: true }) : new DatabaseSync(DB_FILE);
 
 // 初始化钩子（**必须**在任何核心 DDL、`journal_mode = WAL` 与导入结构迁移写之前）：
@@ -40,9 +43,9 @@ try {
   throw error;
 }
 
-if (READ_ONLY) {
+if (EXISTING_ONLY) {
   try {
-    db.exec('PRAGMA query_only=ON; PRAGMA foreign_keys=ON');
+    db.exec(READ_ONLY ? 'PRAGMA query_only=ON; PRAGMA foreign_keys=ON' : 'PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000');
     // 要求完整的当前核心 DDL 以及 v4 资产、v5 profile 字段。
     // 版本记录不能代替缺失字段，因为部分业务读取器
     // 为了兼容旧证据，会有意对缺失值使用默认值。
@@ -75,7 +78,7 @@ if (READ_ONLY) {
   }
 }
 
-if (!READ_ONLY) {
+if (!EXISTING_ONLY) {
 db.exec(`
 PRAGMA journal_mode = WAL;
 PRAGMA foreign_keys = ON;
@@ -181,17 +184,19 @@ if (!voucherCols.includes("kind")) {
 // 先产生一致备份，再把新增结构放进迁移事务（见 import-storage.mjs）；
 // 每次真正升级都重新备份，启动时版本已达目标则不备份；迁移失败整体回滚并抛 migration_failed。
 }
-export const importSchema = READ_ONLY
+export const importSchema = EXISTING_ONLY
   ? Object.freeze({ from: 5, to: 5, version: 5, migrated: false, readOnly: true })
   : ensureImportSchema(db, { dataDir: DATA_DIR });
 
 // 模块就绪只等待一次；全部会计与导入导出函数仍保持同步。
-if (!READ_ONLY) try {
+if (DATABASE_MODE === 'report-capture') installReportTrace(db);
+if (!EXISTING_ONLY) try {
   const { installAuditSchema } = await import('./local-audit-storage.mjs');
   const { installBatchSchema } = await import('./local-batch-storage.mjs');
   const { randomUUID } = await import('node:crypto');
   await installAuditSchema(db,{dbPath:DB_FILE,outDir:join(DATA_DIR,`audit-install-${randomUUID()}`)});
   await installBatchSchema(db,{dbPath:DB_FILE,outDir:join(DATA_DIR,`batch-${randomUUID()}`)});
+  installReportTrace(db);
   // 已核对的原件流水逐行占用；与纠错记账在同一数据库事务增删。历史账库首次启用时为空。
   db.exec(`CREATE TABLE IF NOT EXISTS voucher_correction_claims (
     account_set_id INTEGER NOT NULL REFERENCES account_sets(id) ON DELETE CASCADE,

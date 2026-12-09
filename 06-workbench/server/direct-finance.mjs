@@ -112,6 +112,7 @@ export async function callDirectFinanceTool(name,args,options={}){
  if(name==='finance_prebook_review'){const {runPrebookReview}=await import('./finance-prebook.mjs');return runPrebookReview(args);}
  if(name==='finance_calculation_run'){const {runFinanceCalculation}=await import('./finance-calculation.mjs');return runFinanceCalculation(args);}
  if(name==='finance_workpaper_details')return workpaperDetails(args);
+ if(name==='finance_report_trace'){const {callReportTrace}=await import('./direct-report-trace.mjs');return callReportTrace(args);}
  if(name==='finance_quarter_review'){const {buildQuarterReview}=await import('./quarter-review.mjs');return buildQuarterReview({target:args.target});}
  if(name==='finance_tax_summary_calculate')return callFinanceTaxSummaryCalculate(args);
  if(name==='finance_record_contract')return args.recordType==='baseline'?baselineMaterialContract():args.recordType==='prebook'?prebookContract():args.recordType==='tax_summary'?financeSummaryContract():directRecordContract(args.recordType);

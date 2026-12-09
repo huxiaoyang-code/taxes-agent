@@ -8,6 +8,8 @@ import { extname, join, dirname, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import * as A from "./accounting.mjs";
 import { getImportBatch, importIncremental } from "./import-incremental.mjs";
+import { serveReportTrace } from './report-trace-http.mjs';
+import { withLegacyImportPathSources } from './legacy-import-trace.mjs';
 import { buildOfficeExport } from "./report-office-export.mjs";
 import { listTaxReportTemplates, assessTaxReportReadiness, buildTaxReportExport } from "./tax-report-format.mjs";
 import { listAccountingProfiles } from "./accounting-profiles.mjs";
@@ -34,10 +36,21 @@ const json = (res, code, data) => {
     "content-length": Buffer.byteLength(body), "cache-control": "no-store", "x-content-type-options": "nosniff" });
   res.end(body);
 };
-const readBody = (req) => new Promise((resolve, reject) => {
-  let b = "";
-  req.on("data", (c) => { b += c; if (b.length > 5e6) reject(new Error("body_too_large")); });
-  req.on("end", () => { try { resolve(b ? JSON.parse(b) : {}); } catch { reject(new Error("invalid_json")); } });
+const readBody = (req, maxLength = 5e6) => new Promise((resolve, reject) => {
+  let b = "", oversized = false;
+  req.setEncoding("utf8");
+  req.on("data", (c) => {
+    if (oversized) return;
+    if (b.length + c.length > maxLength) {
+      oversized = true;
+      b = "";
+      reject(new Error("body_too_large"));
+    } else b += c;
+  });
+  req.on("end", () => {
+    if (oversized) return;
+    try { resolve(b ? JSON.parse(b) : {}); } catch { reject(new Error("invalid_json")); }
+  });
   req.on("error", reject);
 });
 
@@ -89,6 +102,7 @@ const AUX_IMPORT_CODES = new Set("aux_import_busy aux_import_failed account_set_
 async function api(req, res, url, m) {
   const p = url.pathname;
   let match;
+  if (serveReportTrace({ req, res, url, db, sendJson: json, attachmentName })) return;
 
   if (p === "/api/business-baseline/materials") {
     if(m!=="POST")return json(res,405,{error:'method_not_allowed'});
@@ -175,7 +189,9 @@ async function api(req, res, url, m) {
   if ((match = p.match(/^\/api\/account-sets\/(\d+)\/vouchers$/))) {
     const id = +match[1];
     if (m === "GET") return json(res, 200, A.listVouchers(id, { period: url.searchParams.get("period") || undefined,
-      status: url.searchParams.get("status") || undefined }));
+      status: url.searchParams.get("status") || undefined,
+      limit: url.searchParams.has('limit') ? Number(url.searchParams.get('limit')) : undefined,
+      offset: url.searchParams.has('offset') ? Number(url.searchParams.get('offset')) : undefined }));
     if (m === "POST") return json(res, 201, A.createVoucher(id, await readBody(req)));
   }
   if ((match = p.match(/^\/api\/account-sets\/(\d+)\/vouchers\/(\d+)(?:\/(post|unpost))?$/))) {
@@ -294,13 +310,13 @@ async function api(req, res, url, m) {
     return json(res, 200, A.listDepreciationRuns(+match[1], { period: url.searchParams.get("period") || undefined }));
   }
   if (p === "/api/import/parse" && m === "POST") {
-    const b = await readBody(req);
-    const payload = A.resolveLegacyImportPayload({texts:b.texts,files:b.files,encoding:b.encoding,meta:b.meta})
+    const b = await readBody(req, 20e6);
+    const payload = A.resolveLegacyImportPayload({texts:b.texts,files:b.files,fileNames:b.fileNames,encoding:b.encoding,meta:b.meta})
       ?? A.parseImportTexts({}, b.meta || {});
     return json(res, 200, { payload, validation: A.validateImportPayload(payload, { enterprise: b.enterprise, profileId: b.profileId }) });
   }
   if (p === "/api/import/account-set" && m === "POST") {
-    const b = await readBody(req);
+    const b = await readBody(req, 20e6);
     // 与 MCP 一致：默认预检，只有显式 dryRun=false 才正式落库。
     return json(res, 201, A.importAccountSet(A.resolveLegacyImportPayload(b) ?? b,
       { dryRun: b.dryRun !== false, enterprise: b.enterprise, profileId: b.profileId }));
@@ -311,7 +327,7 @@ async function api(req, res, url, m) {
   // 增量导入（LOCAL-01）：稳定来源 / 企业身份 + 批次幂等 + 来源凭证去重 / 冲突。
   // 与旧导入一致：默认 dryRun=true，只有显式 dryRun=false 才落库。
   if (p === "/api/import/incremental" && m === "POST") {
-    const b = await readBody(req);
+    const b = await readBody(req, 20e6);
     const payload = A.resolveLegacyImportPayload(b);
     try {
       const result = importIncremental({
@@ -414,6 +430,10 @@ async function api(req, res, url, m) {
     }
     try {
       if(name.startsWith('bank_')&&body?.draftRef){try{res.setHeader('X-Workbench-Operation-Id',bankLocalDrafts.operationIdFor(body.accountSetId,body.draftRef,name));}catch(error){if(!(error instanceof BankDraftError))throw error;}}
+      if (name === 'legacy_book_import' || name === 'book_import_incremental') {
+        const { legacyImportPathSources, ...args } = body;
+        return json(res, 200, await withLegacyImportPathSources(legacyImportPathSources, () => callAgentModelTool(name, args)));
+      }
       return json(res, 200, await callAgentModelTool(name, body));
     } catch {
       // 投影层之外的意外异常：固定码，绝不把 message / details / stack 带回模型通道。

@@ -1,5 +1,7 @@
 // 内部报表下载；读取已有账簿不代表完整性认证或申报认证。
-import { db } from "./db.mjs";
+import { db, importSchema } from "./db.mjs";
+import { captureTraceJournal, finalizeTraceVersion, STATEMENT_KINDS, traceFlowRecorder, withReportTraceTransaction } from './report-trace-storage.mjs';
+import { createReportTraceObserver, monthlyTraceSheet } from './report-trace-plans.mjs';
 import { storedCents, centsToNumber, formatCents } from "./money.mjs";
 import { balanceReviewSource } from "./accounting-report-rules.mjs";
 import { balanceSheet, incomeStatement, cashFlowStatement, accountSetProfile } from "./accounting.mjs";
@@ -118,10 +120,10 @@ export function incomeExportRows(data) {
 }
 
 // 现金流是期间流量，累加每月已有分类，不能相加现金余额。
-function yearCashFlow(setId, period, yearStart) {
+function yearCashFlow(setId, period, yearStart, trace) {
   const months = [];
   for (let month = Number(yearStart.slice(5)); month <= Number(period.slice(5)); month++) {
-    months.push(cashFlowStatement(setId, `${period.slice(0, 4)}-${String(month).padStart(2, "0")}`));
+    months.push(cashFlowStatement(setId, `${period.slice(0, 4)}-${String(month).padStart(2, "0")}`, trace));
   }
   const result = { period, method: months[0].method, accountingContext: months[0].accountingContext, reportStatus: aggregateStatus(months.map(month => month.reportStatus)) };
   for (const category of ["operating", "investing", "financing"]) {
@@ -156,7 +158,7 @@ function requireFiniteNumbers(value, field = "report") {
   }
 }
 
-function toCsv(report) {
+function toCsv(report, traceInFile) {
   const rows = [
     ["报表", TITLES[report.kind]], ["账套", report.accountSet.name], ["账套ID", String(report.accountSet.id)],
     ["期间", report.period], ["期间状态", report.scope.periodStatus], ["会计准则（账套登记值）", report.accountSet.accountingStandard],
@@ -166,6 +168,7 @@ function toCsv(report) {
     ["数据范围", "仅已过账凭证及建账期初"], ["本年累计起点", report.scope.yearStart],
     ["无期初金额且无已过账记录", report.dataStatus.empty], ["数据完整性", "未核实"], ["可申报文件", false],
   ];
+  if (traceInFile && report.traceVersion) rows.push(['追溯版本', report.traceVersion]);
   for (const diagnostic of report.reportStatus.diagnostics) rows.push(["映射诊断", diagnostic.code, diagnostic.reportKind]);
   for (const warning of report.warnings) rows.push(["限制", warning.code, warning.message]);
   rows.push([], ["试算口径", "借方", "贷方", "差额", "平衡"]);
@@ -225,7 +228,14 @@ function balanceReviewWarnings(statement, window) {
 }
 
 /** 生成本机内部 CSV 下载，不写记账数据。 */
-export function buildReportExport(setId, options = {}) {
+export function buildReportExport(setId, options = {}, { observer, capture = true, version, traceInFile = true, deferPublish = false } = {}) {
+  if (!capture || observer || importSchema.readOnly || !STATEMENT_KINDS.includes(options?.kind)) {
+    return generateReportExport(setId, options, { observer, version, traceInFile });
+  }
+  return withReportTraceTransaction(db, () => generateReportExport(setId, options, { capture: true, traceInFile, deferPublish }));
+}
+
+function generateReportExport(setId, options, { observer, capture, version, traceInFile, deferPublish }) {
   if (!options || typeof options !== "object" || Array.isArray(options)) fail("report_options_invalid");
   const { kind, period, format = "csv", code } = options;
   if (!KINDS.includes(kind)) fail("report_kind_unsupported", { supported: KINDS });
@@ -239,6 +249,8 @@ export function buildReportExport(setId, options = {}) {
   if (period < accountSet.start_period) fail("period_before_start", { period, startPeriod: accountSet.start_period });
   const registered = one("SELECT status FROM periods WHERE account_set_id=? AND period=?", id, period);
   if (!registered) fail("period_not_registered", { period });
+  const snapshot = capture ? captureTraceJournal(db, id, 'monthly', period) : null;
+  const trace = observer ?? (snapshot && createReportTraceObserver(traceFlowRecorder(db, snapshot.id)));
   const accounts = all("SELECT code,name,category,direction FROM accounts WHERE account_set_id=? ORDER BY code", id);
   let account;
   if (kind === "ledger") {
@@ -270,14 +282,14 @@ export function buildReportExport(setId, options = {}) {
   if (kind === "trial-balance") report.data = trial;
   if (kind === "ledger") report.data = buildLedger(id, period, account, trial);
   if (kind === "balance-sheet") {
-    report.data = { ...balanceSheet(id, period), opening: balanceSheet(id, previousPeriod(period)) };
+    report.data = { ...balanceSheet(id, period, trace), opening: balanceSheet(id, previousPeriod(period), trace) };
     report.warnings = report.warnings.concat(balanceReviewWarnings(report.data.opening, "期间期初"), balanceReviewWarnings(report.data, "期末"));
     report.checks.balanceSheet = report.data.balanced;
     report.checks.balanceSheetOpening = report.data.opening.balanced;
   }
-  if (kind === "income-statement") report.data = incomeStatement(id, period);
+  if (kind === "income-statement") report.data = incomeStatement(id, period, trace);
   if (kind === "cash-flow-statement") {
-    report.data = { ...cashFlowStatement(id, period), ytd: yearCashFlow(id, period, yearStart) };
+    report.data = { ...cashFlowStatement(id, period, trace), ytd: yearCashFlow(id, period, yearStart, trace) };
     report.checks.cashFlow = report.data.reconciles;
     report.checks.cashFlowYtd = report.data.ytd.reconciles;
     report.checks.indirectIndependent = false;
@@ -296,7 +308,26 @@ export function buildReportExport(setId, options = {}) {
     if (report.reportStatus.partialValues) report.warnings.push({ code: "report_partial_values", message: "本报表存在待核项目。已按账面列入的异常余额与未列入合计的金额见相应诊断。" });
   }
   // JSON 会静默把 Infinity/NaN 转为 null；输出任何文件前先拒绝损坏金额。
+  let pendingTrace;
+  if (snapshot) {
+    const sheets = [monthlyTraceSheet(report, trace)];
+    if (deferPublish) {
+      // 办公文件在异步渲染完成前不发布。快照始终沿用生成原表时冻结的账簿。
+      pendingTrace = {
+        publish: () => withReportTraceTransaction(db, () => {
+          if (!db.prepare('SELECT 1 FROM report_trace_versions WHERE id=? AND version=? AND reports IS NULL')
+            .get(snapshot.id, snapshot.version)) fail('report_trace_version_not_found');
+          finalizeTraceVersion(db, snapshot.id, sheets);
+        }),
+        discard: () => withReportTraceTransaction(db, () => db.prepare(
+          'DELETE FROM report_trace_versions WHERE id=? AND version=? AND reports IS NULL'
+        ).run(snapshot.id, snapshot.version)),
+      };
+    } else finalizeTraceVersion(db, snapshot.id, sheets);
+    report.traceVersion = snapshot.version;
+  } else if (version) report.traceVersion = version;
   requireFiniteNumbers(report);
   const suffix = account ? `-${account.code.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 64)}` : "";
-  return { filename: `${kind}-${id}-${period}${suffix}.csv`, contentType: "text/csv; charset=utf-8", body: toCsv(report), report };
+  return { filename: `${kind}-${id}-${period}${suffix}.csv`, contentType: "text/csv; charset=utf-8",
+    body: toCsv(report, traceInFile), report, ...(pendingTrace && { pendingTrace }) };
 }

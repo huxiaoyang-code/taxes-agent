@@ -49,6 +49,11 @@ const snapshot = () => Object.fromEntries(db.prepare("SELECT name FROM sqlite_ma
   return [name, db.prepare(`SELECT * FROM "${name}" ORDER BY rowid`).all()];
 }));
 const beforeReads = snapshot();
+const traceTables = new Set(['report_trace_versions', 'report_trace_vouchers', 'report_trace_entries',
+  'report_trace_openings', 'report_trace_accounts', 'report_trace_originals', 'report_trace_flows']);
+const statements = new Set(['balance-sheet', 'income-statement', 'cash-flow-statement']);
+const versionRows = () => db.prepare('SELECT * FROM report_trace_versions ORDER BY id').all();
+const generatedIds = new Set();
 let child, exited, closed, exitObserved, closeObserved, spawnError, base;
 async function bounded(promise, milliseconds, label) {
   let timer;
@@ -61,7 +66,8 @@ async function bounded(promise, milliseconds, label) {
 
 before(async () => {
   child = spawn(process.execPath, [join(dirname(fileURLToPath(import.meta.url)), "../server/server.mjs")], {
-    env: { ...process.env, PORT: "0", WORKBENCH_DATA_DIR: directory }, stdio: ["ignore", "pipe", "pipe"],
+    env: { ...process.env, PORT: "0", WORKBENCH_DATA_DIR: directory, REPORT_PDF_FONT: join(directory, 'missing-font.ttf') },
+    stdio: ["ignore", "pipe", "pipe"],
   });
   exited = new Promise((resolve) => child.once("exit", (code, signal) => {
     exitObserved = { code, signal }; resolve(exitObserved);
@@ -103,7 +109,13 @@ after(async () => {
       assert.ok(exitObserved && closeObserved, "Server must emit both real exit and close");
       assert.deepEqual(closeObserved, exitObserved);
     }
-    assert.deepEqual(snapshot(), beforeReads, "All successful/failed downloads must leave every database row unchanged");
+    const afterReads = snapshot(), unchanged = { ...afterReads };
+    for (const [table, records] of Object.entries(afterReads)) {
+      if (!traceTables.has(table)) continue;
+      unchanged[table] = records.filter(row => !generatedIds.has(table === 'report_trace_versions' ? row.id : row.snapshot_id));
+    }
+    assert.deepEqual(unchanged, beforeReads, "导出只可添加经核验的追溯版本及其专属明细");
+    assert.deepEqual(versionRows().map(v => v.id), [...generatedIds]);
   } finally {
     db.close();
     console.log(`Synthetic HTTP lifecycle: ${JSON.stringify({ exit: exitObserved ?? null, close: closeObserved ?? null, dbClosed: true })}`);
@@ -114,6 +126,7 @@ after(async () => {
 const path = (kind, query = "period=2026-01", id = set.id) => `/api/account-sets/${id}/reports/${kind}/export?${query}`;
 const request = (url, options) => fetch(base + url, { signal: AbortSignal.timeout(10000), ...options });
 async function expectError(url, code, status = 400, method = "GET") {
+  const before = snapshot();
   const response = await request(url, { method });
   assert.equal(response.status, status);
   assert.match(response.headers.get("content-type"), /^application\/json/);
@@ -123,7 +136,22 @@ async function expectError(url, code, status = 400, method = "GET") {
   assert.equal(body.error, code);
   assert.equal(typeof body.message, "string");
   assert.ok(Object.hasOwn(body, "details"));
+  assert.deepEqual(snapshot(), before, "失败请求不改变账务或追溯版本");
   return response;
+}
+
+function assertGeneration(before, kind, id, period = '2026-01') {
+  const now = versionRows();
+  assert.deepEqual(now.slice(0, before.length), before);
+  assert.equal(now.length, before.length + Number(statements.has(kind)));
+  if (!statements.has(kind)) return;
+  const added = now.at(-1);
+  assert.equal(added.account_set_id, id);
+  assert.equal(added.period, period);
+  assert.equal(added.edition, 'monthly');
+  assert.deepEqual(JSON.parse(added.reports).map(sheet => sheet.kind), [kind]);
+  generatedIds.add(added.id);
+  return added.version;
 }
 
 // 用独立 RFC4180 读取器读取实际下载字节，不用生产 CSV/DTO 解析器。
@@ -149,6 +177,7 @@ for (const { id, profile } of metadataSets) {
     ["balance-sheet", "资产负债表"], ["income-statement", "利润表"], ["cash-flow-statement", "现金流量表"],
     ["trial-balance", "科目余额表"], ["ledger", "明细账"],
   ]) test(`${profile}/${kind}: real CSV attachment has one CNY/yuan pair and independent amounts`, async () => {
+    const before = versionRows();
     const response = await request(path(kind, `period=2026-01${kind === "ledger" ? "&code=1002" : ""}`, id));
     assert.equal(response.status, 200);
     assert.match(response.headers.get("content-type"), /^text\/csv;\s*charset=utf-8$/i);
@@ -164,6 +193,8 @@ for (const { id, profile } of metadataSets) {
     assert.ok(csv.endsWith("\r\n"));
     assert.doesNotMatch(csv.replaceAll("\r\n", ""), /[\r\n]/);
     const rows = csvRows(csv);
+    const version = assertGeneration(before, kind, id);
+    assert.deepEqual(rows.filter(row => row[0] === '追溯版本'), version ? [['追溯版本', version]] : []);
     for (const expected of [["币种", "人民币(CNY)"], ["金额单位", "元"], ["报表", title], ["期间", "2026-01"], ["持久profile", profile]])
       assert.deepEqual(rows.filter(row => row[0] === expected[0]), [expected]);
     const row = (label, column = 0, length) => rows.find(item => item[column] === label && (length === undefined || item.length === length));
@@ -191,6 +222,7 @@ for (const { id, profile } of metadataSets) {
 
 for (const kind of ["trial-balance", "balance-sheet", "income-statement", "cash-flow-statement", "ledger"]) {
   test(`${kind}: closed-period CSV downloads with BOM, Chinese, safe headers`, async () => {
+    const before = versionRows();
     const response = await request(path(kind, `period=2026-01${kind === "ledger" ? "&code=1002" : ""}`));
     assert.equal(response.status, 200);
     assert.match(response.headers.get("content-type"), /^text\/csv;\s*charset=utf-8$/i);
@@ -206,6 +238,7 @@ for (const kind of ["trial-balance", "balance-sheet", "income-statement", "cash-
     assert.equal(+response.headers.get("content-length"), bytes.length);
     assert.match(bytes.toString("utf8"), /合成中文公司/);
     assert.match(bytes.toString("utf8"), /2026-01/);
+    assertGeneration(before, kind, set.id);
   });
 }
 
@@ -315,6 +348,36 @@ test("download route serves the office format as a real XLSX attachment", async 
   assert.equal(+response.headers.get("content-length"), bytes.length);
   assert.equal(bytes.subarray(0, 2).toString("latin1"), "PK");
   assert.deepEqual([...bytes.subarray(2, 4)], [3, 4]);
+});
+
+test('财务报表预览及 XLSX 各发布一版，查询与失败渲染不修改账务和追溯版本', async () => {
+  const beforePreview = versionRows();
+  const preview = await request(path('balance-sheet').replace('/export?', '/export-data?'));
+  assert.equal(preview.status, 200);
+  const { traceVersion } = await preview.json();
+  assert.equal(traceVersion, assertGeneration(beforePreview, 'balance-sheet', set.id));
+  const beforeWorkbook = versionRows();
+  const workbook = await request(path('balance-sheet', 'period=2026-01&format=xlsx'));
+  assert.equal(workbook.status, 200);
+  assert.deepEqual([...new Uint8Array(await workbook.arrayBuffer()).slice(0, 4)], [80, 75, 3, 4]);
+  assert.notEqual(assertGeneration(beforeWorkbook, 'balance-sheet', set.id), traceVersion);
+
+  const beforeQueries = snapshot();
+  const prefix = `/api/account-sets/${set.id}/report-trace/`;
+  for (let i = 0; i < 2; i++) {
+    const listed = await request(prefix + 'versions?period=2026-01&kind=balance-sheet');
+    assert.ok((await listed.json()).some(item => item.version === traceVersion));
+    const grid = await request(prefix + 'grid?version=' + traceVersion);
+    assert.equal((await grid.json()).version, traceVersion);
+    const cell = await request(prefix + 'cell?kind=balance-sheet&row=cash&column=closing&version=' + traceVersion);
+    const { reportAmount, sum, difference } = await cell.json();
+    assert.deepEqual([reportAmount, sum, difference], ['1200.00', '1200.00', '0.00']);
+  }
+  const missing = await request(prefix + 'cell?kind=balance-sheet&row=missing&column=closing&version=' + traceVersion);
+  assert.equal(missing.status, 404);
+  assert.equal((await missing.json()).error, 'report_trace_cell_not_found');
+  assert.deepEqual(snapshot(), beforeQueries);
+  await expectError(path('balance-sheet', 'period=2026-01&format=pdf'), 'pdf_font_unavailable', 500);
 });
 
 const taxQuery = "period=2026-01&region=CN-FJ&templateId=cn-small-enterprise-2011-balance-sheet&templateVersion=2011-17-original&format=csv";

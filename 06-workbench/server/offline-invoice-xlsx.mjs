@@ -309,7 +309,8 @@ function readMappedXlsx(bytes, mapping, numericKeys, strictNumericLexical = fals
     // 仅供本机受限字段适配器使用；仍执行上方完整安全解析与公式拒绝，模型投影由调用方负责。
     if (structureOnly) return {sheetIndex:sheets.indexOf(selected),sheetCount:sheets.length,rows:records,
       date1904:['1','true'].includes(one(wb,'workbookPr',false)?.attrs.date1904),formatCodes};
-    return mappedWorkbookRows(records, mapping, numericKeys, strictNumericLexical, columnPositions);
+    return { ...mappedWorkbookRows(records, mapping, numericKeys, strictNumericLexical, columnPositions),
+      sheetIndex: sheets.indexOf(selected) + 1 };
   } catch (error) {
     if (typeof error?.code === 'string' && error.code.startsWith('xlsx_')) throw error;
     fail('xlsx_zip_or_xml_invalid');

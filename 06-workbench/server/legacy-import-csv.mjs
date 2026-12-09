@@ -4,6 +4,7 @@ export const LEGACY_IMPORT_SLOTS = ['meta','accounts','openings','vouchers'];
 
 const messages = {
   legacy_import_csv_invalid: '旧账资料应提供与所选资料槽相符的 CSV。',
+  legacy_import_json_invalid: '请提供有效的 UTF-8 旧账 JSON 文件。',
   legacy_import_input_conflict: '旧账导入只能提供一种业务资料输入。',
   source_read_plan_import_unavailable: '当前旧账导入需要原格式 CSV，请选择账务 CSV 文件。',
 };
@@ -39,9 +40,9 @@ export function decodeLegacyImportCsv(bytes, encoding, slot) {
   return text;
 }
 
-export function readLegacyImportCsv(text, slot) {
+export function readLegacyImportCsv(text, slot, lineNumbers) {
   assertCsvContent(text,slot);
-  try { return parseCsv(text,undefined,{strict:true}); }
+  try { return parseCsv(text,lineNumbers,{strict:true}); }
   catch { throw new LegacyImportInputError('legacy_import_csv_invalid',slot); }
 }
 
@@ -52,18 +53,22 @@ export function assertLegacyImportSlots(input) {
   }
 }
 
-export function decodeLegacyImportFiles(files = {}, encoding = 'utf-8') {
+export function decodeLegacyImportBytes(base64, errorCode, slot) {
+  if (typeof base64 !== 'string') throw new LegacyImportInputError(errorCode, slot);
+  const value = base64.replace(/[\t\r\n ]+/gu,'').replaceAll('-','+').replaceAll('_','/');
+  const bytes = Buffer.from(value,'base64'), canonical = bytes.toString('base64');
+  if (value !== canonical && value !== canonical.replace(/=+$/u,'')) throw new LegacyImportInputError(errorCode, slot);
+  return bytes;
+}
+
+export function decodeLegacyImportFiles(files = {}, encoding = 'utf-8', onFile) {
   assertLegacyImportSlots(files);
   const texts = {};
   for (const [slot,base64] of Object.entries(files)) {
     if (base64 == null) continue;
-    if (typeof base64 !== 'string') throw new LegacyImportInputError('legacy_import_csv_invalid',slot);
-    const value = base64.replace(/[\t\r\n ]+/gu,'').replaceAll('-','+').replaceAll('_','/');
-    const bytes = Buffer.from(value,'base64'), canonical = bytes.toString('base64');
-    if (value !== canonical && value !== canonical.replace(/=+$/u,'')) {
-      throw new LegacyImportInputError('legacy_import_csv_invalid',slot);
-    }
+    const bytes = decodeLegacyImportBytes(base64, 'legacy_import_csv_invalid', slot);
     texts[slot] = decodeLegacyImportCsv(bytes,encoding,slot);
+    onFile?.(slot, bytes);
   }
   return texts;
 }

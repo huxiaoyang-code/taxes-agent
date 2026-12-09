@@ -1031,7 +1031,7 @@ export function evaluateAccountingStatement(profileId, options = {}) {
   if (options === null || typeof options !== "object" || Array.isArray(options)) {
     throw ruleError("statement_input_invalid", "evaluate 参数必须是对象");
   }
-  const { kind, accounts, amounts } = options;
+  const { kind, accounts, amounts, recordAccount } = options;
   if (kind !== "balance-sheet" && kind !== "income-statement") {
     throw ruleError("statement_kind_invalid", "kind 只能是 balance-sheet 或 income-statement");
   }
@@ -1070,9 +1070,16 @@ export function evaluateAccountingStatement(profileId, options = {}) {
   let unclosedSum = 0;
 
   for (const item of amountList) {
-    if (item.netMinor === 0) continue;
+    if (item.netMinor === 0 && !recordAccount) continue;
     const account = accountMap.get(item.code);
     const resolved = resolveAccount(profile, entry, account);
+    if (item.netMinor === 0) {
+      const usage = isBalanceSheet ? resolved.statements.balanceSheet : resolved.statements.incomeStatement;
+      if (usage && resolved.compatible && resolved.scope.status === "mapped") {
+        recordAccount(item.code, usage.via === "undistributed-profit" ? "unclosed-profit" : usage.rowId);
+      }
+      continue;
+    }
 
     if (!resolved.matchedRoot) {
       diagnostics.push({
@@ -1145,6 +1152,7 @@ export function evaluateAccountingStatement(profileId, options = {}) {
         continue;
       }
       if (usage.via === "undistributed-profit") {
+        recordAccount?.(item.code, 'unclosed-profit');
         unclosedSum = safeAdd(unclosedSum, item.netMinor, `未结转损益 ${item.code}`);
         continue;
       }
@@ -1192,6 +1200,7 @@ export function evaluateAccountingStatement(profileId, options = {}) {
                 `往来反向列示 ${mapping.targetRowId} / ${item.code}`
               )
             );
+            recordAccount?.(item.code, mapping.targetRowId, { fromRowId: usage.rowId });
             reclassifications.push({
               accountCode: item.code,
               matchedRoot: resolved.matchedRoot,
@@ -1214,6 +1223,7 @@ export function evaluateAccountingStatement(profileId, options = {}) {
         }
         // 已核实合法负列示：保留在本行，由行自然方向计算为负值，不改列其他行。
       }
+      recordAccount?.(item.code, usage.rowId);
       const current = rowSums.get(usage.rowId) || 0;
       rowSums.set(
         usage.rowId,
@@ -1234,6 +1244,7 @@ export function evaluateAccountingStatement(profileId, options = {}) {
       });
       continue;
     }
+    recordAccount?.(item.code, usage.rowId);
     const current = rowSums.get(usage.rowId) || 0;
     rowSums.set(usage.rowId, safeAdd(current, item.netMinor, `行项目 ${usage.rowId} / ${item.code}`));
   }

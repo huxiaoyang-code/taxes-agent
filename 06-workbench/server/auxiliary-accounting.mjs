@@ -58,6 +58,11 @@ function replaceAuxiliaryAllocationsBody(db,{accountSetId,entryId,openingCode,al
  if(entryId!==undefined) db.prepare('DELETE FROM aux_allocations WHERE account_set_id=? AND entry_id=?').run(accountSetId,entryId); else db.prepare('DELETE FROM aux_allocations WHERE account_set_id=? AND opening_code=?').run(accountSetId,openingCode);
  const ins=db.prepare('INSERT INTO aux_allocations(account_set_id,code,entry_id,opening_code,project_id,department_id,party_id,debit_cents,credit_cents) VALUES(?,?,?,?,?,?,?,?,?)');
  for(const part of parts) ins.run(accountSetId,row.code,entryId??null,openingCode??null,part.projectId,part.departmentId,part.partyId,part.debitCents,part.creditCents);
+ if(entryId!==undefined && db.prepare("SELECT 1 FROM sqlite_master WHERE name='report_trace_auxiliary_basis'").get()){
+  db.prepare(`INSERT INTO report_trace_auxiliary_basis VALUES(?,?,?)
+    ON CONFLICT(account_set_id,entry_id) DO UPDATE SET basis=excluded.basis`)
+    .run(accountSetId,entryId,JSON.stringify({reason,operation:{requestId}}));
+ }
  const result={status:'applied',version:1,target,sourceFingerprint:sourceFingerprint(row),allocations:parts};
  db.prepare('INSERT INTO aux_receipts VALUES(?,?,1,?,?,?,?)').run(accountSetId,requestId,fingerprint,JSON.stringify(target),JSON.stringify(result),new Date().toISOString()); writeOperation(db,accountSetId,requestId,'allocation_replace',reason,normalizedRows(before),parts); return result;
  });

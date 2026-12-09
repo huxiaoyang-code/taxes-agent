@@ -104,12 +104,12 @@ function newSetDialog() {
 }
 
 // ------------------------------------------------------------------ 导入账套
-function readFileText(file, encoding) {
-  return new Promise((res, rej) => {
-    const r = new FileReader();
-    r.onload = () => res(r.result);
-    r.onerror = () => rej(new Error("文件读取失败"));
-    r.readAsText(file, encoding);
+function readFileBase64(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result.slice(reader.result.indexOf(',') + 1));
+    reader.onerror = () => reject(new Error("文件读取失败"));
+    reader.readAsDataURL(file);
   });
 }
 function downloadText(name, text) {
@@ -147,7 +147,7 @@ function importSetDialog() {
       <button id="impConfirm" class="primary" disabled>确认导入</button>
     </div>`;
   document.body.appendChild(d); d.showModal();
-  let payload = null;
+  let importInput = null;
   const enterprise = () => ({ enterpriseKey: $("#impEnterpriseKey", d).value });
   d.addEventListener("input", () => { $("#impConfirm", d).disabled = true; });
   d.addEventListener("change", () => { $("#impConfirm", d).disabled = true; });
@@ -171,21 +171,23 @@ function importSetDialog() {
     const enc = $("#impEnc", d).value;
     const jsonFile = $("#impJson", d).files[0];
     if (jsonFile) {
-      payload = JSON.parse(await readFileText(jsonFile, "utf-8"));
-      const r = await api("/api/import/account-set", { method: "POST", body: { payload, enterprise: enterprise(), dryRun: true } });
+      importInput = { jsonFile: { base64: await readFileBase64(jsonFile), name: jsonFile.name } };
+      const r = await api("/api/import/account-set", { method: "POST", body: { ...importInput, enterprise: enterprise(), dryRun: true } });
       showValidation(r.validation); $("#impConfirm", d).disabled = !r.validation.ok; return;
     }
     const files = { meta: $("#impMeta", d).files[0], accounts: $("#impAccounts", d).files[0],
       openings: $("#impOpenings", d).files[0], vouchers: $("#impVouchers", d).files[0] };
     if (!Object.values(files).some(Boolean)) return toast("请选择 JSON 或至少一张 CSV", true);
-    const texts = {};
-    for (const [k, f] of Object.entries(files)) if (f) texts[k] = await readFileText(f, enc);
-    const r = await api("/api/import/parse", { method: "POST", body: { texts, enterprise: enterprise() } });
-    payload = r.payload; showValidation(r.validation); $("#impConfirm", d).disabled = !r.validation.ok;
+    const selected = Object.entries(files).filter(([, file]) => file);
+    const encoded = await Promise.all(selected.map(async ([slot, file]) => [slot, await readFileBase64(file)]));
+    importInput = { files: Object.fromEntries(encoded), encoding: enc,
+      fileNames: Object.fromEntries(selected.map(([slot, file]) => [slot, file.name])) };
+    const r = await api("/api/import/parse", { method: "POST", body: { ...importInput, enterprise: enterprise() } });
+    showValidation(r.validation); $("#impConfirm", d).disabled = !r.validation.ok;
     if (r.validation.ok) toast("预检通过，可确认导入"); else toast("预检未通过，见下方错误", true);
   });
   $("#impConfirm", d).onclick = guard(async () => {
-    const r = await api("/api/import/account-set", { method: "POST", body: { payload, enterprise: enterprise(), dryRun: false } });
+    const r = await api("/api/import/account-set", { method: "POST", body: { ...importInput, enterprise: enterprise(), dryRun: false } });
     if (!r.created) { showValidation(r.validation); $("#impConfirm", d).disabled = true; return; }
     d.close(); await loadSets(r.created.id);
     toast(`账套已导入：${r.created.name}（凭证 ${r.created.vouchers} 张）`);
@@ -241,25 +243,43 @@ const saveOpening = guard(async () => {
 });
 
 // ------------------------------------------------------------------ 凭证
-async function loadVouchers() {
+async function loadVouchers(offset = 0) {
   if (!SET_ID) return $("#voucherList").innerHTML = "";
   const p = $("#vPeriod").value, s = $("#vStatus").value;
   const qs = new URLSearchParams(); if (p) qs.set("period", p); if (s) qs.set("status", s);
-  const list = await api(`/api/account-sets/${SET_ID}/vouchers?${qs}`);
+  const setId = SET_ID;
+  qs.set('limit', 101);
+  qs.set('offset', Number.isInteger(offset) ? offset : 0);
+  const all = await api(`/api/account-sets/${setId}/vouchers?${qs}`);
+  if (SET_ID !== setId || p !== $('#vPeriod').value || s !== $('#vStatus').value) return;
+  const list = all.slice(0, 100);
   $("#voucherList").innerHTML = !list.length ? `<p class="hint">暂无凭证</p>` :
     `<table><thead><tr><th>期间</th><th>字号</th><th>日期</th><th>摘要</th><th class="num">借方</th><th class="num">贷方</th><th>状态</th><th>操作</th></tr></thead>
      <tbody>${list.map((v) => `<tr><td>${v.period}</td><td>${v.word}-${String(v.number).padStart(3, "0")}</td><td>${v.voucher_date}</td>
        <td>${esc(v.summary)}</td><td class="num">${money(v.total_debit)}</td><td class="num">${money(v.total_credit)}</td>
        <td><span class="badge ${v.status}">${v.status === "posted" ? "已过账" : "草稿"}</span></td>
-       <td>${v.status === "posted"
+       <td><button data-act="trace" data-id="${v.id}">查原件</button>${v.status === "posted"
           ? `<button data-act="unpost" data-id="${v.id}">反过账</button>`
           : `<button data-act="edit" data-id="${v.id}">编辑</button><button data-act="post" data-id="${v.id}">过账</button><button class="danger" data-act="del" data-id="${v.id}">删除</button>`}
        </td></tr>`).join("")}</tbody></table>`;
+  if (offset > 0 || all.length > list.length) {
+    const nav = document.createElement('div');
+    nav.className = 'row';
+    for (const [visible, label, next] of [[offset > 0, '上一页', offset - 100], [all.length > list.length, '下一页', offset + 100]]) {
+      if (!visible) continue;
+      const button = document.createElement('button');
+      button.textContent = label;
+      button.onclick = guard(() => loadVouchers(next));
+      nav.append(button);
+    }
+    $('#voucherList').append(nav);
+  }
 }
 function bindVoucherActions(root) {
   root.onclick = guard(async (ev) => {
     const b = ev.target.closest("button[data-act]"); if (!b) return;
     const id = +b.dataset.id, act = b.dataset.act;
+    if (act === "trace") return showTraceVoucher(SET_ID, { voucherId: id });
     if (act === "post") { await api(`/api/account-sets/${SET_ID}/vouchers/${id}/post`, { method: "POST" }); toast("已过账"); }
     if (act === "unpost") { await api(`/api/account-sets/${SET_ID}/vouchers/${id}/unpost`, { method: "POST" }); toast("已反过账"); }
     if (act === "del") { if (!confirm("确认删除该草稿凭证？")) return; await api(`/api/account-sets/${SET_ID}/vouchers/${id}`, { method: "DELETE" }); toast("已删除"); }
@@ -467,6 +487,236 @@ async function downloadReport() {
     formatSelect.disabled = false;
   }
 }
+/* 本机报表金额、凭证和原件查看 */
+const traceStatus = {
+  matched: '相符', difference: '有差额', not_calculable: '不可计算',
+  reviewable: '可复核', unreviewed: '尚未查完', missing: '缺失', conflict: '冲突', original_unavailable: '原版原件当前不可复核',
+};
+const traceText = {
+  report_trace_version_not_found: '没有找到该账套及期间的报表版本',
+  report_trace_original_unavailable: '原版原件当前不可复核',
+  voucher_not_found: '没有找到该账套的凭证',
+  period_missing: '该月未生成原表金额',
+  cash_flow_classification_missing: '存在待分类的现金收付',
+  opening_evidence_conflict: '期初依据与账面字段冲突',
+  opening_amount_evidence_missing: '缺少期初金额依据',
+  opening_primary_source_not_captured: '写入时未能读取期初主据',
+  opening_corroboration_not_captured: '写入时未能读取期初佐证',
+  opening_evidence_capture_incomplete: '写入时未完整取得期初依据',
+  cash_line_attribution_unresolved: '缺少分类金额与各现金分录的对应依据',
+  historical_reason_missing: '当时未记录选取理由', amount_unknown: '存在未知贡献金额',
+};
+const traceCaption = value => traceStatus[value] ?? traceText[value] ?? value;
+const traceGap = gap => typeof gap === 'string' ? traceCaption(gap)
+  : [gap.accountCode, gap.reason ?? gap.code ?? gap.reasons?.join('、')].filter(Boolean).join(' ');
+const traceAmount = value => value == null ? '未知' : String(value);
+function tracePath(setId, action, options = {}) {
+  const query = new URLSearchParams(Object.entries(options).filter(([, value]) => value != null && value !== ''));
+  return `/api/account-sets/${setId}/report-trace/${action}?${query}`;
+}
+async function traceApi(setId, action, options) {
+  try { return await api(tracePath(setId, action, options)); }
+  catch (error) { throw new Error(traceText[error.message] ?? error.message); }
+}
+function traceDialog(title) {
+  const dialog = document.createElement('dialog');
+  dialog.className = 'trace-dialog';
+  dialog.innerHTML = `<div class="trace-head"><h3>${esc(title)}</h3><form method="dialog"><button aria-label="关闭追溯">关闭</button></form></div><div data-trace-body></div>`;
+  document.body.append(dialog);
+  dialog.addEventListener('close', () => dialog.remove(), { once: true });
+  dialog.showModal();
+  return { dialog, body: $('[data-trace-body]', dialog) };
+}
+function traceTable(columns, rows) {
+  return `<div class="trace-table"><table><thead><tr>${columns.map(label => `<th>${esc(label)}</th>`).join('')}</tr></thead><tbody>${rows.join('')}</tbody></table></div>`;
+}
+function traceSourceRenderer(root, setId, version) {
+  const items = [];
+  root.addEventListener('click', guard(async event => {
+    const button = event.target.closest('[data-trace-source]');
+    if (button) await showTraceOriginal(setId, version, items[Number(button.dataset.traceSource)]);
+  }));
+  return sources => sources.flatMap(source => [source, ...(source.dependencies ?? [])]).map(source => {
+    const text = esc([source.fileName, source.location, traceCaption(source.status)].filter(Boolean).join(' · '));
+    if (!source.originalId) return `<div>${text}</div>`;
+    const index = items.push(source) - 1;
+    return `<button class="trace-source" type="button" data-trace-source="${index}">${text}</button>`;
+  }).join('');
+}
+function renderTraceGrid(setId, grid, kind) {
+  const root = $('#reportOut');
+  const sheet = grid.sheets.find(s => s.kind === kind) ?? grid.sheets[0];
+  if (!sheet) { root.textContent = '该版没有生成这张报表。'; return; }
+  root.innerHTML = `<h3>${esc(sheet.title)} · ${esc(grid.period)}</h3>
+    <p class="hint trace-wrap">${grid.edition === 'quarterly' ? '季度复核包' : '月报'} · ${esc(sheet.form.profileId)} · 追溯版本 ${esc(grid.version)}</p>
+    ${traceTable(['项目', ...sheet.columns.map(item => item.label)], sheet.rows.map((row, index) => `<tr><th scope="row">${esc(row.label)}</th>
+    ${sheet.columns.map((column, col) => `<td class="num"><button class="trace-amount" data-trace-row="${index}" data-trace-column="${col}"
+        aria-label="${esc(row.label + ' ' + column.label + ' ' + traceAmount(row.cells[column.key]))}">${esc(traceAmount(row.cells[column.key]))}</button></td>`).join('')}</tr>`))}`;
+  root.onclick = guard(async event => {
+    const cell = event.target.closest('[data-trace-row]');
+    if (!cell) return;
+    await showTraceCell(setId, { version: grid.version, period: grid.period, kind: sheet.kind,
+      row: sheet.rows[Number(cell.dataset.traceRow)].id, column: sheet.columns[Number(cell.dataset.traceColumn)].key });
+  });
+}
+async function showReportHistory() {
+  if (!SET_ID) return;
+  const setId = SET_ID, period = $('#rPeriod').value, kind = $('#rKind').value;
+  const { dialog, body } = traceDialog('查看已生成的报表');
+  body.innerHTML = `<form class="row" data-history><label>表式 <select name="edition"><option value="monthly">月报</option><option value="quarterly">季度复核包</option></select></label>
+    <label>追溯版本 <input name="version" list="trace-versions" placeholder="当前版" size="36"></label>
+    <datalist id="trace-versions"></datalist><button type="submit">打开</button></form>`;
+  const form = $('[data-history]', body);
+  async function fill() {
+    const versions = await traceApi(setId, 'versions', { period, kind, edition: form.elements.edition.value });
+    $('#trace-versions', body).innerHTML = versions.map(v => `<option value="${esc(v.version)}">${esc(v.generatedAt)}</option>`).join('');
+  }
+  form.elements.edition.onchange = guard(fill);
+  form.onsubmit = guard(async event => {
+    event.preventDefault();
+    const version = form.elements.version.value.trim(), edition = form.elements.edition.value;
+    const grid = await traceApi(setId, 'grid', version ? { version } : { period, kind, edition });
+    if (SET_ID === setId) {
+      $('#reportWarnings').textContent = '';
+      renderTraceGrid(setId, grid, kind);
+    }
+    dialog.close();
+  });
+  await fill();
+}
+async function showTraceCell(setId, params) {
+  const first = await traceApi(setId, 'cell', params);
+  const { body } = traceDialog(first.label + ' · ' + first.columnLabel);
+  const labels = [
+    ['表式', first.table], ['期间', first.period], ['版本', first.version],
+    ['报表金额（元）', traceAmount(first.reportAmount)], ['全量明细合计（元）', traceAmount(first.sum)],
+    ['差额（元）', traceAmount(first.difference)], ['金额核对', traceCaption(first.amountStatus)],
+  ];
+  body.innerHTML = `<dl class="trace-summary">${labels.map(([label, value]) => `<div><dt>${esc(label)}</dt><dd class="trace-wrap">${esc(value)}</dd></div>`).join('')}
+    <div><dt>整格依据</dt><dd data-trace-evidence></dd></div><div><dt>本页依据</dt><dd data-trace-page-evidence></dd></div></dl>
+    <p class="hint" data-trace-coverage></p><p class="hint" data-trace-gaps></p>
+    <button type="button" data-trace-mode></button><div data-trace-items></div><p data-trace-pages></p>`;
+  const request = { ...params, version: first.version };
+  const sourceRoot = $('[data-trace-items]', body);
+  function page(response) {
+    const { items: vouchers, evidenceCoverage, totalCount, offset, limit, view } = response;
+    const filter = view === 'gaps';
+    $('[data-trace-evidence]', body).textContent = traceCaption(response.evidenceStatus);
+    $('[data-trace-page-evidence]', body).textContent = traceCaption(response.pageEvidenceStatus);
+    $('[data-trace-coverage]', body).textContent = `整格共 ${totalCount} 条，本页检查 ${evidenceCoverage.recheckedOnPage} 条`
+      + (evidenceCoverage.unchecked ? `，其余 ${evidenceCoverage.unchecked} 条未在本页检查。` : '。');
+    const gaps = $('[data-trace-gaps]', body);
+    gaps.hidden = !response.gaps.length;
+    gaps.textContent = '已知缺口 ' + response.gaps.map(traceGap).join(' · ');
+    const mode = $('[data-trace-mode]', body);
+    mode.textContent = filter ? '显示本页全部明细' : '查找证据缺口';
+    mode.onclick = guard(async () => page(await traceApi(setId, 'cell', { ...request, offset: 0, view: filter ? 'all' : 'gaps' })));
+    const rows = document.createElement('div');
+    const sources = traceSourceRenderer(rows, setId, first.version);
+    const html = vouchers.map((item, index) => {
+      const label = item.voucher ? item.voucher.word + '-' + item.voucher.number : '建账期初';
+      const button = item.voucher ? `<button data-trace-voucher="${index}">${esc(label)}</button>` : esc(label);
+      const adopted = item.allocation?.original != null
+        ? `<div>原始总额 ${esc(item.allocation.original)} 元 · 本格采用 ${esc(traceAmount(item.amount))} 元</div>` : '';
+      const support = item.cashLines && !item.lineNo ? item.cashLines.map((line, j) =>
+        `<div><button data-support-item="${index}" data-support-line="${j}">第${line.lineNo}行 ${esc(line.code)} ${esc(traceAmount(line.amount))} 元</button></div>`).join('') : '';
+      const evidence = item.evidenceStatus !== 'reviewable' ? `<div>${esc(traceCaption(item.evidenceStatus))}</div>` : '';
+      return `<tr><td>${esc(item.voucher?.period ?? first.sourcePeriods[0]?.from)}<br>${button}</td>
+        <td>${esc(item.lineNo == null ? item.accountCode ?? '凭证级分配' : '第' + item.lineNo + '行 ' + (item.accountCode ?? ''))}
+        ${support}${support ? '<div>以上为支持分录，分录金额未逐笔计入本格。</div>' : ''}</td>
+        <td class="num">${esc(traceAmount(item.amount))}</td><td>${adopted}${evidence}${item.evidenceGaps.map(gap => `<div>${esc(traceGap(gap))}</div>`).join('')}${sources(item.sources)}</td></tr>`;
+    });
+    rows.innerHTML = html.length ? traceTable(['期间／凭证', '分录／科目', '贡献（元）', '依据'], html)
+      : `<p>${filter ? '本页未发现可定位的分录证据缺口。' : '本格没有可列出的分录。'}</p>`;
+    sourceRoot.replaceChildren(rows);
+    $$('[data-trace-voucher]', rows).forEach(button => {
+      button.onclick = guard(() => {
+        const item = vouchers[Number(button.dataset.traceVoucher)];
+        return showTraceVoucher(setId, { voucherId: item.voucher.voucherId, version: first.version }, item.lineNo);
+      });
+    });
+    $$('[data-support-line]', rows).forEach(button => {
+      button.onclick = guard(() => {
+        const item = vouchers[Number(button.dataset.supportItem)], line = item.cashLines[Number(button.dataset.supportLine)];
+        return showTraceField(setId, { voucherId: item.voucher.voucherId, version: first.version,
+          lineNo: line.lineNo, entryId: line.entryId, field: line.field });
+      });
+    });
+    const nav = $('[data-trace-pages]', body);
+    const scanned = evidenceCoverage.recheckedOnPage;
+    nav.innerHTML = `${scanned ? '第 ' + (offset + 1) + ' 至 ' + (offset + scanned) + ' 条' : '没有待查明细'}
+      ${offset > 0 ? '<button data-prev>上一页</button>' : ''}${response.nextOffset == null ? '' : ' <button data-next>下一页</button>'}`;
+    if ($('[data-prev]', nav)) $('[data-prev]', nav).onclick = guard(async () => page(await traceApi(setId, 'cell', { ...request, view, offset: Math.max(0, offset - limit) })));
+    if ($('[data-next]', nav)) $('[data-next]', nav).onclick = guard(async () => page(await traceApi(setId, 'cell', { ...request, view, offset: response.nextOffset })));
+  }
+  page(first);
+}
+const traceFieldLabels = {
+  summary: '分录摘要', voucher_summary: '凭证摘要', debit: '借方金额', credit: '贷方金额', amount: '分录金额',
+  code: '科目编码', account_code: '科目编码', account_name: '科目名称', voucher_date: '凭证日期', direction: '借贷方向',
+  auxiliary: '辅助核算', word: '凭证字', number: '凭证号', status: '凭证状态', kind: '凭证类型',
+  period: '会计期间', line_no: '分录行号', entry_id: '分录编号', created_at: '制证时间',
+};
+async function showTraceField(setId, selector, fragment) {
+  const result = await traceApi(setId, 'field', selector);
+  const { voucher, field, value, version, lineNo } = result;
+  const { body } = traceDialog(voucher.word + '-' + voucher.number + ' 第' + lineNo + '行 · ' + (traceFieldLabels[field] ?? field));
+  const sources = traceSourceRenderer(body, setId, version);
+  const displayValue = value == null ? '未知' : typeof value === 'object' ? JSON.stringify(value) : String(value);
+  body.innerHTML = `<p class="trace-wrap">${esc(voucher.period)}${version ? ' · 版本 ' + esc(version) : ' · 当前凭证'}</p>
+    <dl class="trace-summary"><div><dt>字段原值</dt><dd class="trace-wrap" data-trace-field-value>${esc(displayValue)}${result.unit === 'CNY' && value != null ? ' 元' : ''}</dd></div>
+    <div><dt>依据状态</dt><dd>${esc(traceCaption(result.status))}</dd></div></dl>
+    <h4>当时采用的依据</h4><p id="trace-recorded-reason">${esc(result.reason ?? '未记录选取理由')}</p>
+    ${result.gaps.length ? `<p class="hint">${esc(result.gaps.map(traceGap).join(' · '))}</p>` : ''}
+    ${sources(result.sources)}
+    ${result.rules?.length ? '<h4>当时记录的规则</h4><ol>' + result.rules.map((rule, index) =>
+      `<li id="trace-rule-${index + 1}">${esc([rule.title, rule.locator, rule.reason].filter(Boolean).join(' · '))}</li>`).join('') + '</ol>' : ''}`;
+  if (/^#trace-(?:recorded-reason|rule-\d+)$/.test(fragment ?? '')) $(fragment, body)?.scrollIntoView({ block: 'nearest' });
+}
+async function showTraceVoucher(setId, selector, selectedLine) {
+  const result = await traceApi(setId, 'voucher', selector);
+  const { body } = traceDialog(result.voucher ? result.voucher.word + '-' + result.voucher.number + ' · 凭证及原件' : '选择凭证');
+  if (result.candidates) {
+    for (const candidate of result.candidates) {
+      const button = document.createElement('button');
+      button.textContent = candidate.period + ' · ' + candidate.voucher_date + ' · ' + candidate.word + '-' + candidate.number + ' · ID ' + candidate.voucherId;
+      button.onclick = guard(() => showTraceVoucher(setId, { voucherId: candidate.voucherId, version: selector.version }));
+      body.append(button);
+    }
+    return;
+  }
+  const sources = traceSourceRenderer(body, setId, result.version);
+  body.innerHTML = `<p>${esc(result.voucher.voucher_date)} · ${esc(result.voucher.summary)}${result.version ? ' · 版本 '+esc(result.version) : ''}</p>
+    ${traceTable(['行', '科目', '摘要', '借方（元）', '贷方（元）', '依据'], result.entries.map(entry => `<tr id="trace-line-${entry.lineNo}" class="${entry.lineNo === selectedLine ? 'strong' : ''}">
+      <td>${entry.lineNo}</td><td>${esc(entry.code)} ${esc(entry.account_name)}</td><td>${esc(entry.summary)}</td>
+      <td class="num">${esc(traceAmount(entry.debit))}</td><td class="num">${esc(traceAmount(entry.credit))}</td>
+      <td>${entry.amount.allocation ? `<div>原始总额 ${esc(entry.amount.allocation.original)} 元 · 采用 ${esc(entry.amount.allocation.adopted)} 元</div>` : ''}
+        ${sources(entry.sources) || esc(traceCaption(entry.amount.status))}</td></tr>`))}
+    ${result.sources.length ? '<h4>已关联原件</h4>' + sources(result.sources) : ''}`;
+  if (selectedLine) body.querySelector('#trace-line-' + selectedLine)?.scrollIntoView({ block: 'nearest' });
+}
+async function showTraceOriginal(setId, version, source) {
+  const result = await traceApi(setId, 'original', { version, originalId: source.originalId });
+  const { body } = traceDialog(source.fileName ?? '原件');
+  const path = tracePath(setId, 'original', { version, originalId: source.originalId, open: 1 });
+  const fragment = source.page && source.format === 'pdf' ? '#page=' + source.page : '';
+  const visual = result.original.status === 'reviewable' && ['png', 'jpg', 'jpeg'].includes(source.format) && source.region?.length === 4;
+  const [left, top, right, bottom] = visual ? source.region.map(Number) : [];
+  const preview = visual ? `<div class="trace-visual"><img alt="原件字段位置" src="${esc(path)}"><span aria-hidden="true"
+    style="inset:${100 * top}% ${100 - 100 * right}% ${100 - 100 * bottom}% ${100 * left}%"></span></div>` : '';
+  body.innerHTML = `<p>原件位置 ${esc(source.location ?? '未知')}</p>${preview}
+    ${source.selectedValue === undefined ? '' : `<p class="trace-wrap">当时采用的原件字段 ${esc(typeof source.selectedValue === 'object' ? JSON.stringify(source.selectedValue) : source.selectedValue)}</p>`}
+    ${result.original.status === 'reviewable' ? `<a href="${esc(path + fragment)}" target="_blank" rel="noopener">打开原件</a>` : `<p>${esc(traceCaption(result.original.status))}</p>`}
+    ${result.openings?.length ? `<p>关联期初科目 ${esc(result.openings.join('、'))}</p>` : ''}
+    <h4>关联凭证</h4>`;
+  for (const voucher of result.vouchers) {
+    const button = document.createElement('button');
+    button.textContent = voucher.period + ' · ' + voucher.word + '-' + voucher.number;
+    button.onclick = guard(() => showTraceVoucher(setId, { voucherId: voucher.voucherId, version }));
+    body.append(button);
+  }
+}
+
 async function runReport() {
   if (!SET_ID) return toast("请先新建账套", true);
   const kind = $("#rKind").value, period = $("#rPeriod").value;
@@ -475,7 +725,16 @@ async function runReport() {
   $("#reportWarnings").textContent = "";
   const query = new URLSearchParams({ period });
   if (kind === "ledger") query.set("code", $("#rCode").value);
-  const report = await api(`/api/account-sets/${SET_ID}/reports/${kind}/export-data?${query}`);
+  const setId = SET_ID;
+  const report = await api(`/api/account-sets/${setId}/reports/${kind}/export-data?${query}`);
+  if (SET_ID !== setId) return;
+  if (report.traceVersion) {
+    const grid = await traceApi(setId, 'grid', { version: report.traceVersion });
+    if (SET_ID !== setId) return;
+    $('#reportWarnings').textContent = report.warnings.map(warning => warning.message).join(' ');
+    renderTraceGrid(setId, grid, kind);
+    return;
+  }
   const d = report.data;
   $("#reportWarnings").textContent = report.warnings.map((warning) => warning.message).join(" ");
   if (kind === "ledger") {
@@ -654,6 +913,13 @@ $("#btnCarryForward").onclick = guard(async () => {
 });
 $("#btnSaveOpening").onclick = saveOpening;
 $("#btnRunReport").onclick = guard(runReport);
+$("#btnReportHistory").onclick = guard(showReportHistory);
+$("#traceFindVoucher").onsubmit = guard(async event => {
+  event.preventDefault();
+  if (!SET_ID) return;
+  const form = new FormData(event.currentTarget);
+  await showTraceVoucher(SET_ID, { word: form.get('word').trim(), number: form.get('number') });
+});
 $("#btnExportReport").onclick = guard(downloadReport);
 $("#rKind").onchange = () => { $("#rCodeWrap").classList.toggle("hidden", $("#rKind").value !== "ledger"); };
 $("#btnPrint").onclick = () => window.print();
@@ -665,5 +931,23 @@ $("#btnAddPeriod").onclick = guard(async () => {
 bindVoucherActions($("#voucherList"));
 
 (async function boot() {
-  try { await loadMeta(); await loadSets(); } catch (e) { toast(e.message, true); }
+  try {
+    const request = new URLSearchParams(location.search);
+    const ids = ['set', 'voucher', 'line'].map(key => Number(request.get(key)));
+    const n = value => Number.isSafeInteger(value) && value > 0;
+    const trace = request.get('trace'), version = request.get('version');
+    const followVoucher = ['voucher', 'field'].includes(trace) && ids.every(n);
+    const cell = { version, kind: request.get('kind'), row: request.get('row'), column: request.get('column') };
+    const followCell = trace === 'cell' && n(ids[0]) && Object.values(cell).every(Boolean);
+    await loadMeta();
+    await loadSets(followVoucher || followCell ? ids[0] : undefined);
+    if (SET_ID !== ids[0]) return;
+    if (followCell) await showTraceCell(ids[0], cell);
+    if (followVoucher) {
+      const selector = { voucherId: ids[1], version };
+      if (trace === 'field') await showTraceField(ids[0], { ...selector, lineNo: ids[2],
+        entryId: request.get('entry'), field: request.get('field') }, location.hash);
+      else await showTraceVoucher(ids[0], selector, ids[2]);
+    }
+  } catch (e) { toast(e.message, true); }
 })();

@@ -9,5 +9,6 @@ export { BUSINESS_BASELINE_SCHEMAS } from './business-baseline-contracts.mjs';
 export { VAT_HANDOFF_SCHEMA } from './vat-period-handoff-contract.mjs';
 export { VAT_PLANNING_SCHEMA } from './vat-planning-contracts.mjs';
 export { VOUCHER_CORRECTION_SCHEMA } from './voucher-correction-contract.mjs';
+export { REPORT_TRACE_SCHEMA } from './report-trace-contract.mjs';
 export { BUSINESS_EVIDENCE_SCHEMA } from './business-evidence.mjs';
 export { annotateFinanceCall, hasDomainManagedSources } from './finance-call-chain.mjs';

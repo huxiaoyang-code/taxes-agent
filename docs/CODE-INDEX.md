@@ -180,6 +180,13 @@ MCP 运行源码进入工作台的唯一导入目标是[内部门面](../06-work
 
 <a id="model-output-boundary"></a>
 
+## 财务报表金额与分录追溯
+
+- 正式出表：[report-export.mjs](../06-workbench/server/report-export.mjs)、[Office 版本发布](../06-workbench/server/report-office-export.mjs)、[quarter-review-worker.mjs](../06-workbench/server/quarter-review-worker.mjs)和[quarter-review.mjs](../06-workbench/server/quarter-review.mjs)。[取数计划](../06-workbench/server/report-trace-plans.mjs)沿实际报表形成期初、发生额、现金分配与小计的取数范围。
+- 持久化：[report-trace-schema.mjs](../06-workbench/server/report-trace-schema.mjs)和[report-trace-storage.mjs](../06-workbench/server/report-trace-storage.mjs)。追溯版、分录快照、整数分合计和原件索引纳入账库备份。[凭证依据](../06-workbench/server/report-trace-basis.mjs)沿成功写入的本机证据核对原件摘要及历史选值。[旧账文件读入依据](../06-workbench/server/legacy-import-trace.mjs)绑定实际读取的文件版本及物理行列或 JSON 指针。
+- 两个正常入口：[工作台查询](../06-workbench/server/report-trace-http.mjs)、[direct 工具合同](../06-workbench/server/report-trace-contract.mjs)及[分别授权投影](../06-workbench/server/direct-report-trace.mjs)，共用[追溯查询](../06-workbench/server/report-trace-query.mjs)。工作台支持历史版本选择、直接查凭证及原件关联、按字段精确复核原文与历史依据。模型引用可定向打开同版报表格的原始名称。两端均可按页核对和定位缺件。
+- 从 `06-workbench` 运行 `node test/report-trace.test.mjs`，以独立手算核对合成数据、正常 HTTP 和 MCP、版本和原件定位。设置 `REPORT_TRACE_BROWSER` 为本机 Chromium 路径时一并实点工作台。`node --test test/report-export-http.test.mjs` 核对正式导出发布与查询只读。运行 `node scripts/benchmark-report-trace.mjs <新建证据目录绝对路径> <Chromium 程序绝对路径>` 创建临时百万分录库，逐次记录工作台点击和 MCP 字段查询，另存原件读取及深查时间。
+
 ## 模型输出与本机原文边界
 
 - 输出策略：[finance-output-policy.mjs](../06-workbench/server/finance-output-policy.mjs) 的 `sanitizeProjection`、`summarizeQueryResult`；模型入口：[finance-model-entry.mjs](../06-workbench/server/finance-model-entry.mjs) 的 `callModelTool`、`readLocalReference`；HTTP 接线见 `server.mjs` 的 `/agent/model-tools/` 与 `/api/finance-output/read`。

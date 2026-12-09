@@ -41,7 +41,13 @@ const apply = {
 };
 const callIds = ['20260331T120000000Z_00000000-0000-4000-8000-000000000001'];
 const summary = {target, originals, kind: 'cit_prepayment', inputs: {profitTotalYtd: 100}, bindings: []};
+const reportCellTrace = { action: 'cell', accountSetId: 1, period: '2026-03', kind: 'income-statement', row: 'net-profit', column: 'current' };
+const voucherTrace = { action: 'voucher_field', accountSetId: 1, voucherId: 2, lineNo: 1, field: 'amount' };
 const cases = {
+  finance_report_trace: {
+    valid: [reportCellTrace, voucherTrace, { ...voucherTrace, depth: 'recalculate' }],
+    invalid: [{ ...reportCellTrace, lineNo: 1 }, { ...voucherTrace, field: 'unsupported' }, { ...voucherTrace, word: '记', number: 1 }],
+  },
   voucher_correct: {
     valid: [inspect, apply],
     invalid: [{...inspect, operationId: 'unexpected'}, {...inspect, action: 'apply'}]

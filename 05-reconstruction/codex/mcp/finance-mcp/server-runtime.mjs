@@ -9,6 +9,7 @@
  * 其余可调用的账务工具经 backend.mjs 请求 FINANCE_API_BASE 的模型投影接口。
  */
 import { createInterface } from "node:readline";
+import { createHash } from 'node:crypto';
 import { readFileSync, existsSync, openSync, closeSync, fstatSync, lstatSync, readSync, realpathSync, constants } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { basename, dirname, join, resolve, isAbsolute, posix } from "node:path";
@@ -91,7 +92,7 @@ if(process.env.FINANCE_AUDIT_MODE==='bound_account'&&process.env.FINANCE_BUSINES
 const reviewOnly=process.env.FINANCE_DIRECT_ROLE==='delivery_reviewer';
 if(process.env.FINANCE_DIRECT_ROLE&&!reviewOnly)throw Error('finance_direct_role_invalid');
 if(reviewOnly&&!process.env.FINANCE_BUSINESS_SESSION)throw Error('finance_delivery_session_required');
-const reviewTools=new Set(['finance_period_review','finance_query','finance_query_catalog']);
+const reviewTools=new Set(['finance_period_review','finance_query','finance_query_catalog','finance_report_trace']);
 const availableForRole=tool=>!reviewOnly||reviewTools.has(tool.name);
 const LISTED_TOOLS = listDirectTools(process.env.FINANCE_QUERY_DISCOVERY).filter(availableForRole);
 const catalogView = {canonicalQueryCatalog: process.env.FINANCE_QUERY_DISCOVERY === 'canonical'};
@@ -194,7 +195,7 @@ function listSkills(view) {
 function readPathTexts(args) {
   assertLegacyImportSlots(args.paths);
   const texts = { ...(args.texts || {}) };
-  const encoding = args.encoding || "utf-8";
+  const encoding = args.encoding || "utf-8", sources = {};
   for (const key of LEGACY_IMPORT_SLOTS) {
     const p = args.paths[key];
     if (p === undefined || p === null || p === "") continue;
@@ -209,8 +210,11 @@ function readPathTexts(args) {
     }
     const bytes = readFileSync(p);
     texts[key] = decodeLegacyImportCsv(bytes,encoding,key);
+    if (key === 'openings' || key === 'vouchers') sources[key] = {
+      path: resolve(p), bytes: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex'),
+    };
   }
-  return texts;
+  return { texts, sources };
 }
 
 function preflightTool(name,args={}) {
@@ -258,7 +262,7 @@ async function callTool(name, args = {}, executionOptions={}) {
       if(name==='finance_prebook_review'&&error?.code==='finance_prebook_prepared_input_invalid')details=directSchemaDiagnostics(PREBOOK_INPUT_SCHEMA,error.details?.problems,'input');
       if(name==='finance_prebook_review'&&error?.code==='finance_prebook_prepared_reply_invalid')details=directSchemaDiagnostics(PREBOOK_REPLIES_SCHEMA,error.details?.problems,'replies');
       if(name!=='finance_tax_summary_calculate'&&error?.code==='finance_input_invalid')details=DIRECT_MATERIAL_DIAGNOSTIC_TOOLS.has(name)?directSchemaDiagnostics(spec.inputSchema,error.details?.problems):error.details;
-      throw new ToolCallError(DIRECT_MATERIAL_DIAGNOSTIC_TOOLS.has(name)?directErrorCode(error?.code):/^(finance|agency)_[a-z0-9_]+$/.test(error?.code)?error.code:'finance_direct_call_failed','finance_direct_call_failed',details);
+      throw new ToolCallError(DIRECT_MATERIAL_DIAGNOSTIC_TOOLS.has(name)?directErrorCode(error?.code):/^(finance|agency|report_trace)_[a-z0-9_]+$/.test(error?.code)||['voucher_not_found','account_set_not_found'].includes(error?.code)?error.code:'finance_direct_call_failed','finance_direct_call_failed',details);
     }
   }
 
@@ -285,7 +289,9 @@ async function callTool(name, args = {}, executionOptions={}) {
   if (name === "legacy_book_import" || name === "book_import_incremental") {
     if (args.paths && typeof args.paths === "object") {
       try {
-        payload.texts = readPathTexts(args);
+        const { texts, sources } = readPathTexts(args);
+        payload.texts = texts;
+        if (Object.keys(sources).length) executionOptions = { ...executionOptions, legacyImportPathSources: sources };
         delete payload.paths;
       } catch (error) {
         if (error instanceof ToolCallError) throw error;
@@ -330,9 +336,20 @@ async function callTool(name, args = {}, executionOptions={}) {
 }
 
 // 方法内的原生调用与普通 tools/call 共用入口，不能因外层工具名改变而略过凭证留证/身份核查。
+function legacyImportInputForAudit(name, args) {
+ if(!['legacy_book_import','book_import_incremental'].includes(name)||!args||!Object.hasOwn(args,'files'))return args;
+ const files={};
+ for(const slot of LEGACY_IMPORT_SLOTS){
+  const encoded=args.files?.[slot];
+  if(typeof encoded==='string')files[slot]={encodedLength:encoded.length,
+   submittedBase64Sha256:createHash('sha256').update(encoded).digest('hex')};
+ }
+ return {...args,files};
+}
+
 async function executeRecordedTool(name,args={},onReference,executionOptions={},transportTrace){
  let reference,observedTarget,observationStartedAt,calculationSessionBinding;
- const result=await withFinanceCall({tool:name,nativeVoucherGuard:['voucher_create','voucher_post'].includes(name),args,transportTrace,validate:()=>{
+ const result=await withFinanceCall({tool:name,nativeVoucherGuard:['voucher_create','voucher_post'].includes(name),args:legacyImportInputForAudit(name,args),transportTrace,validate:()=>{
   reference=currentFinanceCall();onReference?.(reference);preflightTool(name,args);
   if(name==='finance_calculation_run')calculationSessionBinding=resolveBusinessSessionBinding();
   if(MODEL_PLAIN_TOOL_NAMES.includes(name)&&process.env.FINANCE_DATABASE_PATH&&Number.isSafeInteger(args.accountSetId)&&/^202[67]-\d{2}$/.test(args.period??'')){

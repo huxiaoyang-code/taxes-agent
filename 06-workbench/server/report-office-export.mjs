@@ -179,6 +179,7 @@ export function buildReportDocument(report) {
     meta.push(["明细范围", "本科目及编码前缀下级；仅所选期间的已过账逐笔分录"]);
   }
 
+  if (report.traceVersion) meta.push(['追溯版本', report.traceVersion]);
   if (report.accountingContext) {
     const context = report.accountingContext;
     meta.push(["持久profile", context.profileId], ["科目版本", context.coaVersion], ["映射版本", context.reportMappingVersion], ["旧账兼容", yesNo(context.legacy)]);
@@ -1101,15 +1102,22 @@ export async function buildOfficeExport(setId, options = {}) {
   // 复用 report-export.mjs 的校验、范围检查、DTO 构造和 CSV 输出。
   // 在函数内延迟加载，保证导入本渲染器时不访问数据库。
   const { buildReportExport } = await import("./report-export.mjs");
-  const base = buildReportExport(setId, { ...options, format: "csv" });
+  const { pendingTrace, ...base } = buildReportExport(setId, { ...options, format: "csv" }, { deferPublish: format !== "csv" });
   if (format === "csv") return base;
-  const document = buildReportDocument(base.report);
-  if (format === "xlsx") {
-    const body = await buildReportXlsx(base.report, document);
-    return { ...base, filename: `${document.fileBase}.xlsx`, contentType: XLSX_MIME, body };
+  try {
+    const document = buildReportDocument(base.report);
+    if (format === "xlsx") {
+      const body = await buildReportXlsx(base.report, document);
+      pendingTrace?.publish();
+      return { ...base, filename: `${document.fileBase}.xlsx`, contentType: XLSX_MIME, body };
+    }
+    const { buffer, pageCount, font } = await buildReportPdf(base.report, document);
+    pendingTrace?.publish();
+    return { ...base, filename: `${document.fileBase}.pdf`, contentType: PDF_MIME, body: buffer, pageCount, font };
+  } catch (error) {
+    try { pendingTrace?.discard(); } catch { /* 保留原始出表错误。 */ }
+    throw error;
   }
-  const { buffer, pageCount, font } = await buildReportPdf(base.report, document);
-  return { ...base, filename: `${document.fileBase}.pdf`, contentType: PDF_MIME, body: buffer, pageCount, font };
 }
 
 export const OFFICE_FORMATS = ["csv", "xlsx", "pdf"];

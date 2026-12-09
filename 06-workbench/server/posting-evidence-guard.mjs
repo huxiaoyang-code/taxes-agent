@@ -10,6 +10,9 @@ import {auditCanonicalDigest,auditResultDigest} from './local-audit.mjs';
 import { captureBusinessEvidence } from './business-evidence.mjs';
 import { currentRequestMetadata, currentDomainOperationMetadata, operationErrorEvidence, markOperationOutcomeUnknown } from './local-audit-coordinator.mjs';
 
+import { legacyFileCapture } from './legacy-import-trace.mjs';
+import { loadPinnedOriginal, saveTraceVoucherBasis, traceSource, trustedSourceRootForTrace } from './report-trace-basis.mjs';
+
 const active = new AsyncLocalStorage(), failures = new WeakMap(), databaseFiles = new WeakMap();
 export function registerPostingDatabase(db){if(!databaseFiles.has(db))databaseFiles.set(db,db.prepare('PRAGMA database_list').all().find(r=>r.name==='main')?.file);}
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -107,7 +110,18 @@ function accepted(db,attempt,binding) {
   const r=related.find(r=>r.decision==='accept'&&r.approvedOperationId===operationId&&r.members?.some(m=>m.binding===binding));
   return r?{reviewId:r.reviewId,reviewedAt:r.reviewedAt,approvedOperationId:r.approvedOperationId}:null;
 }
-export function inspectPosting(db,setId,v,{formal=false,voucherId,derived=null}={}) {
+function priorImportedEvidence(db,setId,voucherId) {
+  const stored=db.prepare('SELECT basis FROM report_trace_voucher_basis WHERE account_set_id=? AND voucher_id=?').get(setId,voucherId);
+  const basis=stored && JSON.parse(stored.basis);
+  if(basis?.origin!=='legacy_csv')return null;
+  const root=trustedSourceRootForTrace(db,setId,process.env.FINANCE_SOURCE_ROOT), checked=new Map();
+  const mappings=basis.mappings.filter(mapping=>mapping.sources.every(source=>{
+    if(!checked.has(source.originalId))checked.set(source.originalId,Boolean(traceSource(source,root).originalId&&loadPinnedOriginal(source)));
+    return checked.get(source.originalId);
+  }));
+  return legacyFileCapture(mappings);
+}
+export function inspectPosting(db,setId,v,{formal=false,voucherId,derived=null,imported=null}={}) {
   const attempt=active.getStore();if(!attempt)throw Error('posting_attempt_required');
   attempt.operation=currentDomainOperationMetadata(db);
   attempt.executionIntent=operationIntent(db,attempt);
@@ -115,6 +129,7 @@ export function inspectPosting(db,setId,v,{formal=false,voucherId,derived=null}=
   let issues=voucherDateIssues(v.voucher_date,v.period),captured=null;
   const prior=voucherId?priorEvidence(db,attempt,voucherId,contentDigest):null;
   const evidenceInput=v.businessEvidence??prior?.evidenceInput;
+  if (!evidenceInput && prior && !imported) imported=priorImportedEvidence(db,setId,voucherId);
   const rawCandidate=v.businessEvidence==null?(prior?.rawInput??v):v;
   const captureInput=rawCandidate.amountInputEntries?{...rawCandidate,entries:rawCandidate.amountInputEntries}:rawCandidate;
   const normalizationInput=rawCandidate.amountInputEntries&&Array.isArray(captureInput.entries)?{...captureInput,entries:captureInput.entries.map(e=>({...e,debit:parseImportAmount(e.debit),credit:parseImportAmount(e.credit)})).map(e=>({...e,debit:e.debit.ok?e.debit.value:{$type:'invalid_import_amount'},credit:e.credit.ok?e.credit.value:{$type:'invalid_import_amount'}}))}:captureInput;
@@ -123,8 +138,8 @@ export function inspectPosting(db,setId,v,{formal=false,voucherId,derived=null}=
   if(!derived&&voucherId)derived=priorDerived(db,attempt,voucherId,contentDigest);
   attempt.derived=derived;
   if(derived){captured={origin:'internal_engine',rule:derived,period:v.period,date:v.voucher_date,contentDigest};}
-  else if(evidenceInput){
-    try{captured=captureBusinessEvidence({...captureInput,accountSetId:setId,target:{accountSetId:setId,period:v.period}},evidenceInput,{calculationContext:{dbPath:databaseFiles.get(db)}});
+  else if(evidenceInput||imported){
+    try{captured=evidenceInput?captureBusinessEvidence({...captureInput,accountSetId:setId,target:{accountSetId:setId,period:v.period}},evidenceInput,{calculationContext:{dbPath:databaseFiles.get(db)}}):imported;
       for(const m of captured.mappings)if(m.valueMatched===false)issues.push(issue('source_value_mismatch',m.inputPointer,'原件值或明确转换结果与实际参数不一致。','error'));
       const required=['/voucher_date',...(v.entries??[]).flatMap((e,i)=>['debit','credit'].filter(k=>Number(e[k]??0)!==0).map(k=>`/entries/${i}/${k}`))];
       for(const field of required){const matches=captured.mappings.filter(m=>m.inputPointer===field);if(matches.length!==1)issues.push(issue('source_binding_missing',field,'缺少唯一的原件字段映射；需补证或人工核对。'));else if(matches[0].valueMatched===null)issues.push(issue('source_selection_unverified',field,'该参数由业务判断选取，转换未证明其事实；需补证或人工核对。'));}
@@ -144,6 +159,14 @@ export function inspectPosting(db,setId,v,{formal=false,voucherId,derived=null}=
   const postingEvidenceDigest=captured?.mappings?.length?hash(captured):null;
   return {status:issues.length&&!approval?'needs_review':'checked',attemptId:attempt.id,issues,postingEvidenceDigest,...(approval?{approval}:{})};
 }
+// 随实际成功写入索引已采用的证据。失败、审批待办及幂等重放均不会创建分录依据。
+export function recordPostingTrace(db, setId, voucherId, stage, sourceRoot = process.env.FINANCE_SOURCE_ROOT, supplemental = null) {
+  const attempt = active.getStore();
+  saveTraceVoucherBasis(db, setId, voucherId, attempt?.captured, {
+    stage, sourceRoot, supplemental, attemptId: attempt?.id, operation: currentDomainOperationMetadata(db),
+  });
+}
+
 export function withPostingAttempt(db,setId,action,input,fn) {
   if(active.getStore())return fn();
   let attempt;
